@@ -1,0 +1,283 @@
+//! Tally master commands: companies and (bank-filtered) ledgers.
+//!
+//! Masters are served from the encrypted-DB cache and refreshed from Tally on
+//! demand or when stale (TTL). If Tally is unreachable the cache is still
+//! served, flagged stale with a warning. Ledgers are always keyed by GUID.
+
+use chrono::NaiveDateTime;
+use tauri::State;
+
+use crate::db::cache::{self, DEFAULT_TTL_SECS};
+use crate::error::{Error, Result};
+use crate::models::{
+    CompanyList, LedgerList, TallyCompany, TallyLedger, TallyMasterList, TallyMasterRef,
+};
+use crate::state::AppState;
+
+#[tauri::command]
+pub async fn tally_ping(state: State<'_, AppState>) -> Result<bool> {
+    Ok(state.tally.ping().await)
+}
+
+/// Companies, from cache unless `refresh` (or the cache is stale/empty).
+#[tauri::command]
+pub async fn fetch_companies(state: State<'_, AppState>, refresh: bool) -> Result<CompanyList> {
+    let cached = read_cached_companies(&state)?;
+    let (cache_vec, fetched_at) = cached.unwrap_or((Vec::new(), None));
+    let stale = cache::is_stale(fetched_at, DEFAULT_TTL_SECS);
+
+    if !refresh && !cache_vec.is_empty() && !stale {
+        return Ok(CompanyList {
+            companies: cache_vec,
+            stale: false,
+            from_cache: true,
+            fetched_at,
+            warning: None,
+        });
+    }
+
+    match state.tally.fetch_companies().await {
+        Ok(fresh) => {
+            write_cached_companies(&state, &fresh)?;
+            Ok(CompanyList {
+                companies: fresh,
+                stale: false,
+                from_cache: false,
+                fetched_at: Some(now()),
+                warning: None,
+            })
+        }
+        Err(e) => {
+            if cache_vec.is_empty() {
+                Err(Error::Tally(format!(
+                    "Tally is unreachable and no cached companies are available: {e}"
+                )))
+            } else {
+                Ok(CompanyList {
+                    companies: cache_vec,
+                    stale: true,
+                    from_cache: true,
+                    fetched_at,
+                    warning: Some(format!("Tally unreachable ({e}); showing cached data")),
+                })
+            }
+        }
+    }
+}
+
+/// Ledgers for a company. `bank_only` filters to Bank / Bank-OD groups.
+#[tauri::command]
+pub async fn fetch_ledgers(
+    state: State<'_, AppState>,
+    company: String,
+    bank_only: bool,
+    refresh: bool,
+) -> Result<LedgerList> {
+    let cached = read_cached_ledgers(&state, &company, bank_only)?;
+    let (cache_vec, fetched_at) = cached.unwrap_or((Vec::new(), None));
+    let stale = cache::is_stale(fetched_at, DEFAULT_TTL_SECS);
+
+    if !refresh && !cache_vec.is_empty() && !stale {
+        return Ok(LedgerList {
+            ledgers: cache_vec,
+            stale: false,
+            from_cache: true,
+            fetched_at,
+            warning: None,
+        });
+    }
+
+    match state.tally.fetch_ledgers(&company).await {
+        Ok(fresh) => {
+            write_cached_ledgers(&state, &company, &fresh)?;
+            let ledgers = if bank_only {
+                fresh.into_iter().filter(|l| l.is_bank).collect()
+            } else {
+                fresh
+            };
+            Ok(LedgerList {
+                ledgers,
+                stale: false,
+                from_cache: false,
+                fetched_at: Some(now()),
+                warning: None,
+            })
+        }
+        Err(e) => {
+            if cache_vec.is_empty() {
+                Err(Error::Tally(format!(
+                    "Tally is unreachable and no cached ledgers are available: {e}"
+                )))
+            } else {
+                Ok(LedgerList {
+                    ledgers: cache_vec,
+                    stale: true,
+                    from_cache: true,
+                    fetched_at,
+                    warning: Some(format!("Tally unreachable ({e}); showing cached data")),
+                })
+            }
+        }
+    }
+}
+
+/// Stock items of a company (name-keyed; trade-import stock item picker).
+#[tauri::command]
+pub async fn fetch_stock_items(
+    state: State<'_, AppState>,
+    company: String,
+    refresh: bool,
+) -> Result<TallyMasterList> {
+    fetch_masters(&state, &company, MasterKind::StockItems, refresh, "stock items").await
+}
+
+/// Godowns of a company — the brokers/demat accounts holdings sit in.
+#[tauri::command]
+pub async fn fetch_godowns(
+    state: State<'_, AppState>,
+    company: String,
+    refresh: bool,
+) -> Result<TallyMasterList> {
+    fetch_masters(&state, &company, MasterKind::Godowns, refresh, "godowns").await
+}
+
+#[derive(Clone, Copy)]
+enum MasterKind {
+    StockItems,
+    Godowns,
+}
+
+/// The cache-or-fetch dance shared by both master kinds (same policy as
+/// companies/ledgers: fresh cache wins, else fetch, else stale cache + warn).
+async fn fetch_masters(
+    state: &State<'_, AppState>,
+    company: &str,
+    kind: MasterKind,
+    refresh: bool,
+    label: &str,
+) -> Result<TallyMasterList> {
+    let cached = read_cached_masters(state, company, kind)?;
+    let (cache_vec, fetched_at) = cached.unwrap_or((Vec::new(), None));
+    let stale = cache::is_stale(fetched_at, DEFAULT_TTL_SECS);
+
+    if !refresh && !cache_vec.is_empty() && !stale {
+        return Ok(TallyMasterList {
+            items: cache_vec,
+            stale: false,
+            from_cache: true,
+            fetched_at,
+            warning: None,
+        });
+    }
+
+    let fresh = match kind {
+        MasterKind::StockItems => state.tally.fetch_stock_items(company).await,
+        MasterKind::Godowns => state.tally.fetch_godowns(company).await,
+    };
+    match fresh {
+        Ok(fresh) => {
+            write_cached_masters(state, company, kind, &fresh)?;
+            Ok(TallyMasterList {
+                items: fresh,
+                stale: false,
+                from_cache: false,
+                fetched_at: Some(now()),
+                warning: None,
+            })
+        }
+        Err(e) => {
+            if cache_vec.is_empty() {
+                Err(Error::Tally(format!(
+                    "Tally is unreachable and no cached {label} are available: {e}"
+                )))
+            } else {
+                Ok(TallyMasterList {
+                    items: cache_vec,
+                    stale: true,
+                    from_cache: true,
+                    fetched_at,
+                    warning: Some(format!("Tally unreachable ({e}); showing cached data")),
+                })
+            }
+        }
+    }
+}
+
+// --- cache access (lock held only briefly, never across an await) ----------
+
+fn read_cached_companies(
+    state: &State<'_, AppState>,
+) -> Result<Option<(Vec<TallyCompany>, Option<NaiveDateTime>)>> {
+    let guard = state.db.lock().unwrap();
+    match guard.as_ref() {
+        Some(conn) => Ok(Some(cache::read_companies(conn)?)),
+        None => Ok(None),
+    }
+}
+
+fn write_cached_companies(state: &State<'_, AppState>, companies: &[TallyCompany]) -> Result<()> {
+    let guard = state.db.lock().unwrap();
+    if let Some(conn) = guard.as_ref() {
+        cache::upsert_companies(conn, companies)?;
+    }
+    Ok(())
+}
+
+fn read_cached_ledgers(
+    state: &State<'_, AppState>,
+    company: &str,
+    bank_only: bool,
+) -> Result<Option<(Vec<TallyLedger>, Option<NaiveDateTime>)>> {
+    let guard = state.db.lock().unwrap();
+    match guard.as_ref() {
+        Some(conn) => Ok(Some(cache::read_ledgers(conn, company, bank_only)?)),
+        None => Ok(None),
+    }
+}
+
+fn write_cached_ledgers(
+    state: &State<'_, AppState>,
+    company: &str,
+    ledgers: &[TallyLedger],
+) -> Result<()> {
+    let guard = state.db.lock().unwrap();
+    if let Some(conn) = guard.as_ref() {
+        cache::upsert_ledgers(conn, company, ledgers)?;
+    }
+    Ok(())
+}
+
+fn read_cached_masters(
+    state: &State<'_, AppState>,
+    company: &str,
+    kind: MasterKind,
+) -> Result<Option<(Vec<TallyMasterRef>, Option<NaiveDateTime>)>> {
+    let guard = state.db.lock().unwrap();
+    match guard.as_ref() {
+        Some(conn) => Ok(Some(match kind {
+            MasterKind::StockItems => cache::read_stock_items(conn, company)?,
+            MasterKind::Godowns => cache::read_godowns(conn, company)?,
+        })),
+        None => Ok(None),
+    }
+}
+
+fn write_cached_masters(
+    state: &State<'_, AppState>,
+    company: &str,
+    kind: MasterKind,
+    items: &[TallyMasterRef],
+) -> Result<()> {
+    let guard = state.db.lock().unwrap();
+    if let Some(conn) = guard.as_ref() {
+        match kind {
+            MasterKind::StockItems => cache::upsert_stock_items(conn, company, items)?,
+            MasterKind::Godowns => cache::upsert_godowns(conn, company, items)?,
+        }
+    }
+    Ok(())
+}
+
+fn now() -> NaiveDateTime {
+    chrono::Utc::now().naive_utc()
+}

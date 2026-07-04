@@ -1,0 +1,581 @@
+//! Trade-group → Tally Journal voucher XML (+ a structured preview).
+//!
+//! One trade group renders as one Journal voucher (mirrors the verified
+//! template): the broker's margin ledger is the party side carrying the
+//! pay-in/pay-out obligation, inventory moves under the group's Shares ledger
+//! (buys debit / sells credit, one `INVENTORYALLOCATIONS.LIST` per line), and
+//! every charge debits its own expense ledger. Each inventory line carries a
+//! `BATCHALLOCATIONS.LIST`: a **buy** creates a new batch `"{YYYYMMDD} Pur"`
+//! (trade date), a **sell** draws from existing batches **FIFO** (the plan is
+//! computed live from Tally by `trades::holdings`, never persisted).
+//!
+//! Sign convention in Tally's XML: positive = credit, negative = debit
+//! (`ISDEEMEDPOSITIVE` = Yes on debits). The voucher balances by construction:
+//! broker = buys + charges − sells, using the same per-draw-rounded buy/sell
+//! totals in the party line and the Shares lines.
+//!
+//! One intermediate (`Vec<Entry>`) is built once and serialized to both the
+//! `<TALLYMESSAGE>` XML (for pushing) and a `TradeVoucherPreview` (for the UI),
+//! so the two can never diverge. A stable `REMOTEID = TALLYBRIDGE-TRADE-{id}`
+//! makes a re-push ALTER rather than duplicate. Corporate-action groups refuse
+//! to render (pending review).
+
+use chrono::NaiveDate;
+
+use crate::error::{Error, Result};
+use crate::models::{
+    BatchAlloc, InventoryPreview, TradeGroupRow, TradeVoucherPreview, VoucherLine,
+};
+use crate::tally::xml::escape;
+use crate::trades::holdings::FifoPlan;
+
+/// A batch line inside an inventory allocation.
+struct Batch {
+    name: String,
+    mfdon: Option<NaiveDate>,
+    godown: String,
+    rate: i64,
+    qty: i64,
+    amount: i64,
+}
+
+/// One inventory allocation (a stock item movement under the Shares ledger).
+struct Inv {
+    stock_item: String,
+    rate: i64,
+    qty: i64,
+    amount: i64,
+    batches: Vec<Batch>,
+}
+
+/// One `<ALLLEDGERENTRIES.LIST>` line. `amount` is signed paise (negative =
+/// debit / `ISDEEMEDPOSITIVE Yes`).
+struct Entry {
+    ledger: String,
+    amount: i64,
+    is_party: bool,
+    inventory: Vec<Inv>,
+}
+
+/// Paise value of `qty` units at `rate` (1e-4 rupees), rounded, positive.
+fn value_paise(qty: i64, rate: i64) -> i64 {
+    (qty * rate + 50) / 100
+}
+
+/// The narration for a group (the user's, else a contract/date default).
+fn narration_of(group: &TradeGroupRow) -> String {
+    group
+        .narration
+        .as_deref()
+        .filter(|n| !n.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| match &group.contract_no {
+            Some(no) => format!("Contract No.{no} Booked"),
+            None => format!("Trades of {} Booked", group.trade_date),
+        })
+}
+
+/// Build the ordered ledger entries for a group given its FIFO plan, or return
+/// the reason the group cannot be pushed (blocked).
+fn build_entries(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Vec<Entry>> {
+    if group.trades.iter().any(|t| t.action == "corporateAction") {
+        return Err(Error::NotImplemented("corporate-action trade vouchers are pending review"));
+    }
+    if group.trades.is_empty() {
+        return Err(Error::InvalidInput("trade group has no trades".into()));
+    }
+    let broker_ledger = non_blank(group.broker_ledger_name.as_deref())
+        .ok_or_else(|| Error::InvalidInput("assign the broker ledger before pushing".into()))?;
+    let shares_ledger = non_blank(group.shares_ledger_name.as_deref())
+        .ok_or_else(|| Error::InvalidInput("assign the shares ledger before pushing".into()))?;
+    let godown = non_blank(group.godown.as_deref())
+        .ok_or_else(|| Error::InvalidInput("assign the godown before pushing".into()))?;
+    for c in &group.charges {
+        if non_blank(c.ledger_name.as_deref()).is_none() {
+            return Err(Error::InvalidInput(format!(
+                "assign an expense ledger for the {} charge before pushing",
+                c.name
+            )));
+        }
+    }
+    for t in &group.trades {
+        if t.stock_item.trim().is_empty() {
+            return Err(Error::InvalidInput("assign a stock item for every trade before pushing".into()));
+        }
+    }
+    if fifo.is_short(group.id) {
+        return Err(Error::InvalidInput(
+            "not enough batch stock in Tally to cover the sell(s) FIFO — import the missing \
+             earlier purchases first"
+                .into(),
+        ));
+    }
+
+    let batch_name = format!("{} Pur", group.trade_date.format("%Y%m%d"));
+
+    // Buys: one inventory line per buy, in a single "{date} Pur" batch.
+    let mut buy_invs = Vec::new();
+    let mut buy_total = 0i64;
+    for t in group.trades.iter().filter(|t| t.action == "buy") {
+        let amt = value_paise(t.quantity, t.rate);
+        buy_total += amt;
+        buy_invs.push(Inv {
+            stock_item: t.stock_item.clone(),
+            rate: t.rate,
+            qty: t.quantity,
+            amount: -amt, // inventory debited on a buy
+            batches: vec![Batch {
+                name: batch_name.clone(),
+                mfdon: Some(group.trade_date),
+                godown: godown.to_string(),
+                rate: t.rate,
+                qty: t.quantity,
+                amount: -amt,
+            }],
+        });
+    }
+
+    // Sells: one inventory line per sell, split across FIFO batches.
+    let mut sell_invs = Vec::new();
+    let mut sell_total = 0i64;
+    for t in group.trades.iter().filter(|t| t.action == "sell") {
+        let mut batches = Vec::new();
+        let mut line_amt = 0i64;
+        for d in fifo.line_draws(group.id, t.id) {
+            let amt = value_paise(d.qty, t.rate);
+            line_amt += amt;
+            batches.push(Batch {
+                name: d.batch.clone(),
+                mfdon: d.mfdon,
+                godown: d.godown.clone(),
+                rate: t.rate,
+                qty: d.qty,
+                amount: amt,
+            });
+        }
+        sell_total += line_amt;
+        sell_invs.push(Inv {
+            stock_item: t.stock_item.clone(),
+            rate: t.rate,
+            qty: t.quantity,
+            amount: line_amt, // inventory credited on a sell
+            batches,
+        });
+    }
+
+    let charge_total: i64 = group.charges.iter().map(|c| c.amount).sum();
+    // Balances the voucher: positive = payable to the broker (credit).
+    let broker_amount = buy_total + charge_total - sell_total;
+
+    let mut entries = Vec::new();
+    entries.push(Entry {
+        ledger: broker_ledger.to_string(),
+        amount: broker_amount,
+        is_party: true,
+        inventory: Vec::new(),
+    });
+    if !buy_invs.is_empty() {
+        entries.push(Entry {
+            ledger: shares_ledger.to_string(),
+            amount: -buy_total,
+            is_party: false,
+            inventory: buy_invs,
+        });
+    }
+    if !sell_invs.is_empty() {
+        entries.push(Entry {
+            ledger: shares_ledger.to_string(),
+            amount: sell_total,
+            is_party: false,
+            inventory: sell_invs,
+        });
+    }
+    for c in &group.charges {
+        entries.push(Entry {
+            ledger: c.ledger_name.clone().unwrap_or_default(),
+            amount: -c.amount,
+            is_party: false,
+            inventory: Vec::new(),
+        });
+    }
+    Ok(entries)
+}
+
+fn non_blank(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Render the `<TALLYMESSAGE>` block for one trade group, using its FIFO plan.
+pub fn render_trade_message(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<String> {
+    let entries = build_entries(group, fifo)?;
+    let broker_ledger = group.broker_ledger_name.as_deref().unwrap_or_default();
+    let narration = narration_of(group);
+    let remote_id = format!("TALLYBRIDGE-TRADE-{}", group.id);
+
+    let mut xml = String::new();
+    xml.push_str("<TALLYMESSAGE xmlns:UDF=\"TallyUDF\">\n");
+    xml.push_str(&format!(
+        " <VOUCHER REMOTEID=\"{}\" VCHTYPE=\"Journal\" ACTION=\"Create\" OBJVIEW=\"Accounting Voucher View\">\n",
+        escape(&remote_id)
+    ));
+    xml.push_str(&format!("  <DATE>{}</DATE>\n", group.trade_date.format("%Y%m%d")));
+    xml.push_str(&format!("  <NARRATION>{}</NARRATION>\n", escape(&narration)));
+    xml.push_str("  <VOUCHERTYPENAME>Journal</VOUCHERTYPENAME>\n");
+    xml.push_str(&format!("  <PARTYLEDGERNAME>{}</PARTYLEDGERNAME>\n", escape(broker_ledger)));
+    xml.push_str("  <PERSISTEDVIEW>Accounting Voucher View</PERSISTEDVIEW>\n");
+    xml.push_str("  <ISINVOICE>No</ISINVOICE>\n");
+    xml.push_str("  <ASPAYSLIP>No</ASPAYSLIP>\n");
+    xml.push_str("  <ISDELETED>No</ISDELETED>\n");
+    for e in &entries {
+        write_entry(&mut xml, e);
+    }
+    xml.push_str(" </VOUCHER>\n</TALLYMESSAGE>\n");
+    Ok(xml)
+}
+
+/// Build the structured preview for one group: its ledger lines when ready, or
+/// `blocked` + the reason when it can't be pushed.
+pub fn preview(group: &TradeGroupRow, fifo: &FifoPlan) -> TradeVoucherPreview {
+    let base = TradeVoucherPreview {
+        group_id: group.id,
+        date: group.trade_date,
+        investor: group.investor.clone(),
+        contract_no: group.contract_no.clone(),
+        narration: narration_of(group),
+        blocked: false,
+        block_reason: None,
+        lines: Vec::new(),
+    };
+    match build_entries(group, fifo) {
+        Ok(entries) => TradeVoucherPreview {
+            lines: entries.iter().map(entry_to_line).collect(),
+            ..base
+        },
+        Err(e) => TradeVoucherPreview { blocked: true, block_reason: Some(e.to_string()), ..base },
+    }
+}
+
+fn entry_to_line(e: &Entry) -> VoucherLine {
+    // Show one inventory summary per line (the first item); multi-item lines
+    // list each as its own preview line is unnecessary for the accountant view,
+    // so collapse to the primary movement plus its batches.
+    let inventory = e.inventory.first().map(|inv| InventoryPreview {
+        stock_item: inv.stock_item.clone(),
+        qty: inv.qty,
+        rate: inv.rate,
+        batches: inv
+            .batches
+            .iter()
+            .map(|b| BatchAlloc {
+                batch: b.name.clone(),
+                mfdon: b.mfdon,
+                godown: b.godown.clone(),
+                qty: b.qty,
+            })
+            .collect(),
+    });
+    VoucherLine { ledger: e.ledger.clone(), amount: e.amount, is_party: e.is_party, inventory }
+}
+
+fn write_entry(xml: &mut String, e: &Entry) {
+    let deemed = if e.amount < 0 { "Yes" } else { "No" };
+    xml.push_str("<ALLLEDGERENTRIES.LIST>\n");
+    xml.push_str(&format!(" <LEDGERNAME>{}</LEDGERNAME>\n", escape(&e.ledger)));
+    xml.push_str(&format!(" <ISDEEMEDPOSITIVE>{deemed}</ISDEEMEDPOSITIVE>\n"));
+    xml.push_str(" <LEDGERFROMITEM>No</LEDGERFROMITEM>\n");
+    xml.push_str(&format!(
+        " <ISPARTYLEDGER>{}</ISPARTYLEDGER>\n",
+        if e.is_party { "Yes" } else { "No" }
+    ));
+    xml.push_str(&format!(" <ISLASTDEEMEDPOSITIVE>{deemed}</ISLASTDEEMEDPOSITIVE>\n"));
+    xml.push_str(&format!(" <AMOUNT>{}</AMOUNT>\n", rupees(e.amount)));
+    xml.push_str(&format!(" <VATEXPAMOUNT>{}</VATEXPAMOUNT>\n", rupees(e.amount)));
+    for inv in &e.inventory {
+        write_inventory(xml, inv);
+    }
+    xml.push_str("</ALLLEDGERENTRIES.LIST>\n");
+}
+
+fn write_inventory(xml: &mut String, inv: &Inv) {
+    let deemed = if inv.amount < 0 { "Yes" } else { "No" };
+    xml.push_str(" <INVENTORYALLOCATIONS.LIST>\n");
+    xml.push_str(&format!("  <STOCKITEMNAME>{}</STOCKITEMNAME>\n", escape(&inv.stock_item)));
+    xml.push_str(&format!("  <ISDEEMEDPOSITIVE>{deemed}</ISDEEMEDPOSITIVE>\n"));
+    xml.push_str(&format!("  <ISLASTDEEMEDPOSITIVE>{deemed}</ISLASTDEEMEDPOSITIVE>\n"));
+    xml.push_str(&format!("  <RATE>{}/Nos</RATE>\n", rate_str(inv.rate)));
+    xml.push_str(&format!("  <AMOUNT>{}</AMOUNT>\n", rupees(inv.amount)));
+    xml.push_str(&format!("  <ACTUALQTY> {} Nos</ACTUALQTY>\n", inv.qty));
+    xml.push_str(&format!("  <BILLEDQTY> {} Nos</BILLEDQTY>\n", inv.qty));
+    for b in &inv.batches {
+        write_batch(xml, b);
+    }
+    xml.push_str(" </INVENTORYALLOCATIONS.LIST>\n");
+}
+
+fn write_batch(xml: &mut String, b: &Batch) {
+    xml.push_str("  <BATCHALLOCATIONS.LIST>\n");
+    if let Some(d) = b.mfdon {
+        xml.push_str(&format!("   <MFDON>{}</MFDON>\n", d.format("%Y%m%d")));
+    }
+    xml.push_str(&format!("   <GODOWNNAME>{}</GODOWNNAME>\n", escape(&b.godown)));
+    xml.push_str(&format!("   <BATCHNAME>{}</BATCHNAME>\n", escape(&b.name)));
+    xml.push_str(&format!("   <AMOUNT>{}</AMOUNT>\n", rupees(b.amount)));
+    xml.push_str(&format!("   <ACTUALQTY> {} Nos</ACTUALQTY>\n", b.qty));
+    xml.push_str(&format!("   <BILLEDQTY> {} Nos</BILLEDQTY>\n", b.qty));
+    xml.push_str(&format!("   <BATCHRATE>{}/Nos</BATCHRATE>\n", rate_str(b.rate)));
+    xml.push_str("  </BATCHALLOCATIONS.LIST>\n");
+}
+
+/// Paise → Tally decimal string ("-39673.00").
+fn rupees(paise: i64) -> String {
+    let sign = if paise < 0 { "-" } else { "" };
+    let a = paise.abs();
+    format!("{sign}{}.{:02}", a / 100, a % 100)
+}
+
+/// 1e-4-rupee rate → decimal string, at least 2 dp, 4 when the contract's
+/// WAP carries them ("795.00", "72.9437").
+fn rate_str(rate: i64) -> String {
+    let sign = if rate < 0 { "-" } else { "" };
+    let a = rate.abs();
+    let (whole, frac) = (a / 10_000, a % 10_000);
+    if frac % 100 == 0 {
+        format!("{sign}{whole}.{:02}", frac / 100)
+    } else {
+        format!("{sign}{whole}.{frac:04}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{StockBatchBalance, TradeCharge, TradeGroupRow, TradeLine};
+    use crate::trades::holdings::fifo_allocate;
+    use chrono::NaiveDate;
+
+    fn line(id: i64, symbol: &str, action: &str, qty: i64, rate: i64) -> TradeLine {
+        TradeLine {
+            id,
+            isin: None,
+            symbol: symbol.into(),
+            security_name: None,
+            action: action.into(),
+            corporate_action: (action == "corporateAction").then(|| "BONUS".into()),
+            quantity: qty,
+            rate,
+            amount: value_paise(qty, rate),
+            exchange: None,
+            order_no: None,
+            trade_ref: None,
+            stock_item: symbol.into(),
+            dedupe_key: String::new(),
+        }
+    }
+
+    fn charge(name: &str, amount: i64, ledger: Option<&str>) -> TradeCharge {
+        TradeCharge {
+            id: 0,
+            kind: crate::trades::charges::charge_kind(name).into(),
+            name: name.into(),
+            amount,
+            ledger_guid: ledger.map(|l| format!("guid-{l}")),
+            ledger_name: ledger.map(Into::into),
+        }
+    }
+
+    fn group(trades: Vec<TradeLine>, charges: Vec<TradeCharge>) -> TradeGroupRow {
+        TradeGroupRow {
+            id: 1,
+            broker: "nj".into(),
+            investor: "NAVIN".into(),
+            demat: None,
+            trade_date: NaiveDate::from_ymd_opt(2025, 5, 26).unwrap(),
+            contract_no: Some("110987".into()),
+            source_kind: "contractNote".into(),
+            company: Some("Navin Hasmukhlal Desai 2425".into()),
+            broker_ledger_guid: Some("bl".into()),
+            broker_ledger_name: Some("Broker - NJ India Invest Pvt Ltd (Margin)".into()),
+            shares_ledger_guid: Some("sh".into()),
+            shares_ledger_name: Some("Shares".into()),
+            godown: Some("NJ India Invest Pvt Ltd".into()),
+            net_obligation: None,
+            narration: None,
+            tally_voucher_id: None,
+            deleted: false,
+            deleted_comment: None,
+            file_name: "f".into(),
+            imported_at: chrono::Utc::now().naive_utc(),
+            trades,
+            charges,
+        }
+    }
+
+    fn bal(item: &str, godown: &str, batch: &str, acquired: &str, qty: i64) -> StockBatchBalance {
+        StockBatchBalance {
+            stock_item: item.into(),
+            godown: Some(godown.into()),
+            batch: batch.into(),
+            acquired: Some(NaiveDate::parse_from_str(acquired, "%Y-%m-%d").unwrap()),
+            qty,
+            rate: 0,
+        }
+    }
+
+    /// Every top-level ledger AMOUNT, for the zero-sum balance check.
+    fn ledger_amounts(xml: &str) -> Vec<i64> {
+        xml.lines()
+            .filter(|l| l.starts_with(" <AMOUNT>")) // one leading space = ledger level
+            .map(|l| {
+                let v = l.trim().replace("<AMOUNT>", "").replace("</AMOUNT>", "");
+                (v.parse::<f64>().unwrap() * 100.0).round() as i64
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sell_voucher_matches_the_template_shape() {
+        // SBIN 50 @795 sold from a pre-existing 2020-05-18 batch; 77 of charges;
+        // broker receivable 39673.00.
+        let g = group(
+            vec![line(1, "SBIN", "sell", 50, 7_950_000)],
+            vec![
+                charge("Demat Charges", 1_000, Some("Exps - (Trading) Demat Charges")),
+                charge("Brokerage", 2_000, Some("Exps - (Trading) Brokerage")),
+                charge("STT", 4_000, Some("Exps - (Trading) STT")),
+                charge("IGST", 563, Some("Exps - (Trading) GST - IGST")),
+                charge("TOC NSE", 118, Some("Exps - (Trading) TOC NSE")),
+                charge("SEBI", 4, Some("Exps - (Trading) TOC SEBI")),
+                charge("IPF", 4, Some("Exps - (Trading) TOC IPF")),
+                charge("Rounding", 11, Some("Exps - (Trading) Rounding")),
+            ],
+        );
+        let tally = vec![bal("SBIN", "NJ India Invest Pvt Ltd", "20200518", "2020-05-18", 100)];
+        let fifo = fifo_allocate(&tally, std::slice::from_ref(&g));
+        let xml = render_trade_message(&g, &fifo).unwrap();
+
+        assert!(xml.contains("REMOTEID=\"TALLYBRIDGE-TRADE-1\""));
+        assert!(xml.contains("<DATE>20250526</DATE>"));
+        assert!(xml.contains("<PARTYLEDGERNAME>Broker - NJ India Invest Pvt Ltd (Margin)</PARTYLEDGERNAME>"));
+        assert!(xml.contains("<AMOUNT>-39673.00</AMOUNT>")); // broker Dr
+        assert!(xml.contains("<AMOUNT>39750.00</AMOUNT>")); // shares Cr
+        assert!(xml.contains("<STOCKITEMNAME>SBIN</STOCKITEMNAME>"));
+        assert!(xml.contains("<RATE>795.00/Nos</RATE>"));
+        // Batch allocation drawn FIFO from the 2020-05-18 lot.
+        assert!(xml.contains("<BATCHALLOCATIONS.LIST>"));
+        assert!(xml.contains("<GODOWNNAME>NJ India Invest Pvt Ltd</GODOWNNAME>"));
+        assert!(xml.contains("<BATCHNAME>20200518</BATCHNAME>"));
+        assert!(xml.contains("<MFDON>20200518</MFDON>"));
+        assert!(xml.contains("<BATCHRATE>795.00/Nos</BATCHRATE>"));
+
+        assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
+    }
+
+    #[test]
+    fn a_credit_charge_is_credited_not_debited() {
+        // A rounding adjustment printed as CR (not DR) is a negative
+        // TradeCharge.amount — the renderer must credit its expense ledger
+        // (reducing the cost), not debit it like every other charge, and the
+        // voucher must still balance to zero.
+        let g = group(
+            vec![line(1, "SBIN", "sell", 50, 7_950_000)],
+            vec![
+                charge("STT", 4_000, Some("Exps - (Trading) STT")),
+                charge("Rounding", -11, Some("Exps - (Trading) Rounding")),
+            ],
+        );
+        let tally = vec![bal("SBIN", "NJ India Invest Pvt Ltd", "20200518", "2020-05-18", 100)];
+        let fifo = fifo_allocate(&tally, std::slice::from_ref(&g));
+        let xml = render_trade_message(&g, &fifo).unwrap();
+        // The credit line is positive (Cr) in Tally's convention, unlike the
+        // STT debit line right above it.
+        assert!(xml.contains("<LEDGERNAME>Exps - (Trading) STT</LEDGERNAME>\n <ISDEEMEDPOSITIVE>Yes"));
+        assert!(xml.contains(
+            "<LEDGERNAME>Exps - (Trading) Rounding</LEDGERNAME>\n <ISDEEMEDPOSITIVE>No"
+        ));
+        assert!(xml.contains("<AMOUNT>0.11</AMOUNT>")); // the credit, positive
+        assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
+    }
+
+    #[test]
+    fn buy_creates_a_pur_batch() {
+        let g = group(vec![line(1, "JSWINFRA", "buy", 50, 3_237_500)], vec![charge(
+            "STT",
+            3_200,
+            Some("Exps - (Trading) STT"),
+        )]);
+        let fifo = fifo_allocate(&[], std::slice::from_ref(&g));
+        let xml = render_trade_message(&g, &fifo).unwrap();
+        assert!(xml.contains("<BATCHNAME>20250526 Pur</BATCHNAME>"));
+        assert!(xml.contains("<MFDON>20250526</MFDON>"));
+        // Shares debited (buy), broker credited (payable).
+        assert!(xml.contains("<AMOUNT>-16187.50</AMOUNT>"));
+        assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
+    }
+
+    #[test]
+    fn split_sell_across_two_batches_still_balances() {
+        // Sell 60 SBIN @800: 40 from an old lot, 20 from a newer lot.
+        let g = group(vec![line(7, "SBIN", "sell", 60, 8_000_000)], vec![]);
+        let tally = vec![
+            bal("SBIN", "NJ India Invest Pvt Ltd", "oldlot", "2020-01-01", 40),
+            bal("SBIN", "NJ India Invest Pvt Ltd", "newlot", "2023-01-01", 100),
+        ];
+        let fifo = fifo_allocate(&tally, std::slice::from_ref(&g));
+        let xml = render_trade_message(&g, &fifo).unwrap();
+        assert!(xml.contains("<BATCHNAME>oldlot</BATCHNAME>"));
+        assert!(xml.contains("<BATCHNAME>newlot</BATCHNAME>"));
+        // Two batch amounts: 40*800=32000, 20*800=16000; inventory 48000 Cr.
+        assert!(xml.contains("<AMOUNT>48000.00</AMOUNT>"));
+        assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
+    }
+
+    #[test]
+    fn preview_mirrors_the_render_and_flags_blocks() {
+        let g = group(vec![line(1, "SBIN", "sell", 50, 7_950_000)], vec![charge(
+            "STT",
+            4_000,
+            Some("Exps - (Trading) STT"),
+        )]);
+        let tally = vec![bal("SBIN", "NJ India Invest Pvt Ltd", "b", "2020-05-18", 100)];
+        let fifo = fifo_allocate(&tally, std::slice::from_ref(&g));
+        let p = preview(&g, &fifo);
+        assert!(!p.blocked);
+        let party = p.lines.iter().find(|l| l.is_party).unwrap();
+        assert!(party.amount < 0); // broker debited
+        let shares = p.lines.iter().find(|l| l.inventory.is_some()).unwrap();
+        let inv = shares.inventory.as_ref().unwrap();
+        assert_eq!(inv.stock_item, "SBIN");
+        assert_eq!(inv.batches.len(), 1);
+        assert_eq!(inv.batches[0].qty, 50);
+
+        // A short holding blocks the group with a reason (nothing rendered).
+        let fifo_short = fifo_allocate(&[], std::slice::from_ref(&g));
+        let blocked = preview(&g, &fifo_short);
+        assert!(blocked.blocked);
+        assert!(blocked.block_reason.unwrap().contains("batch stock"));
+        assert!(render_trade_message(&g, &fifo_short).is_err());
+    }
+
+    #[test]
+    fn refusals() {
+        let empty_fifo = FifoPlan::default();
+        // Corporate actions are pending review.
+        let ca = group(vec![line(1, "RELIANCE", "corporateAction", 5, 1)], vec![]);
+        assert!(matches!(
+            render_trade_message(&ca, &empty_fifo),
+            Err(Error::NotImplemented(_))
+        ));
+
+        // A charge without its expense ledger cannot render.
+        let g = group(vec![line(1, "SBIN", "buy", 50, 7_950_000)], vec![charge("STT", 4_000, None)]);
+        assert!(render_trade_message(&g, &empty_fifo).is_err());
+    }
+
+    #[test]
+    fn four_decimal_rates_survive() {
+        assert_eq!(rate_str(729_437), "72.9437");
+        assert_eq!(rate_str(7_950_000), "795.00");
+        assert_eq!(rupees(-3_967_300), "-39673.00");
+        assert_eq!(rupees(5), "0.05");
+    }
+}

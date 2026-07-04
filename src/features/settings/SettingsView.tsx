@@ -1,0 +1,555 @@
+import { useEffect, useState } from "preact/hooks";
+import { Combobox, type ComboOption } from "../../components/Combobox";
+import {
+  authStatus,
+  deleteIntercompanyLink,
+  discoverIntercompanyLinks,
+  enrollBackupKey,
+  fetchCompanies,
+  fetchLedgers,
+  getSetting,
+  listIntercompanyLinks,
+  removeEnrolledKey,
+  saveIntercompanyLink,
+  setSetting,
+} from "../../lib/ipc";
+import type {
+  AuthStatus,
+  EnrolledKeyInfo,
+  IntercompanyLink,
+  TallyCompany,
+  TallyLedger,
+} from "../../lib/types";
+
+function keyKindLabel(k: EnrolledKeyInfo): string {
+  if (k.kind === "recoveryCode") return "Recovery code";
+  if (k.kind === "devSecret") return "Device secret (insecure dev)";
+  return k.role === "primary" ? "Passkey" : "Backup key";
+}
+
+export function SettingsView() {
+  const [status, setStatus] = useState<AuthStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [label, setLabel] = useState("");
+  const [pin, setPin] = useState("");
+  /** Two-click removal: first click arms, second confirms. */
+  const [armedRemoveId, setArmedRemoveId] = useState<string | null>(null);
+
+  useEffect(() => {
+    authStatus().then(setStatus).catch((e) => setError(String(e)));
+  }, []);
+
+  const addBackup = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      setStatus(
+        await enrollBackupKey({
+          label: label.trim() || undefined,
+          pin: pin || undefined,
+        })
+      );
+      setLabel("");
+      setPin("");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async (id: string) => {
+    if (armedRemoveId !== id) {
+      setArmedRemoveId(id);
+      return;
+    }
+    setArmedRemoveId(null);
+    setBusy(true);
+    setError(null);
+    try {
+      setStatus(await removeEnrolledKey(id));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const deviceKeyCount =
+    status?.keys.filter((k) => k.kind !== "recoveryCode").length ?? 0;
+
+  return (
+    <section>
+      <h2>Settings</h2>
+
+      <h3>Security</h3>
+      {!status && !error && <p class="placeholder">Loading…</p>}
+      {status && (
+        <>
+          <table class="txn-table">
+            <thead>
+              <tr>
+                <th>Key</th>
+                <th>Label</th>
+                <th>PIN</th>
+                <th>Enrolled</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {status.keys.map((k) => (
+                <tr key={k.id}>
+                  <td>{keyKindLabel(k)}</td>
+                  <td>{k.label}</td>
+                  <td>{k.kind === "fido2" ? (k.requiresPin ? "Required" : "—") : "—"}</td>
+                  <td>{k.createdAt ? k.createdAt.slice(0, 10) : "—"}</td>
+                  <td>
+                    {k.kind !== "recoveryCode" && (
+                      <button
+                        class="link-btn"
+                        disabled={busy || deviceKeyCount <= 1}
+                        title={
+                          deviceKeyCount <= 1
+                            ? "Enroll another key before removing this one"
+                            : undefined
+                        }
+                        onClick={() => remove(k.id)}
+                      >
+                        {armedRemoveId === k.id ? "Click again to confirm" : "Remove"}
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+
+          <h4>Add a backup key</h4>
+          <p class="placeholder small">
+            {status.platformPasskeys
+              ? "Windows will ask where to save the backup passkey — pick a " +
+                "different authenticator than the primary (e.g. a USB " +
+                "security key or another provider)."
+              : "Insert only the new key (remove other security keys first), " +
+                "then enroll it. Touch the key when it blinks."}
+          </p>
+          <div class="settings-form">
+            <input
+              class="text-input"
+              type="text"
+              placeholder="Label (e.g. Backup USB key)"
+              value={label}
+              onInput={(e) => setLabel((e.target as HTMLInputElement).value)}
+            />
+            {!status.platformPasskeys && (
+              <input
+                class="text-input"
+                type="password"
+                placeholder="Key PIN (if it has one)"
+                value={pin}
+                onInput={(e) => setPin((e.target as HTMLInputElement).value)}
+              />
+            )}
+            <button class="primary" disabled={busy} onClick={addBackup}>
+              {busy ? "Waiting for the passkey…" : "Enroll backup key"}
+            </button>
+          </div>
+        </>
+      )}
+      {error && <p class="error">{error}</p>}
+
+      <IntercompanyLinksSection />
+
+      <TradeConverterSection />
+
+      <h3>Tally</h3>
+      <p class="placeholder">
+        Placeholder. Tally connection (host/port, default company) and
+        database maintenance (export, re-key) will live here.
+      </p>
+    </section>
+  );
+}
+
+/** Settings keys for the PDF→Markdown converter (mirrors the Rust
+ *  `trades::convert::CONVERTER_COMMAND_KEY` / `CONVERTER_ARGS_KEY`). Kept as
+ *  two separate fields — not one string split on spaces — so the command can
+ *  be a full path containing spaces (e.g. "C:\Program Files\...\docling.exe"). */
+const PDF_CONVERTER_COMMAND_KEY = "trades.pdfConverterCommand";
+const PDF_CONVERTER_ARGS_KEY = "trades.pdfConverterArgs";
+
+/** The command + arguments run to turn a PDF contract note into Markdown.
+ *  `{input}` is the source PDF; `{output}` (optional) is where the Markdown
+ *  is expected — it defaults to the input's own location with the extension
+ *  changed to `.md` (docling's own default), so most tools need no flags at
+ *  all. No shell is involved — arguments are split on spaces, substituted,
+ *  and passed straight to the command. */
+function TradeConverterSection() {
+  const [command, setCommand] = useState("");
+  const [args, setArgs] = useState("");
+  const [loaded, setLoaded] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    Promise.all([getSetting(PDF_CONVERTER_COMMAND_KEY), getSetting(PDF_CONVERTER_ARGS_KEY)])
+      .then(([c, a]) => {
+        setCommand(c ?? "");
+        setArgs(a ?? "");
+      })
+      .catch((e) => setError(String(e)))
+      .finally(() => setLoaded(true));
+  }, []);
+
+  const save = async () => {
+    setBusy(true);
+    setError(null);
+    setNote(null);
+    try {
+      await setSetting(PDF_CONVERTER_COMMAND_KEY, command.trim());
+      await setSetting(PDF_CONVERTER_ARGS_KEY, args.trim());
+      setNote("Saved.");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <h3>Trade import — PDF converter</h3>
+      <p class="placeholder small">
+        PDF contract notes are converted to Markdown by an external tool (e.g.{" "}
+        <a href="https://github.com/docling-project/docling" target="_blank" rel="noreferrer">
+          docling
+        </a>
+        ) before import — install it separately and point to it here. Use <code>{"{input}"}</code>{" "}
+        for the source PDF; leave arguments blank for plain <code>docling {"{input}"}</code>{" "}
+        usage (writes the Markdown next to the PDF, which is all most tools need). Add{" "}
+        <code>{"{output}"}</code> only if your tool needs an explicit <em>output directory</em>{" "}
+        flag (e.g. <code>{"--output {output}"}</code>) — it resolves to the PDF's own folder, so
+        the result lands in the same place either way. Leave the command blank to disable PDF
+        import (<code>.xml</code>/<code>.xlsx</code> contract notes still work).
+      </p>
+      <p class="placeholder small">
+        Command and arguments are separate fields (not split from one string), so a command path
+        containing spaces works. If you get "program not found" here but the command works in a
+        terminal, a GUI app usually can't see your shell's PATH — run <code>which docling</code>{" "}
+        (or <code>where docling</code> on Windows) in a terminal and use that full path as the
+        command instead.
+      </p>
+      <div class="import-inputs">
+        <div class="field">
+          <label for="pdf-conv-cmd">Command</label>
+          <input
+            id="pdf-conv-cmd"
+            class="text-input mono"
+            type="text"
+            placeholder="docling  (or a full path, e.g. /Users/you/.local/bin/docling)"
+            value={command}
+            disabled={!loaded}
+            onInput={(e) => setCommand((e.target as HTMLInputElement).value)}
+          />
+        </div>
+        <div class="field">
+          <label for="pdf-conv-args">Arguments</label>
+          <input
+            id="pdf-conv-args"
+            class="text-input mono"
+            type="text"
+            placeholder="{input}"
+            value={args}
+            disabled={!loaded}
+            onInput={(e) => setArgs((e.target as HTMLInputElement).value)}
+          />
+        </div>
+      </div>
+      <div class="btn-row">
+        <button class="primary" disabled={busy || !loaded} onClick={save}>
+          {busy ? "Saving…" : "Save"}
+        </button>
+      </div>
+      {note && <p class="cache-note">{note}</p>}
+      {error && <p class="error">{error}</p>}
+    </>
+  );
+}
+
+function groupLabel(kind: "familyLoan" | "addonCard"): string {
+  return kind === "familyLoan" ? "Family Loan" : "Add-on Card";
+}
+
+function ledgerOptions(ledgers: TallyLedger[]): ComboOption[] {
+  return ledgers.map((l) => ({
+    value: l.guid,
+    label: l.name,
+    hint: l.linkGroup ? groupLabel(l.linkGroup) : null,
+  }));
+}
+
+function IntercompanyLinksSection() {
+  const [links, setLinks] = useState<IntercompanyLink[]>([]);
+  const [companies, setCompanies] = useState<TallyCompany[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+
+  const [companyA, setCompanyA] = useState("");
+  const [ledgersA, setLedgersA] = useState<TallyLedger[]>([]);
+  const [ledgerAGuid, setLedgerAGuid] = useState("");
+
+  const [companyB, setCompanyB] = useState("");
+  const [ledgersB, setLedgersB] = useState<TallyLedger[]>([]);
+  const [ledgerBGuid, setLedgerBGuid] = useState("");
+
+  const loadLinks = async () => {
+    try {
+      setLinks(await listIntercompanyLinks());
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const loadCompanies = async (refresh: boolean) => {
+    try {
+      const r = await fetchCompanies(refresh);
+      setCompanies(r.companies);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  // All ledgers (not just bank), narrowed client-side to the linkable groups.
+  const loadLedgers = async (
+    company: string,
+    refresh: boolean,
+    setLedgers: (l: TallyLedger[]) => void,
+    setGuid: (fn: (prev: string) => string) => void
+  ) => {
+    if (!company) {
+      setLedgers([]);
+      setGuid(() => "");
+      return;
+    }
+    try {
+      const r = await fetchLedgers(company, false, refresh);
+      const linkable = r.ledgers.filter((l) => l.linkGroup !== null);
+      setLedgers(linkable);
+      setGuid((prev) => (linkable.some((l) => l.guid === prev) ? prev : ""));
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  useEffect(() => {
+    loadLinks();
+    loadCompanies(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    loadLedgers(companyA, false, setLedgersA, setLedgerAGuid);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [companyA]);
+  useEffect(() => {
+    loadLedgers(companyB, false, setLedgersB, setLedgerBGuid);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [companyB]);
+
+  const companyOptions: ComboOption[] = companies.map((c) => ({ value: c.name, label: c.name }));
+  const ledgerA = ledgersA.find((l) => l.guid === ledgerAGuid) ?? null;
+  const ledgerB = ledgersB.find((l) => l.guid === ledgerBGuid) ?? null;
+
+  // A ledger already on a link can't be picked again; the two sides must be
+  // in the same group (Family Loans <-> Family Loans, Add-on Cards <->
+  // Add-on Cards).
+  const linkedGuids = new Set(links.flatMap((l) => [l.ledgerAGuid, l.ledgerBGuid]));
+  const availableA = ledgersA.filter(
+    (l) => !linkedGuids.has(l.guid) && (!ledgerB || l.linkGroup === ledgerB.linkGroup)
+  );
+  const availableB = ledgersB.filter(
+    (l) => !linkedGuids.has(l.guid) && (!ledgerA || l.linkGroup === ledgerA.linkGroup)
+  );
+
+  // Changing side A can strand an already-picked side B in the other group;
+  // drop it rather than leave a stale, no-longer-selectable value.
+  useEffect(() => {
+    if (ledgerA && ledgerB && ledgerA.linkGroup !== ledgerB.linkGroup) setLedgerBGuid("");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ledgerAGuid]);
+
+  const canLink = !!(
+    ledgerA &&
+    ledgerB &&
+    companyA &&
+    companyB &&
+    companyA !== companyB &&
+    ledgerA.linkGroup === ledgerB.linkGroup
+  );
+
+  const link = async () => {
+    if (!canLink || !ledgerA || !ledgerB) return;
+    setBusy(true);
+    setError(null);
+    setNote(null);
+    try {
+      const result = await saveIntercompanyLink({
+        companyA,
+        ledgerAGuid: ledgerA.guid,
+        ledgerAName: ledgerA.name,
+        companyB,
+        ledgerBGuid: ledgerB.guid,
+        ledgerBName: ledgerB.name,
+      });
+      if (result.syncWarning) setNote(result.syncWarning);
+      setLedgerAGuid("");
+      setLedgerBGuid("");
+      await loadLinks();
+      await loadLedgers(companyA, true, setLedgersA, setLedgerAGuid);
+      await loadLedgers(companyB, true, setLedgersB, setLedgerBGuid);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const unlink = async (id: number) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await deleteIntercompanyLink(id);
+      await loadLinks();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const discover = async () => {
+    if (!companyA || !companyB || companyA === companyB) return;
+    setBusy(true);
+    setError(null);
+    setNote(null);
+    try {
+      const found = await discoverIntercompanyLinks(companyA, companyB);
+      setNote(
+        found.length > 0
+          ? `Found ${found.length} existing link(s) already set in Tally.`
+          : "No new links found."
+      );
+      await loadLinks();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <h3>Intercompany Accounts</h3>
+      <p class="placeholder small">
+        Links a "Family Loans" or "Add-on Cards" ledger in one company to its
+        counterpart in another. Linking writes the LINKEDCOMPANY/LINKEDLEDGER
+        custom fields to both ledgers in Tally.
+      </p>
+
+      <div class="intercompany-row">
+        <Combobox
+          options={companyOptions}
+          value={companyA}
+          onChange={setCompanyA}
+          onRefresh={() => loadCompanies(true)}
+          placeholder="Company A"
+        />
+        <Combobox
+          options={ledgerOptions(availableA)}
+          value={ledgerAGuid}
+          onChange={setLedgerAGuid}
+          onRefresh={() => loadLedgers(companyA, true, setLedgersA, setLedgerAGuid)}
+          placeholder="Ledger A"
+          disabled={!companyA}
+          emptyText="No linkable ledgers"
+        />
+        <span class="intercompany-arrow" aria-hidden="true">↔</span>
+        <Combobox
+          options={companyOptions}
+          value={companyB}
+          onChange={setCompanyB}
+          onRefresh={() => loadCompanies(true)}
+          placeholder="Company B"
+        />
+        <Combobox
+          options={ledgerOptions(availableB)}
+          value={ledgerBGuid}
+          onChange={setLedgerBGuid}
+          onRefresh={() => loadLedgers(companyB, true, setLedgersB, setLedgerBGuid)}
+          placeholder="Ledger B"
+          disabled={!companyB}
+          emptyText="No linkable ledgers"
+        />
+      </div>
+
+      <div class="btn-row">
+        <button class="primary" disabled={busy || !canLink} onClick={link}>
+          {busy ? "Working…" : "Link"}
+        </button>
+        <button
+          class="ghost"
+          disabled={busy || !companyA || !companyB || companyA === companyB}
+          onClick={discover}
+          title="Scan both companies for LINKEDCOMPANY/LINKEDLEDGER pairs already set in Tally but not tracked here"
+        >
+          Scan for existing links
+        </button>
+      </div>
+
+      {note && <p class="cache-note">{note}</p>}
+      {error && <p class="error">{error}</p>}
+
+      <table class="txn-table">
+        <thead>
+          <tr>
+            <th>Company A</th>
+            <th>Ledger A</th>
+            <th>Group</th>
+            <th>Company B</th>
+            <th>Ledger B</th>
+            <th>Group</th>
+            <th>Synced</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          {links.length === 0 && (
+            <tr>
+              <td colSpan={8} class="placeholder">
+                No links yet.
+              </td>
+            </tr>
+          )}
+          {links.map((l) => (
+            <tr key={l.id}>
+              <td>{l.companyA}</td>
+              <td>{l.ledgerAName}</td>
+              <td>{groupLabel(l.groupKindA)}</td>
+              <td>{l.companyB}</td>
+              <td>{l.ledgerBName}</td>
+              <td>{groupLabel(l.groupKindB)}</td>
+              <td>{l.syncedToTally ? "Yes" : "No"}</td>
+              <td>
+                <button class="link-btn" disabled={busy} onClick={() => unlink(l.id)}>
+                  Unlink
+                </button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </>
+  );
+}

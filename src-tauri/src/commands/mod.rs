@@ -1,0 +1,15 @@
+//! Tauri command handlers — the only IPC surface.
+//!
+//! Keep these thin: validate arguments, fetch state, delegate to the domain
+//! modules, map to `crate::error::Error`. Business logic does not live here.
+
+pub mod auth;
+pub mod expense;
+pub mod import;
+pub mod intercompany;
+pub mod rules;
+pub mod tally;
+pub mod trade_vouchers;
+pub mod trades;
+pub mod transactions;
+pub mod vouchers;

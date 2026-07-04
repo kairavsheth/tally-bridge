@@ -1,0 +1,114 @@
+//! Tally Bridge — application entry point and module map.
+//!
+//! Layering (top depends on bottom, never the reverse):
+//!
+//!   commands/    Tauri IPC surface; thin: validate args, call modules below
+//!   ------------------------------------------------------------------
+//!   csv_import/  bank statement parsing
+//!   trades/      broker contract-note / trade-report parsing + matching
+//!   classify/    suggestion engine (rules + history)
+//!   rules/       narration matching rule engine (pure, no I/O)
+//!   vouchers/    voucher XML generation from classified transactions
+//!   tally/       HTTP client + XML envelopes for Tally's local XML API
+//!   auth/        passkey login and DB key derivation
+//!   ------------------------------------------------------------------
+//!   db/          encrypted SQLite (SQLCipher) connection + migrations
+//!   models       serde domain types shared with the frontend
+//!   error        single error type for all commands
+
+mod auth;
+mod classify;
+mod commands;
+mod csv_import;
+mod db;
+mod error;
+mod expense;
+mod ingest;
+mod models;
+mod rules;
+mod state;
+mod tally;
+mod trades;
+mod vouchers;
+
+pub use error::{Error, Result};
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(state::AppState::new())
+        .invoke_handler(tauri::generate_handler![
+            commands::auth::auth_status,
+            commands::auth::list_fido_devices,
+            commands::auth::setup_database,
+            commands::auth::unlock_database,
+            commands::auth::lock_database,
+            commands::auth::enroll_backup_key,
+            commands::auth::remove_enrolled_key,
+            commands::import::import_statement,
+            commands::import::reevaluate_balance,
+            commands::import::confirm_import,
+            commands::import::list_statements,
+            commands::expense::import_expense_report,
+            commands::expense::confirm_expense_import,
+            commands::transactions::list_entries,
+            commands::transactions::get_entry,
+            commands::transactions::query_entries,
+            commands::transactions::entry_filter_context,
+            commands::transactions::set_entry_counterpart,
+            commands::transactions::set_entry_narration,
+            commands::transactions::delete_entry,
+            commands::transactions::suggest_contra_partner,
+            commands::transactions::merge_contra,
+            commands::transactions::unmerge_contra,
+            commands::transactions::link_fund_transfer,
+            commands::transactions::unlink_fund_transfer,
+            commands::transactions::clear_transfer_tag,
+            commands::transactions::confirm_cash_contra,
+            commands::transactions::convert_to_cash_contra,
+            commands::transactions::transfer_candidates,
+            commands::transactions::convert_to_contra,
+            commands::transactions::convert_to_transfer,
+            commands::transactions::convert_to_cross_posting,
+            commands::transactions::set_transfer_pair,
+            commands::transactions::bulk_delete_entries,
+            commands::transactions::restore_entry,
+            commands::transactions::bulk_restore,
+            commands::transactions::bulk_set_counterpart,
+            commands::transactions::bulk_set_narration,
+            commands::transactions::bulk_convert_regular,
+            commands::transactions::bulk_cross_post,
+            commands::transactions::entry_detail,
+            commands::transactions::clear_entry_counterpart,
+            commands::transactions::query_entry_ids,
+            commands::transactions::narration_field_options,
+            commands::transactions::bulk_apply_narration_template,
+            commands::transactions::get_setting,
+            commands::transactions::set_setting,
+            commands::rules::list_rules,
+            commands::rules::save_rule,
+            commands::rules::delete_rule,
+            commands::intercompany::list_intercompany_links,
+            commands::intercompany::save_intercompany_link,
+            commands::intercompany::delete_intercompany_link,
+            commands::intercompany::discover_intercompany_links,
+            commands::trades::import_trade_files,
+            commands::trades::confirm_trade_import,
+            commands::trades::list_trade_groups,
+            commands::trades::save_trade_review,
+            commands::trades::delete_trade_group,
+            commands::trades::restore_trade_group,
+            commands::tally::tally_ping,
+            commands::tally::fetch_companies,
+            commands::tally::fetch_ledgers,
+            commands::tally::fetch_stock_items,
+            commands::tally::fetch_godowns,
+            commands::vouchers::push_summary,
+            commands::vouchers::push_vouchers,
+            commands::trade_vouchers::trade_push_overview,
+            commands::trade_vouchers::push_trade_vouchers,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

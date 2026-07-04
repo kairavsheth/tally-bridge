@@ -1,0 +1,83 @@
+[package]
+name = "tally-bridge"
+version = "0.1.0"
+description = "Import bank statement CSVs, classify transactions, and create Tally vouchers via the local XML API"
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "tally_bridge_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+
+# CSV parsing
+csv = "1"
+
+# Trade import: broker contract notes / transaction reports arrive as .xls
+# (BIFF) and .xlsx workbooks; calamine reads both without any system deps.
+calamine = { version = "0.26", features = ["dates"] }
+
+# Trade import: recover client metadata from a contract-note PDF's text layer
+# (pure Rust, no system deps) to complement the docling markdown conversion.
+pdf-extract = "0.12"
+
+# Encrypted local storage: SQLCipher + OpenSSL both bundled, no system dependencies.
+rusqlite = { version = "0.32", features = ["bundled-sqlcipher", "bundled-sqlcipher-vendored-openssl", "chrono"] }
+
+# Tally local XML API over HTTP (no TLS needed for localhost).
+reqwest = { version = "0.12", default-features = false }
+
+# Async sleep for the launch-and-retry when Tally isn't running; `rt` for
+# `spawn_blocking`, used to shell out to the user's PDF→markdown converter
+# (docling) at import without blocking the async executor.
+tokio = { version = "1", features = ["time", "rt"] }
+quick-xml = "0.37"
+
+# Regex match kind for classification rules.
+regex = "1"
+
+# Key management for the encrypted DB: the master key is wrapped under
+# authenticator-derived KEKs (HKDF) using an AEAD; SHA-256 also hashes
+# statement files for import dedupe.
+sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+chacha20poly1305 = "0.10"
+rand = "0.8"
+base64 = "0.22"
+ctap-hid-fido2 = "3.5.11"
+zeroize = "1.8"
+
+# Windows passkey dialog (Windows Hello, password-manager passkey providers,
+# security keys) via the native WebAuthn API with the hmac-secret/PRF salts.
+# Win32_Security_Cryptography adds DPAPI (CryptProtectData/CryptUnprotectData).
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Networking_WindowsWebServices",
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Security_Cryptography",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+# `#[tokio::test]` for the async PDF-converter tests.
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[profile.release]
+# Minimal footprint is a design goal.
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
+panic = "abort"

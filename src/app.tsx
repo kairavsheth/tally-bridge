@@ -1,0 +1,170 @@
+import { useEffect, useState } from "preact/hooks";
+import { authStatus, lockDatabase } from "./lib/ipc";
+import type { AuthStatus } from "./lib/types";
+import { UnlockView } from "./features/auth/UnlockView";
+import { ImportView } from "./features/import/ImportView";
+import { ExpenseImportView } from "./features/expense/ExpenseImportView";
+import { TradeImportView } from "./features/trades/TradeImportView";
+import { TradeReviewView } from "./features/trades/TradeReviewView";
+import { ClassifyView } from "./features/classify/ClassifyView";
+// PARKED: the Classification Rules screen is hidden until the rules engine is
+// finished (rule persistence is unimplemented, so it would be a no-op). Keep
+// this import, the MENU entry and the render below ready to uncomment together.
+// import { RulesView } from "./features/rules/RulesView";
+import { VouchersView } from "./features/vouchers/VouchersView";
+import { TradeVouchersView } from "./features/vouchers/TradeVouchersView";
+import { SettingsView } from "./features/settings/SettingsView";
+
+type Screen =
+  | "import"
+  | "expense"
+  | "trades"
+  | "tradeReview"
+  | "classify"
+  | "rules"
+  | "vouchers"
+  | "tradeVouchers"
+  | "settings";
+
+interface MenuItem {
+  id: Screen;
+  label: string;
+  access: string; // access key letter (Alt+letter)
+}
+
+// Gateway menu. "Day Book" stands in for the current Classify screen, which
+// will grow beyond classification later.
+const MENU: MenuItem[] = [
+  { id: "import", label: "Import Statement", access: "s" },
+  { id: "expense", label: "Import Expense", access: "e" },
+  { id: "trades", label: "Import Trades", access: "t" },
+  { id: "tradeReview", label: "Review Trades", access: "w" },
+  { id: "classify", label: "Day Book", access: "d" },
+  // PARKED (see import above): { id: "rules", label: "Classification Rules", access: "r" },
+  { id: "vouchers", label: "Push to Tally", access: "p" },
+  { id: "tradeVouchers", label: "Push Trades to Tally", access: "u" },
+  // Settings moves off "s" (now Import's) to "g" (settinGs).
+  { id: "settings", label: "Settings", access: "g" },
+];
+
+/** Render a label with its access-key letter highlighted (first match). */
+function withAccessKey(label: string, access: string) {
+  const i = label.toLowerCase().indexOf(access.toLowerCase());
+  if (i < 0) return <>{label}</>;
+  return (
+    <>
+      {label.slice(0, i)}
+      <span class="ak">{label[i]}</span>
+      {label.slice(i + 1)}
+    </>
+  );
+}
+
+export function App() {
+  const [screen, setScreen] = useState<Screen>("import");
+  const [auth, setAuth] = useState<AuthStatus | null>(null);
+
+  useEffect(() => {
+    authStatus()
+      .then(setAuth)
+      .catch(() =>
+        setAuth({
+          initialized: false,
+          unlocked: false,
+          devMode: false,
+          platformPasskeys: false,
+          fidoDevices: [],
+          keys: [],
+        })
+      );
+  }, []);
+
+  const lock = async () => {
+    try {
+      setAuth(await lockDatabase());
+    } catch {
+      authStatus().then(setAuth);
+    }
+  };
+
+  // Tally-style access keys: Alt+<letter> jumps to a screen, Alt+L locks.
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (!e.altKey) return;
+    const k = e.key.toLowerCase();
+    if (k === "l") {
+      e.preventDefault();
+      lock();
+      return;
+    }
+    const target = MENU.find((m) => m.access === k);
+    if (target) {
+      e.preventDefault();
+      setScreen(target.id);
+    }
+  };
+
+  if (!auth) return null; // checking lock state
+  if (!auth.unlocked) return <UnlockView status={auth} onAuthChanged={setAuth} />;
+
+  const current = MENU.find((m) => m.id === screen);
+
+  return (
+    <div class="tally-app" onKeyDown={onKeyDown} tabindex={-1}>
+      <header class="titlebar">
+        <span class="title-brand">TALLY&nbsp;BRIDGE</span>
+        <span class="title-sep">Gateway of Tally Bridge</span>
+        <button class="title-lock" onClick={lock} title="Lock (Alt+L)">
+          🔒 {withAccessKey("Lock", "l")}
+        </button>
+      </header>
+
+      <div class="tally-body">
+        <nav class="gateway" aria-label="Gateway menu">
+          <div class="gateway-head">Gateway</div>
+          {MENU.map((m) => (
+            <button
+              key={m.id}
+              class={screen === m.id ? "gateway-item active" : "gateway-item"}
+              onClick={() => setScreen(m.id)}
+            >
+              {withAccessKey(m.label, m.access)}
+            </button>
+          ))}
+        </nav>
+
+        {/*
+          Switching screen (e.g. Alt+S) remounts the view, so each screen is
+          responsible for focusing its first control on mount to keep the
+          keyboard flow going — ImportView autofocuses its Company picker.
+          When the other screens are built out, do the same there.
+        */}
+        <main class="content">
+          {screen === "import" && <ImportView />}
+          {screen === "expense" && <ExpenseImportView />}
+          {screen === "trades" && <TradeImportView />}
+          {screen === "tradeReview" && <TradeReviewView />}
+          {screen === "classify" && <ClassifyView />}
+          {/* PARKED (see import above): {screen === "rules" && <RulesView />} */}
+          {screen === "vouchers" && <VouchersView />}
+          {screen === "tradeVouchers" && <TradeVouchersView />}
+          {screen === "settings" && <SettingsView />}
+        </main>
+      </div>
+
+      <footer class="fkey-bar">
+        {MENU.map((m) => (
+          <button
+            key={m.id}
+            class={screen === m.id ? "fkey active" : "fkey"}
+            onClick={() => setScreen(m.id)}
+            title={`Alt+${m.access.toUpperCase()}`}
+          >
+            <kbd>Alt+{m.access.toUpperCase()}</kbd> {m.label}
+          </button>
+        ))}
+        <span class="fkey-spacer" />
+        <span class="statusbar">{current?.label}</span>
+      </footer>
+    </div>
+  );
+}

@@ -1,0 +1,21 @@
+# Node
+node_modules/
+dist/
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Local data (never commit databases or statements)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.csv
+!fixtures/**/*.csv
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.log
