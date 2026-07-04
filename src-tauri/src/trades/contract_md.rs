@@ -137,6 +137,30 @@ pub fn parse_with_meta(md: &str, meta: MdMeta) -> Result<ParsedTradeFile> {
         }
     }
 
+    // Reconciliation: obligation minus every charge (cost debits it, a credit
+    // adds it back) should equal the printed net receivable/(payable) — an
+    // independent cross-check on the charges block, catching e.g. a charge
+    // parsed with the wrong sign (a credit read as a cost, or vice versa).
+    // Unlike the trades-vs-obligation check above, these three figures are all
+    // computed within the *same* printed table by the *same* arithmetic, so a
+    // much tighter tolerance is used — loose enough for a paisa or two of the
+    // broker's own component rounding, tight enough to catch even a small
+    // mis-signed charge (a rounding line is often under ₹1 itself).
+    if let (Some(obl), Some(net)) = (obligation, net_obligation) {
+        let charge_total: i64 = group_charges.iter().map(|c| c.amount).sum();
+        let computed_net = obl - charge_total;
+        if (computed_net - net).abs() > 5 {
+            warnings.push(format!(
+                "obligation (₹{:.2}) minus charges (₹{:.2}) is ₹{:.2}, which does not reconcile \
+                 with the printed net amount (₹{:.2}) — check the charges parse",
+                obl as f64 / 100.0,
+                charge_total as f64 / 100.0,
+                computed_net as f64 / 100.0,
+                net as f64 / 100.0,
+            ));
+        }
+    }
+
     let investor = meta.investor.clone().unwrap_or_default();
     if investor.trim().is_empty() {
         warnings.push("no investor name found — set it before saving".into());
@@ -660,7 +684,12 @@ fn parse_charges_table(
             continue;
         }
         let ll = label.to_lowercase();
-        if ll.contains("settlement") || ll == "description" {
+        // A settlement-number row can have its cells scrambled ("Number |
+        // 2024722 | Settlement |" instead of "Settlement Number | 2024722 |"),
+        // so "settlement" is looked for across the whole row, not just the
+        // label — otherwise the settlement number itself gets misread as a
+        // bogus charge amount.
+        if ll == "description" || row.iter().any(|c| c.to_lowercase().contains("settlement")) {
             continue;
         }
         // Value = the last cell that parses (the Total / Net Total column).
@@ -1094,7 +1123,12 @@ Trade Date :
 | Settlement Number | 2024846 |  |  |
 | Pay In/Pay Out Obligation | 179077.60 CR |  | 179077.60 CR |
 | Taxable Value Of Supply (Demat Chgs) | 20.00 DR |  | 20.00 DR |
+| Taxable Value Of Supply (Toc Nse Exchange) | 5.18 DR |  | 5.18 DR |
 | Taxable Value Of Supply (Brokerage) | 40.00 DR |  | 40.00 DR |
+| Taxable Value Of Supply (Ipftoc) | 0.17 DR |  | 0.17 DR |
+| Taxable Value Of Supply (Rounding1) | 0.06 DR |  | 0.06 DR |
+| Taxable Value Of Supply (Sebitoc) | 0.18 DR |  | 0.18 DR |
+| Taxable Value Of Supply (Toc Bse Exchange) | 0.18 DR |  | 0.18 DR |
 | IGST* RATE:18% AMOUNT (RS.) | 11.83 DR |  | 11.83 DR |
 | Securities Transactions Tax (Rs.) | 179.00 DR |  | 179.00 DR |
 | Net Amount Receivable/Payable By Client | 178821.00 CR |  | 178821.00 CR |
@@ -1125,7 +1159,10 @@ Trade Date :
         assert_eq!(g.trades[2].isin.as_deref(), Some("INE299N01021"));
 
         // Charge rows are not mistaken for trades, nor trade rows for charges.
-        assert_eq!(kinds(&f), vec!["demat", "brokerage", "gstIgst", "stt"]);
+        assert_eq!(
+            kinds(&f),
+            vec!["demat", "exchangeTxn", "brokerage", "ipft", "other", "sebi", "exchangeTxn", "gstIgst", "stt"]
+        );
         assert_eq!(g.net_obligation, Some(17_882_100));
         assert!(f.warnings.is_empty(), "should reconcile: {:?}", f.warnings);
     }
@@ -1156,7 +1193,7 @@ Trade Date :
 | Taxable Value Of Supply (Brokerage) | 20.00 DR |  | 20.00 DR |
 | Stamp Duty (Rs.) | 8.00 DR |  | 8.00 DR |
 | Securities Transactions Tax (Rs.) | 53.00 DR |  | 53.00 DR |
-| Net Amount Receivable/Payable By Client | 53415.00 DR |  | 53415.00 DR |
+| Net Amount Receivable/Payable By Client | 53409.00 DR |  | 53409.00 DR |
 "#;
 
     #[test]
@@ -1173,7 +1210,7 @@ Trade Date :
         assert_eq!(t.isin.as_deref(), Some("INE377Y01014"));
 
         assert_eq!(kinds(&f), vec!["brokerage", "stampDuty", "stt"]);
-        assert_eq!(g.net_obligation, Some(-5_341_500));
+        assert_eq!(g.net_obligation, Some(-5_340_900));
         assert!(f.warnings.is_empty(), "should reconcile: {:?}", f.warnings);
     }
 
@@ -1183,6 +1220,44 @@ Trade Date :
         let md = NJ_MD.replace("35910.00 CR | 35910.00 CR", "999.00 CR | 999.00 CR");
         let f = parse(&md).unwrap();
         assert!(f.warnings.iter().any(|w| w.contains("reconcile")), "{:?}", f.warnings);
+    }
+
+    #[test]
+    fn charges_reconciliation_catches_a_mis_signed_charge() {
+        // The regression this guards against: Rounding1 flipped to CR (a
+        // credit) but the printed net left as it was for the all-DR case — a
+        // stand-in for a charge parsed with the wrong sign (as `.abs()` used
+        // to do to every charge, turning a credit into a cost). Obligation
+        // minus charges no longer matches the document's own printed net, and
+        // — unlike the coarser trades-vs-obligation check — this one is tight
+        // enough to catch it even though a rounding line is under ₹1.
+        let md = NJ_MD.replace("Rounding1) | 0.24 DR | 0.24 DR", "Rounding1) | 0.24 CR | 0.24 CR");
+        let f = parse(&md).unwrap();
+        assert!(
+            f.warnings.iter().any(|w| w.contains("does not reconcile") && w.contains("net amount")),
+            "{:?}",
+            f.warnings
+        );
+    }
+
+    #[test]
+    fn scrambled_settlement_number_row_is_not_read_as_a_charge() {
+        // docling occasionally scrambles the "Settlement Number" row's cells
+        // ("Number | 2024722 | Settlement |" instead of "Settlement Number |
+        // 2024722 |"). A label-only check misses it (the first cell is just
+        // "Number"), so the settlement number itself was misread as a bogus
+        // charge — caught by the charges-reconciliation check above.
+        let md = NJ_MD.replace(
+            "| Settlement Number | 2526701 |  |",
+            "| Number | 2526701 | Settlement |",
+        );
+        let f = parse(&md).unwrap();
+        assert!(
+            f.groups[0].charges.iter().all(|c| c.name != "Number"),
+            "{:?}",
+            f.groups[0].charges
+        );
+        assert!(f.warnings.is_empty(), "{:?}", f.warnings);
     }
 
     #[test]

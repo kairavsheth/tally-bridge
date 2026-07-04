@@ -357,8 +357,19 @@ columns = a group of one.
   either way (Tally: negative = debit, positive = credit) with no special
   casing. `trade_charges.amount` has no non-negative `CHECK` (migration
   `0013` dropped the one migration `0010` shipped with, which had assumed the
-  same wrong always-positive convention). **Dividend records are never
-  imported** (counted as `skipped_dividends`).
+  same wrong always-positive convention). **Two independent reconciliation
+  checks** run per `contract_md` group (each just a warning, never a hard
+  error): trades (Σsells − Σbuys) against the printed pay-in/pay-out
+  obligation (±₹1, since that compares two independently-rounded figures);
+  and — the one that actually catches a mis-parsed charge — obligation minus
+  every charge against the printed net receivable/(payable) (±5 paise, tight,
+  since all three figures come from the same table's own arithmetic). The
+  second check is what would have caught (and, once added, immediately did
+  catch on a real sample) both a charge parsed with the wrong sign and a
+  scrambled "Settlement Number" row being misread as a bogus charge (its
+  label-only detection now scans the whole row, not just the first cell, for
+  documents where docling reorders that row's cells). **Dividend records are
+  never imported** (counted as `skipped_dividends`).
 - **Broker** is normalized to a slug (`broker_slug`). A note that doesn't
   name its broker gets an editable broker field in the UI; committing it
   re-runs the preview with the `brokers` override — the broker is part of
