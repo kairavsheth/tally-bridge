@@ -2614,6 +2614,25 @@ button.txn-ref {
   gap: 10px;
 }
 
+/* Pending review: a required slot in the expanded editor is still empty
+   (a charge without an expense ledger, a required inventory/broker ledger
+   not yet assigned). Flagged red so it can't be missed before pushing. */
+.trade-detail .field.pending > label {
+  color: #8a0019;
+  font-weight: 600;
+}
+.trade-detail .field.pending .combobox,
+.trade-detail .field.pending input {
+  border-color: #d4485f;
+  box-shadow: 0 0 0 1px #d4485f33;
+}
+.trade-subtable tr.pending > td {
+  background: #fdecef;
+}
+.trade-subtable tr.pending > td:first-child {
+  box-shadow: inset 3px 0 #d4485f;
+}
+
 /* --- Push to Tally (home / summary + voucher creation) --- */
 
 .push-view {

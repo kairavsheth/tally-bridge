@@ -413,6 +413,10 @@ function GroupRow({
   const gross = g.trades.reduce((s, t) => s + (t.action === "sell" ? -t.amount : t.amount), 0);
   const symbols = [...new Set(g.trades.map((t) => t.symbol))].join(", ");
   const readOnly = g.deleted || !!g.tallyVoucherId;
+  const need = neededInventoryLedgers(g);
+  // A required slot still empty (only worth flagging on an editable group).
+  const pending = (empty: boolean, required = true) =>
+    !readOnly && required && empty ? " pending" : "";
 
   const companyOptions = companies.map((c) => ({ value: c, label: c }));
   const ledgerOptions = ledgers.map((l) => ({ value: l.guid, label: l.name }));
@@ -441,7 +445,7 @@ function GroupRow({
           <td colSpan={8}>
             <div class="trade-detail">
               <div class="import-inputs">
-                <div class="field">
+                <div class={`field${pending(!draft.company)}`}>
                   <label>Company</label>
                   <Combobox
                     options={companyOptions}
@@ -452,7 +456,7 @@ function GroupRow({
                     autoFocus={!readOnly}
                   />
                 </div>
-                <div class="field">
+                <div class={`field${pending(!draft.brokerLedgerGuid)}`}>
                   <label>Broker / demat ledger (pay-in/out obligation)</label>
                   <div class="row-inline">
                     <Combobox
@@ -469,10 +473,10 @@ function GroupRow({
                     </button>
                   </div>
                 </div>
-                <div class="field">
+                <div class={`field${pending(!draft.sharesLedgerGuid, need.shares)}`}>
                   <label>
                     Shares ledger (inventory)
-                    {neededInventoryLedgers(g).shares && <span class="req"> · required</span>}
+                    {need.shares && <span class="req"> · required</span>}
                   </label>
                   <Combobox
                     options={ledgerOptions}
@@ -484,10 +488,10 @@ function GroupRow({
                     emptyText="No ledgers cached — refresh"
                   />
                 </div>
-                <div class="field">
+                <div class={`field${pending(!draft.etfLedgerGuid, need.etf)}`}>
                   <label>
                     ETF ledger (inventory)
-                    {neededInventoryLedgers(g).etf && <span class="req"> · required</span>}
+                    {need.etf && <span class="req"> · required</span>}
                   </label>
                   <Combobox
                     options={ledgerOptions}
@@ -576,7 +580,7 @@ function GroupRow({
                   </thead>
                   <tbody>
                     {g.charges.map((c) => (
-                      <tr key={c.id}>
+                      <tr key={c.id} class={pending(!(draft.chargeLedgers[c.id] ?? "")).trim()}>
                         <td title={c.kind}>{c.name}</td>
                         <td class="num">{formatRupees(c.amount)}</td>
                         <td>
