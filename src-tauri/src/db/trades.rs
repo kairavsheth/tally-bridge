@@ -165,8 +165,9 @@ pub fn save_file(conn: &mut Connection, file: &ConfirmTradeFile) -> Result<FileS
             "INSERT INTO trade_groups
                 (import_id, broker, investor, demat, trade_date, contract_no, source_kind,
                  company, broker_ledger_guid, broker_ledger_name,
-                 shares_ledger_guid, shares_ledger_name, godown, net_obligation)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                 shares_ledger_guid, shares_ledger_name, etf_ledger_guid, etf_ledger_name,
+                 godown, net_obligation)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
             params![
                 import_id,
                 file.broker,
@@ -180,6 +181,8 @@ pub fn save_file(conn: &mut Connection, file: &ConfirmTradeFile) -> Result<FileS
                 group.broker_ledger_name,
                 group.shares_ledger_guid,
                 group.shares_ledger_name,
+                group.etf_ledger_guid,
+                group.etf_ledger_name,
                 group.godown,
                 group.net_obligation,
             ],
@@ -257,7 +260,7 @@ pub fn group_row(conn: &Connection, id: i64) -> Result<Option<TradeGroupRow>> {
                     g.source_kind, g.company, g.broker_ledger_guid, g.broker_ledger_name,
                     g.shares_ledger_guid, g.shares_ledger_name, g.godown, g.net_obligation,
                     g.narration, g.tally_voucher_id, g.deleted, g.deleted_comment,
-                    i.file_name, i.imported_at
+                    i.file_name, i.imported_at, g.etf_ledger_guid, g.etf_ledger_name
              FROM trade_groups g JOIN trade_imports i ON i.id = g.import_id
              WHERE g.id = ?1",
             [id],
@@ -275,6 +278,8 @@ pub fn group_row(conn: &Connection, id: i64) -> Result<Option<TradeGroupRow>> {
                     broker_ledger_name: r.get(9)?,
                     shares_ledger_guid: r.get(10)?,
                     shares_ledger_name: r.get(11)?,
+                    etf_ledger_guid: r.get(20)?,
+                    etf_ledger_name: r.get(21)?,
                     godown: r.get(12)?,
                     net_obligation: r.get(13)?,
                     narration: r.get(14)?,
@@ -359,7 +364,8 @@ pub fn apply_review_patch(conn: &mut Connection, patch: &TradeReviewPatch) -> Re
     tx.execute(
         "UPDATE trade_groups SET
             company = ?2, broker_ledger_guid = ?3, broker_ledger_name = ?4,
-            shares_ledger_guid = ?5, shares_ledger_name = ?6, godown = ?7, narration = ?8
+            shares_ledger_guid = ?5, shares_ledger_name = ?6, godown = ?7, narration = ?8,
+            etf_ledger_guid = ?9, etf_ledger_name = ?10
          WHERE id = ?1",
         params![
             patch.group_id,
@@ -370,6 +376,8 @@ pub fn apply_review_patch(conn: &mut Connection, patch: &TradeReviewPatch) -> Re
             patch.shares_ledger_name,
             patch.godown,
             patch.narration,
+            patch.etf_ledger_guid,
+            patch.etf_ledger_name,
         ],
     )?;
     for c in &patch.charges {
@@ -544,6 +552,8 @@ mod tests {
             broker_ledger_name: None,
             shares_ledger_guid: None,
             shares_ledger_name: None,
+            etf_ledger_guid: None,
+            etf_ledger_name: None,
             godown: None,
             resolution: None,
         }
@@ -709,6 +719,8 @@ mod tests {
                 broker_ledger_name: None,
                 shares_ledger_guid: None,
                 shares_ledger_name: None,
+                etf_ledger_guid: None,
+                etf_ledger_name: None,
                 godown: None,
                 narration: None,
                 charges: vec![],
@@ -758,6 +770,8 @@ mod tests {
                 broker_ledger_name: Some("Broker - Zerodha".into()),
                 shares_ledger_guid: Some("sh-guid".into()),
                 shares_ledger_name: Some("Shares".into()),
+                etf_ledger_guid: None,
+                etf_ledger_name: Some("ETF".into()),
                 godown: Some("Zerodha Broking".into()),
                 narration: Some("Contract booked".into()),
                 charges: vec![crate::models::ChargeLedgerPatch {
@@ -787,6 +801,8 @@ mod tests {
                 broker_ledger_name: None,
                 shares_ledger_guid: None,
                 shares_ledger_name: None,
+                etf_ledger_guid: None,
+                etf_ledger_name: None,
                 godown: None,
                 narration: None,
                 charges: vec![crate::models::ChargeLedgerPatch {
@@ -812,6 +828,8 @@ mod tests {
                 broker_ledger_name: None,
                 shares_ledger_guid: None,
                 shares_ledger_name: None,
+                etf_ledger_guid: None,
+                etf_ledger_name: None,
                 godown: None,
                 narration: None,
                 charges: vec![],

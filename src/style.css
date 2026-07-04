@@ -563,6 +563,12 @@ body {
   color: #555;
 }
 
+/* "· required" hint on an inventory-ledger label the note actually needs. */
+.field label .req {
+  color: #8a0019;
+  font-weight: 600;
+}
+
 .field select,
 .file-btn {
   font: inherit;

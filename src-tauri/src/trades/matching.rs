@@ -95,12 +95,39 @@ pub fn suggest_broker_ledger<'a>(ledgers: &'a [TallyLedger], broker: &str) -> Op
     best.map(|(l, _)| l)
 }
 
-/// The inventory ledger — trades always book under a "Shares" ledger.
+/// The inventory ledger for equity shares — a "Shares" ledger.
 pub fn suggest_shares_ledger(ledgers: &[TallyLedger]) -> Option<&TallyLedger> {
+    suggest_inventory_ledger(ledgers, "shares")
+}
+
+/// The inventory ledger for ETF / mutual-fund units — an "ETF" ledger.
+pub fn suggest_etf_ledger(ledgers: &[TallyLedger]) -> Option<&TallyLedger> {
+    suggest_inventory_ledger(ledgers, "etf")
+}
+
+/// Find an inventory ledger by name (exact match preferred, else a prefix).
+fn suggest_inventory_ledger<'a>(ledgers: &'a [TallyLedger], name: &str) -> Option<&'a TallyLedger> {
     ledgers
         .iter()
-        .find(|l| norm(&l.name) == "shares")
-        .or_else(|| ledgers.iter().find(|l| norm(&l.name).starts_with("shares")))
+        .find(|l| norm(&l.name) == name)
+        .or_else(|| ledgers.iter().find(|l| norm(&l.name).starts_with(name)))
+}
+
+/// Whether a trade is an ETF / mutual-fund unit (books under the "ETF" ledger)
+/// rather than an equity share (the "Shares" ledger). The ISIN is decisive —
+/// its 3rd character is `E` for equity and `F` for mutual-fund units (all
+/// Indian ETFs are `INF…`) — falling back to the security name naming an ETF
+/// only when no (or an unusual) ISIN is present.
+pub fn is_etf(isin: Option<&str>, symbol: &str, security_name: Option<&str>) -> bool {
+    if let Some(t) = isin.map(str::trim).filter(|s| s.len() == 12) {
+        match t.as_bytes()[2].to_ascii_uppercase() {
+            b'F' => return true,  // mutual-fund unit / ETF
+            b'E' => return false, // equity share — decisive, ignore the name
+            _ => {}               // debt etc.: fall through to the name
+        }
+    }
+    let hay = format!("{} {}", symbol, security_name.unwrap_or("")).to_lowercase();
+    hay.contains("etf") || hay.contains("bees")
 }
 
 /// An expense ledger for a normalized charge kind (e.g. stt → "Exps -
@@ -321,5 +348,29 @@ mod tests {
         // would beat it; with no better candidate it is still suggested.
         assert_eq!(suggest_charge_ledger(&ledgers, "stampDuty").unwrap().name, "Stamp Collection");
         assert!(suggest_charge_ledger(&ledgers, "other").is_none());
+    }
+
+    #[test]
+    fn etf_detection_keys_on_isin_then_name() {
+        // ISIN is decisive: INF… = mutual-fund unit / ETF, INE… = equity.
+        assert!(is_etf(Some("INF769K01JP9"), "GOLDETF", Some("Mirae Asset Mutual Fund")));
+        assert!(!is_etf(Some("INE377Y01014"), "BAJAJHFL", Some("Bajaj Housing Finance")));
+        // An INE equity is a share even if its name coincidentally says "ETF".
+        assert!(!is_etf(Some("INE000A01001"), "ETFISH LTD", None));
+        // No ISIN → fall back to the name (ETF / BeES).
+        assert!(is_etf(None, "GOLDBEES", None));
+        assert!(is_etf(None, "NIFTYETF", None));
+        assert!(!is_etf(None, "HDFCBANK", Some("HDFC Bank Ltd")));
+    }
+
+    #[test]
+    fn suggests_shares_and_etf_ledgers_separately() {
+        let ledgers = vec![ledger("Shares"), ledger("ETF"), ledger("Cash")];
+        assert_eq!(suggest_shares_ledger(&ledgers).unwrap().name, "Shares");
+        assert_eq!(suggest_etf_ledger(&ledgers).unwrap().name, "ETF");
+        // No ETF ledger in the book → None (the group is then blocked at push
+        // with a clear message if it has ETF trades).
+        let no_etf = vec![ledger("Shares")];
+        assert!(suggest_etf_ledger(&no_etf).is_none());
     }
 }

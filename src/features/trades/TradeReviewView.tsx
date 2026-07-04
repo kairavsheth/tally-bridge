@@ -12,7 +12,13 @@ import {
   saveTradeReview,
 } from "../../lib/ipc";
 import type { TallyLedger, TradeGroupRow, TradeReviewPatch } from "../../lib/types";
-import { actionLabel, chargesTotal, formatRate, formatRupees } from "./format";
+import {
+  actionLabel,
+  chargesTotal,
+  formatRate,
+  formatRupees,
+  neededInventoryLedgers,
+} from "./format";
 
 /** Draft edits for one expanded group (ledger fields keyed by GUID; stock
  *  items and the godown by name — voucher XML references those by name). */
@@ -20,6 +26,7 @@ interface Draft {
   company: string;
   brokerLedgerGuid: string;
   sharesLedgerGuid: string;
+  etfLedgerGuid: string;
   godown: string;
   narration: string;
   stockItems: Record<number, string>; // line id -> stock item
@@ -31,6 +38,7 @@ function draftFrom(g: TradeGroupRow): Draft {
     company: g.company ?? "",
     brokerLedgerGuid: g.brokerLedgerGuid ?? "",
     sharesLedgerGuid: g.sharesLedgerGuid ?? "",
+    etfLedgerGuid: g.etfLedgerGuid ?? "",
     godown: g.godown ?? "",
     narration: g.narration ?? "",
     stockItems: Object.fromEntries(g.trades.map((t) => [t.id, t.stockItem])),
@@ -52,12 +60,16 @@ function nameOptions(names: string[], current: string) {
   return opts;
 }
 
-/** Everything a non-corporate-action group needs before it can become a voucher. */
+/** Everything a non-corporate-action group needs before it can become a voucher.
+ *  The Shares/ETF ledger is required only when the note actually has that kind
+ *  of trade (a mixed note needs both). */
 function isReady(g: TradeGroupRow): boolean {
+  const need = neededInventoryLedgers(g);
   return (
     !!g.company &&
     !!g.brokerLedgerGuid &&
-    !!g.sharesLedgerGuid &&
+    (!need.shares || !!g.sharesLedgerGuid) &&
+    (!need.etf || !!g.etfLedgerGuid) &&
     g.charges.every((c) => !!c.ledgerGuid)
   );
 }
@@ -175,6 +187,10 @@ export function TradeReviewView() {
         sharesLedgerGuid: draft.sharesLedgerGuid || null,
         sharesLedgerName: draft.sharesLedgerGuid
           ? named(draft.sharesLedgerGuid, g.sharesLedgerGuid, g.sharesLedgerName)
+          : null,
+        etfLedgerGuid: draft.etfLedgerGuid || null,
+        etfLedgerName: draft.etfLedgerGuid
+          ? named(draft.etfLedgerGuid, g.etfLedgerGuid, g.etfLedgerName)
           : null,
         godown: draft.godown.trim() || null,
         narration: draft.narration.trim() || null,
@@ -310,6 +326,7 @@ export function TradeReviewView() {
                           company,
                           brokerLedgerGuid: "",
                           sharesLedgerGuid: "",
+                          etfLedgerGuid: "",
                           godown: "",
                           chargeLedgers: {},
                         }
@@ -453,11 +470,29 @@ function GroupRow({
                   </div>
                 </div>
                 <div class="field">
-                  <label>Shares ledger (inventory)</label>
+                  <label>
+                    Shares ledger (inventory)
+                    {neededInventoryLedgers(g).shares && <span class="req"> · required</span>}
+                  </label>
                   <Combobox
                     options={ledgerOptions}
                     value={draft.sharesLedgerGuid}
                     onChange={(v) => onDraft({ sharesLedgerGuid: v })}
+                    onRefresh={onRefreshLedgers}
+                    placeholder={draft.company ? "Type to filter ledgers…" : "Pick a company first"}
+                    disabled={readOnly || !draft.company}
+                    emptyText="No ledgers cached — refresh"
+                  />
+                </div>
+                <div class="field">
+                  <label>
+                    ETF ledger (inventory)
+                    {neededInventoryLedgers(g).etf && <span class="req"> · required</span>}
+                  </label>
+                  <Combobox
+                    options={ledgerOptions}
+                    value={draft.etfLedgerGuid}
+                    onChange={(v) => onDraft({ etfLedgerGuid: v })}
                     onRefresh={onRefreshLedgers}
                     placeholder={draft.company ? "Type to filter ledgers…" : "Pick a company first"}
                     disabled={readOnly || !draft.company}

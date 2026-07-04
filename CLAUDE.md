@@ -389,8 +389,9 @@ columns = a group of one.
   several *entities* share the FY — "… Desai 2425" vs "… Desai - HUF 2425" —
   the company whose name minus the FY suffix equals the investor exactly
   wins), broker → party ledger (word match on the slug, prefers
-  broker/margin/demat names), "Shares" ledger, charge kind → expense ledger
-  (keyword scored, prefers Exps/(Trading) names), broker → **godown**
+  broker/margin/demat names), the inventory ledgers ("Shares" for equity +
+  "ETF" for mutual-fund units, routed per trade by ISIN via `is_etf`), charge
+  kind → expense ledger (keyword scored, prefers Exps/(Trading) names), broker → **godown**
   (godowns represent the broker/demat holdings sit in). Stock item defaults
   to the symbol, snapped to Tally's canonical stock-item name when one
   matches (case/spacing-insensitive).
@@ -416,7 +417,8 @@ transaction per file).
 
 The Review Trades screen lists stored groups (filter text + show-deleted
 toggle); clicking a row expands an inline editor for **company**, **broker
-(pay-in/pay-out obligation) ledger**, **Shares ledger**, **godown**,
+(pay-in/pay-out obligation) ledger**, **Shares ledger** + **ETF ledger** (each
+flagged "required" only when the note has that kind of trade), **godown**,
 **narration**, per-trade **stock items** and per-charge **expense ledgers** —
 saved atomically via `save_trade_review` (rejected once pushed to Tally or
 while deleted). Stock items and godowns are **name-keyed dropdowns** fed from
@@ -448,11 +450,26 @@ Grouped **by company**, with **two tabs** and a **per-company confirm**:
 voucher** (matches the verified template) from a single intermediate that also
 produces the preview (`trade::preview`), so XML and UI never diverge: the
 broker ledger is the party side (buys + charges − sells), inventory books
-under the **Shares ledger** (buys Dr / sells Cr, one `INVENTORYALLOCATIONS.LIST`
+under an **inventory ledger** (buys Dr / sells Cr, one `INVENTORYALLOCATIONS.LIST`
 per line), **each charge debits its own expense ledger**, and every inventory
 line carries a `BATCHALLOCATIONS.LIST`. A stable `REMOTEID =
 TALLYBRIDGE-TRADE-{groupId}` makes a re-push ALTER, not duplicate.
 Corporate-action groups refuse to render (pending).
+
+**Shares vs ETF inventory ledger**: a group carries **two** inventory ledgers —
+`shares_ledger` (equity) and `etf_ledger` (mutual-fund units) — and each trade
+**line** is routed to one of them by `trades::matching::is_etf`, whose signal
+is the ISIN's 3rd char (`INE…` = equity → Shares, `INF…` = mutual-fund unit →
+ETF), falling back to the security name containing "etf"/"bees" when no ISIN.
+So one note that mixes shares and ETFs books each under its own ledger in the
+**same** voucher (the renderer buckets inventory by `(ledger, side)`); the
+broker/balance math is ledger-agnostic so it still nets to zero. Each ledger is
+required only when the note actually has that kind of trade (build_entries
+blocks a group missing the `Shares`/`ETF` ledger it needs — surfaced as the
+group's blocked reason). Both are auto-suggested at import
+(`suggest_shares_ledger` = a "Shares" ledger, `suggest_etf_ledger` = an "ETF"
+ledger) and editable per group on the Review Trades screen; migration `0014`
+added `trade_groups.etf_ledger_guid/name`.
 
 **Batches** (`trades::holdings`): a **buy** creates a new batch
 `"{YYYYMMDD} Pur"` (trade date, `MFDON` = trade date); a **sell** depletes
@@ -597,8 +614,9 @@ links, `0006`'s `expense_imports`, `0007`'s `transfer_signatures` (+
 `statements.raw_headers` (preserved statement column headers), `0010`'s
 trade-import tables, `0011`'s stock-item/godown caches +
 `trade_groups.godown`, `0012`'s `trade_voucher_log` (trade-voucher push
-audit), and `0013`'s `trade_charges.amount` sign fix (dropped the
-non-negative `CHECK` so a charge can be a credit).
+audit), `0013`'s `trade_charges.amount` sign fix (dropped the non-negative
+`CHECK` so a charge can be a credit), and `0014`'s `trade_groups.etf_ledger_*`
+(the ETF inventory ledger alongside `shares_ledger_*`).
 
 - **`tally_companies`** `(name PK, guid, fetched_at)` — cached company list.
 - **`tally_ledgers`** `(guid PK, company, name, parent, is_bank,
@@ -654,10 +672,12 @@ non-negative `CHECK` so a charge can be a credit).
   (whole-file idempotency; migration `0010`).
 - **`trade_groups`** `(id PK, import_id→trade_imports, broker, investor,
   demat, trade_date, contract_no, source_kind, company, broker_ledger_guid,
-  broker_ledger_name, shares_ledger_guid, shares_ledger_name, godown,
-  net_obligation, narration, tally_voucher_id, deleted, deleted_comment,
-  created_at)` — one voucher-to-be per group; soft-deleted when superseded by
-  a conflicting re-import or deleted on review (comment required).
+  broker_ledger_name, shares_ledger_guid, shares_ledger_name, etf_ledger_guid,
+  etf_ledger_name, godown, net_obligation, narration, tally_voucher_id, deleted,
+  deleted_comment, created_at)` — one voucher-to-be per group; the two
+  inventory ledgers (`shares_*` equity, `etf_*` mutual-fund units, migration
+  `0014`) are chosen per trade line by ISIN. Soft-deleted when superseded by a
+  conflicting re-import or deleted on review (comment required).
 - **`trade_lines`** `(id PK, group_id→trade_groups, isin, symbol,
   security_name, action, corporate_action, quantity≥0, rate, amount≥0,
   exchange, order_no, trade_ref, stock_item, dedupe_key)` — `rate` is 1e-4

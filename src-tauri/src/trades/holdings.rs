@@ -267,6 +267,8 @@ mod tests {
             broker_ledger_name: None,
             shares_ledger_guid: None,
             shares_ledger_name: None,
+            etf_ledger_guid: None,
+            etf_ledger_name: None,
             godown: godown.map(Into::into),
             net_obligation: None,
             narration: None,

@@ -26,3 +26,30 @@ export function actionLabel(t: TradeLine): string {
 export function chargesTotal(g: TradeGroupPreview | TradeGroupRow): number {
   return g.charges.reduce((s, c) => s + c.amount, 0);
 }
+
+/** Whether a trade is an ETF / mutual-fund unit (books under the ETF ledger)
+ *  rather than an equity share (Shares ledger). Mirrors the backend: the
+ *  ISIN's 3rd char is decisive (E = equity, F = mutual-fund unit / ETF),
+ *  falling back to the name naming an ETF/BeES. */
+export function isEtf(t: TradeLine): boolean {
+  const isin = t.isin?.trim();
+  if (isin && isin.length === 12) {
+    const c = isin[2].toUpperCase();
+    if (c === "F") return true;
+    if (c === "E") return false;
+  }
+  const hay = `${t.symbol} ${t.securityName ?? ""}`.toLowerCase();
+  return hay.includes("etf") || hay.includes("bees");
+}
+
+/** Which inventory ledgers a group needs: shares if any equity trade, etf if
+ *  any ETF trade. */
+export function neededInventoryLedgers(g: TradeGroupPreview | TradeGroupRow): {
+  shares: boolean;
+  etf: boolean;
+} {
+  return {
+    shares: g.trades.some((t) => !isEtf(t)),
+    etf: g.trades.some((t) => isEtf(t)),
+  };
+}

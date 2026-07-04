@@ -155,6 +155,8 @@ export function TradeImportView() {
             brokerLedgerName: g.brokerLedgerName,
             sharesLedgerGuid: g.sharesLedgerGuid,
             sharesLedgerName: g.sharesLedgerName,
+            etfLedgerGuid: g.etfLedgerGuid,
+            etfLedgerName: g.etfLedgerName,
             godown: g.godown,
             resolution: resolutions[groupId(f, gi)] ?? null,
           })),

@@ -574,6 +574,8 @@ export interface TradeGroupPreview {
   brokerLedgerName: string | null;
   sharesLedgerGuid: string | null;
   sharesLedgerName: string | null;
+  etfLedgerGuid: string | null;
+  etfLedgerName: string | null;
   /** Tally godown the holdings sit in (godowns represent the broker/demat). */
   godown: string | null;
   conflict: TradeConflict | null;
@@ -629,6 +631,8 @@ export interface ConfirmTradeGroup {
   brokerLedgerName: string | null;
   sharesLedgerGuid: string | null;
   sharesLedgerName: string | null;
+  etfLedgerGuid: string | null;
+  etfLedgerName: string | null;
   godown: string | null;
   /** keepNew | keepOld — required when the group conflicts. */
   resolution: string | null;
@@ -666,6 +670,8 @@ export interface TradeGroupRow {
   brokerLedgerName: string | null;
   sharesLedgerGuid: string | null;
   sharesLedgerName: string | null;
+  etfLedgerGuid: string | null;
+  etfLedgerName: string | null;
   godown: string | null;
   netObligation: number | null;
   narration: string | null;
@@ -686,6 +692,8 @@ export interface TradeReviewPatch {
   brokerLedgerName: string | null;
   sharesLedgerGuid: string | null;
   sharesLedgerName: string | null;
+  etfLedgerGuid: string | null;
+  etfLedgerName: string | null;
   godown: string | null;
   narration: string | null;
   charges: ChargeLedgerPatch[];

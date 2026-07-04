@@ -86,8 +86,6 @@ fn build_entries(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Vec<Entry>> {
     }
     let broker_ledger = non_blank(group.broker_ledger_name.as_deref())
         .ok_or_else(|| Error::InvalidInput("assign the broker ledger before pushing".into()))?;
-    let shares_ledger = non_blank(group.shares_ledger_name.as_deref())
-        .ok_or_else(|| Error::InvalidInput("assign the shares ledger before pushing".into()))?;
     let godown = non_blank(group.godown.as_deref())
         .ok_or_else(|| Error::InvalidInput("assign the godown before pushing".into()))?;
     for c in &group.charges {
@@ -113,58 +111,80 @@ fn build_entries(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Vec<Entry>> {
 
     let batch_name = format!("{} Pur", group.trade_date.format("%Y%m%d"));
 
-    // Buys: one inventory line per buy, in a single "{date} Pur" batch.
-    let mut buy_invs = Vec::new();
-    let mut buy_total = 0i64;
-    for t in group.trades.iter().filter(|t| t.action == "buy") {
-        let amt = value_paise(t.quantity, t.rate);
-        buy_total += amt;
-        buy_invs.push(Inv {
-            stock_item: t.stock_item.clone(),
-            rate: t.rate,
-            qty: t.quantity,
-            amount: -amt, // inventory debited on a buy
-            batches: vec![Batch {
-                name: batch_name.clone(),
-                mfdon: Some(group.trade_date),
-                godown: godown.to_string(),
-                rate: t.rate,
-                qty: t.quantity,
-                amount: -amt,
-            }],
-        });
-    }
-
-    // Sells: one inventory line per sell, split across FIFO batches.
-    let mut sell_invs = Vec::new();
-    let mut sell_total = 0i64;
-    for t in group.trades.iter().filter(|t| t.action == "sell") {
-        let mut batches = Vec::new();
-        let mut line_amt = 0i64;
-        for d in fifo.line_draws(group.id, t.id) {
-            let amt = value_paise(d.qty, t.rate);
-            line_amt += amt;
-            batches.push(Batch {
-                name: d.batch.clone(),
-                mfdon: d.mfdon,
-                godown: d.godown.clone(),
-                rate: t.rate,
-                qty: d.qty,
-                amount: amt,
-            });
+    // Each trade line books its inventory under the Shares ledger (equity) or
+    // the ETF ledger (mutual-fund units), routed by its ISIN — so one voucher
+    // can carry both when a note mixes them. Buckets keep first-seen ledger
+    // order for a stable output.
+    let mut buckets: Vec<Bucket> = Vec::new();
+    for t in &group.trades {
+        let is_etf =
+            crate::trades::matching::is_etf(t.isin.as_deref(), &t.symbol, t.security_name.as_deref());
+        let ledger = if is_etf {
+            non_blank(group.etf_ledger_name.as_deref())
+                .ok_or_else(|| Error::InvalidInput("assign the ETF ledger before pushing".into()))?
+        } else {
+            non_blank(group.shares_ledger_name.as_deref())
+                .ok_or_else(|| Error::InvalidInput("assign the Shares ledger before pushing".into()))?
+        };
+        let b = match buckets.iter_mut().find(|b| b.ledger == ledger) {
+            Some(b) => b,
+            None => {
+                buckets.push(Bucket::new(ledger));
+                buckets.last_mut().unwrap()
+            }
+        };
+        match t.action.as_str() {
+            "buy" => {
+                let amt = value_paise(t.quantity, t.rate);
+                b.buy_total += amt;
+                b.buys.push(Inv {
+                    stock_item: t.stock_item.clone(),
+                    rate: t.rate,
+                    qty: t.quantity,
+                    amount: -amt, // inventory debited on a buy
+                    batches: vec![Batch {
+                        name: batch_name.clone(),
+                        mfdon: Some(group.trade_date),
+                        godown: godown.to_string(),
+                        rate: t.rate,
+                        qty: t.quantity,
+                        amount: -amt,
+                    }],
+                });
+            }
+            "sell" => {
+                let mut batches = Vec::new();
+                let mut line_amt = 0i64;
+                for d in fifo.line_draws(group.id, t.id) {
+                    let amt = value_paise(d.qty, t.rate);
+                    line_amt += amt;
+                    batches.push(Batch {
+                        name: d.batch.clone(),
+                        mfdon: d.mfdon,
+                        godown: d.godown.clone(),
+                        rate: t.rate,
+                        qty: d.qty,
+                        amount: amt,
+                    });
+                }
+                b.sell_total += line_amt;
+                b.sells.push(Inv {
+                    stock_item: t.stock_item.clone(),
+                    rate: t.rate,
+                    qty: t.quantity,
+                    amount: line_amt, // inventory credited on a sell
+                    batches,
+                });
+            }
+            _ => {}
         }
-        sell_total += line_amt;
-        sell_invs.push(Inv {
-            stock_item: t.stock_item.clone(),
-            rate: t.rate,
-            qty: t.quantity,
-            amount: line_amt, // inventory credited on a sell
-            batches,
-        });
     }
 
+    let buy_total: i64 = buckets.iter().map(|b| b.buy_total).sum();
+    let sell_total: i64 = buckets.iter().map(|b| b.sell_total).sum();
     let charge_total: i64 = group.charges.iter().map(|c| c.amount).sum();
-    // Balances the voucher: positive = payable to the broker (credit).
+    // Balances the voucher: positive = payable to the broker (credit). This is
+    // ledger-agnostic, so splitting inventory across Shares/ETF keeps it zero.
     let broker_amount = buy_total + charge_total - sell_total;
 
     let mut entries = Vec::new();
@@ -174,21 +194,23 @@ fn build_entries(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Vec<Entry>> {
         is_party: true,
         inventory: Vec::new(),
     });
-    if !buy_invs.is_empty() {
-        entries.push(Entry {
-            ledger: shares_ledger.to_string(),
-            amount: -buy_total,
-            is_party: false,
-            inventory: buy_invs,
-        });
-    }
-    if !sell_invs.is_empty() {
-        entries.push(Entry {
-            ledger: shares_ledger.to_string(),
-            amount: sell_total,
-            is_party: false,
-            inventory: sell_invs,
-        });
+    for b in buckets {
+        if !b.buys.is_empty() {
+            entries.push(Entry {
+                ledger: b.ledger.clone(),
+                amount: -b.buy_total,
+                is_party: false,
+                inventory: b.buys,
+            });
+        }
+        if !b.sells.is_empty() {
+            entries.push(Entry {
+                ledger: b.ledger,
+                amount: b.sell_total,
+                is_party: false,
+                inventory: b.sells,
+            });
+        }
     }
     for c in &group.charges {
         entries.push(Entry {
@@ -199,6 +221,21 @@ fn build_entries(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Vec<Entry>> {
         });
     }
     Ok(entries)
+}
+
+/// Inventory for one ledger (Shares or ETF), split by side.
+struct Bucket {
+    ledger: String,
+    buys: Vec<Inv>,
+    buy_total: i64,
+    sells: Vec<Inv>,
+    sell_total: i64,
+}
+
+impl Bucket {
+    fn new(ledger: &str) -> Self {
+        Bucket { ledger: ledger.to_string(), buys: Vec::new(), buy_total: 0, sells: Vec::new(), sell_total: 0 }
+    }
 }
 
 fn non_blank(s: Option<&str>) -> Option<&str> {
@@ -353,6 +390,10 @@ mod tests {
     use crate::trades::holdings::fifo_allocate;
     use chrono::NaiveDate;
 
+    fn line_isin(id: i64, symbol: &str, isin: &str, action: &str, qty: i64, rate: i64) -> TradeLine {
+        TradeLine { isin: Some(isin.into()), ..line(id, symbol, action, qty, rate) }
+    }
+
     fn line(id: i64, symbol: &str, action: &str, qty: i64, rate: i64) -> TradeLine {
         TradeLine {
             id,
@@ -397,6 +438,8 @@ mod tests {
             broker_ledger_name: Some("Broker - NJ India Invest Pvt Ltd (Margin)".into()),
             shares_ledger_guid: Some("sh".into()),
             shares_ledger_name: Some("Shares".into()),
+            etf_ledger_guid: None,
+            etf_ledger_name: Some("ETF".into()),
             godown: Some("NJ India Invest Pvt Ltd".into()),
             net_obligation: None,
             narration: None,
@@ -510,6 +553,52 @@ mod tests {
         // Shares debited (buy), broker credited (payable).
         assert!(xml.contains("<AMOUNT>-16187.50</AMOUNT>"));
         assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
+    }
+
+    #[test]
+    fn mixed_note_books_shares_and_etf_under_their_own_ledgers() {
+        // One note with an equity share (INE…) and a gold ETF (INF…): the
+        // share must book under "Shares", the ETF under "ETF", in the same
+        // voucher, and it must still balance.
+        let g = group(
+            vec![
+                line_isin(1, "BAJAJHFL", "INE377Y01014", "buy", 10, 1_616_000),
+                line_isin(2, "GOLDBEES", "INF204KB17I5", "buy", 100, 730_000),
+            ],
+            vec![charge("STT", 3_200, Some("Exps - (Trading) STT"))],
+        );
+        let fifo = fifo_allocate(&[], std::slice::from_ref(&g));
+        let xml = render_trade_message(&g, &fifo).unwrap();
+
+        // Both inventory ledgers appear, each with its own stock item.
+        assert!(xml.contains("<LEDGERNAME>Shares</LEDGERNAME>"));
+        assert!(xml.contains("<LEDGERNAME>ETF</LEDGERNAME>"));
+        assert!(xml.contains("<STOCKITEMNAME>BAJAJHFL</STOCKITEMNAME>"));
+        assert!(xml.contains("<STOCKITEMNAME>GOLDBEES</STOCKITEMNAME>"));
+        // Shares Dr = 10 × 161.60 = 1616.00; ETF Dr = 100 × 73.00 = 7300.00.
+        assert!(xml.contains("<AMOUNT>-1616.00</AMOUNT>"));
+        assert!(xml.contains("<AMOUNT>-7300.00</AMOUNT>"));
+        assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
+
+        // The preview mirrors it: one Shares line and one ETF line.
+        let p = preview(&g, &fifo);
+        assert!(p.lines.iter().any(|l| l.ledger == "Shares" && l.inventory.is_some()));
+        assert!(p.lines.iter().any(|l| l.ledger == "ETF" && l.inventory.is_some()));
+    }
+
+    #[test]
+    fn etf_trade_without_an_etf_ledger_is_blocked() {
+        let mut g = group(vec![line_isin(1, "GOLDBEES", "INF204KB17I5", "buy", 100, 730_000)], vec![]);
+        g.etf_ledger_name = None; // no ETF ledger assigned
+        let fifo = fifo_allocate(&[], std::slice::from_ref(&g));
+        let err = render_trade_message(&g, &fifo).unwrap_err().to_string();
+        assert!(err.contains("ETF ledger"), "{err}");
+        // A pure-shares note is unaffected by the missing ETF ledger.
+        let shares = group(vec![line_isin(1, "BAJAJHFL", "INE377Y01014", "buy", 10, 1_616_000)], vec![]);
+        let mut shares = shares;
+        shares.etf_ledger_name = None;
+        let fifo2 = fifo_allocate(&[], std::slice::from_ref(&shares));
+        assert!(render_trade_message(&shares, &fifo2).is_ok());
     }
 
     #[test]
