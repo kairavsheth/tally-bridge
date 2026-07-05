@@ -51,7 +51,7 @@ Strict layering in the Rust backend (`src-tauri/src/lib.rs` documents it):
 | `commands/` | Tauri IPC handlers. Thin: validate, delegate, map errors. No business logic here. |
 | `csv_import/` | Bank-agnostic statement parsing, signal-based (no per-bank templates). Submodules: `delimiter` (single/multi-char detection), `fixed_width` (column-aligned + multipage statements), `table` (transaction-region isolation, date/amount predicates), `columns` (synonym→data column mapping incl. reference + running balance), `amount` (paise parsing, Cr/Dr), `entity` (account/card no), `balances` (summary opening/closing/totals/counts). `extract_table` isolates the raw table (headers + body + metadata lines) and is the shared layout/region foundation under both `parse` (→`ParsedStatement`) and the expense parser. |
 | `expense/` | Expense-report import. Reuses `csv_import::extract_table`, then `columns` maps the report's columns onto its own targets (date, **account** = "home account", amount, particulars, category, tags, comment; leftover columns → metadata), and `matching` greedily, one-to-one matches rows to imported statement entries by **account+date+amount** (particulars a weak tie-breaker). Pure; DB lookups (`suggest_ledger`, candidate entries) are wired in `commands/expense`. |
-| `trades/` | Trade import (a separate, independent module reusing only the Tally utilities): parses broker **contract notes** — the only source with a full charge breakdown — into **trade groups**. Formats: the Zerodha `<contract_note>` XML export (`zerodha_xml`), contract notes saved as workbooks (`contract_sheet`, via `sheet` = calamine→string grids), and **PDF** contract notes converted to Markdown by an external tool (docling) then parsed by `contract_md` (broker/format-agnostic — keys off two universal table archetypes: per-ISIN WAP summary, or order-level rows). PDF support: `convert` (shells out to the user's configured converter via `spawn_blocking`), `pdf_text` (recovers client metadata from the PDF's own text layer to complement docling's tables), `markdown` (GitHub-table/text block splitter). Shared: `value` (money/rate/qty/date + Cr/Dr parsing), `charges` (charge label → normalized kind), `matching` (investor→company incl. FY-suffix disambiguation, broker/shares/charge/godown/stock-item suggestions). Trade `amount` is always derived as `qty × WAP-before-brokerage` (never the printed after-brokerage total), reconciled against the printed pay-in/pay-out obligation. **Tabular transaction *reports* are parked** (`report`) — they omit charges; kept compiled/tested, revive by re-routing in `parse_file`. Pure; DB context is wired in `commands/trades`; persistence in `db/trades.rs`. See *Trade module* below. |
+| `trades/` | Trade import (a separate, independent module reusing only the Tally utilities): parses broker **contract notes** — the only source with a full charge breakdown — into **trade groups**. Formats: the Zerodha `<contract_note>` XML export (`zerodha_xml`), contract notes saved as workbooks (`contract_sheet`, via `sheet` = calamine→string grids), and **PDF** contract notes converted to Markdown by an external tool (docling) then parsed by `contract_md` (broker/format-agnostic — keys off two universal table archetypes: per-ISIN WAP summary, or order-level rows). PDF support: `convert` (shells out to the user's configured converter via `spawn_blocking`), `pdf_text` (recovers client metadata from the PDF's own text layer to complement docling's tables), `markdown` (GitHub-table/text block splitter). Shared: `value` (money/rate/qty/date + Cr/Dr parsing), `charges` (charge label → normalized kind), `matching` (investor→company incl. FY-suffix disambiguation, broker/shares/charge/godown/stock-item suggestions). Trade `amount` is always derived as `qty × WAP-before-brokerage` (never the printed after-brokerage total), reconciled against the printed pay-in/pay-out obligation. **Tabular transaction *reports*** (`report`) are accepted **only for corporate actions** — they omit the charge breakdown regular trades need, so a report carrying any normal buy/sell is rejected: **bonus** receipts render (zero-cost stock receipt), **other corporate actions import as blocked groups** (voucher review pending), dividends are skipped. Pure; DB context is wired in `commands/trades`; persistence in `db/trades.rs`. See *Trade module* below. |
 | `ingest/` | Import reconciliation (pure logic, given DB/Tally context by the command layer): `entity` (mask-aware account matching), `dedupe` (idempotency keys), `balance` (continuity + per-row running-balance flags, kept-rows-only), `contra` (same-company inter-account transfer detection — narration mentions another account by masked last-4 or full account number, via `account_in_runs`), `fund_transfer` (cross-company transfer detection — same account-number narration signal as contra, counterpart in another company). |
 | `classify/` | Suggestion engine: rules first, then narration history. (history side still a stub.) **PARKED — inert no-op; see *Current status*.** |
 | `rules/` | Pure matching engine (contains/exact/regex), `CompiledRule`, `first_match`. No I/O. **PARKED — inert no-op; see *Current status*.** |
@@ -286,13 +286,20 @@ columns = a group of one.
 
 ### 1. Preview — `import_trade_files(paths, brokers?)`
 
-- Multi-file select (`pdf`/`xml`/`xlsx`/`xls`/`csv`) — **contract notes only**
-  (reports omit charges and are rejected with a message). Detection by shape:
-  `.xml` must be a `<contract_note>` export; `.pdf` is converted to Markdown
-  (see below) and parsed by `contract_md`; workbooks/CSVs must carry a
-  "CONTRACT NOTE" banner (`contract_sheet`), else they're rejected as reports.
-  A file that fails to parse (bad converter, wrong kind) doesn't fail the
-  batch — it returns as a file with no groups and the error in its `warnings`.
+- Multi-file select (`pdf`/`xml`/`xlsx`/`xls`/`csv`) — **contract notes** (full
+  trades + charges) **or corporate-action reports** (see below). Detection by
+  shape: `.xml` must be a `<contract_note>` export; `.pdf` is converted to
+  Markdown (see below) and parsed by `contract_md`; workbooks/CSVs carrying a
+  "CONTRACT NOTE" banner parse as contract notes (`contract_sheet`), else as a
+  tabular **report** (`report`). A report is accepted **only for corporate
+  actions** — it omits the charge breakdown regular trades need, so a report
+  carrying **any normal buy/sell rejects the whole file** (import the contract
+  note for those). **Bonus** rows aggregate (one group per investor + scrip +
+  date, quantities summed, zero cost) and **render**; **other corporate
+  actions** (DE-MERGE / RIGHT ISSUE / SPLIT / …) import as **blocked groups**
+  (voucher review pending); **dividends** are skipped. A file that fails to
+  parse (bad converter, wrong kind) doesn't fail the batch — it returns as a
+  file with no groups and the error in its `warnings`.
 - **PDF pipeline** (`trades::parse_pdf`, run before any DB lock): shell out to
   the user's configured converter (`trades.pdfConverterCommand` +
   `trades.pdfConverterArgs` settings — **command and arguments kept as
@@ -429,20 +436,24 @@ transaction per file).
 
 The Review Trades screen lists stored groups (filter text + show-deleted
 toggle); clicking a row expands an inline editor for **company**, **broker
-(pay-in/pay-out obligation) ledger**, **Shares ledger** + **ETF ledger** (each
-flagged "required" only when the note has that kind of trade), **godown**,
-**narration**, per-trade **stock items** and per-charge **expense ledgers** —
-saved atomically via `save_trade_review` (rejected once pushed to Tally or
-while deleted). Stock items and godowns are **name-keyed dropdowns** fed from
-Tally (`fetch_stock_items` / `fetch_godowns`, cached per company like ledgers
-— migration `0011`; requests in `tally/xml.rs::masters_request`, **not yet
-verified against a live Tally**); a value Tally doesn't know is kept
-selectable with a "not in Tally" hint. The ↻ refresh re-fetches ledgers,
-stock items and godowns together. `delete_trade_group` (comment required) / `restore_trade_group`
-follow the app-wide soft-delete rule. Status pill: ready (all ledgers
-assigned) · needs ledgers · CA — pending · Voucher #… · deleted.
-**No batch allocation is done here**, and **corporate-action voucher review
-is pending** by design.
+(pay-in/pay-out obligation) ledger** (hidden for a **bonus** group — it has no
+broker side), **Shares ledger** + **ETF ledger** (each flagged "required" only
+when the note has that kind of trade), a **capital ledger** (shown for any
+corporate-action group, required for a bonus), **godown**, **narration**,
+per-trade **stock items** and per-charge **expense ledgers** — saved atomically
+via `save_trade_review` (rejected once pushed to Tally or while deleted).
+Required-but-empty slots are red-highlighted (`isReady`/the `pending` helper
+mirror the backend block reasons). Stock items and godowns are **name-keyed
+dropdowns** fed from Tally (`fetch_stock_items` / `fetch_godowns`, cached per
+company like ledgers — migration `0011`; requests in
+`tally/xml.rs::masters_request`, **not yet verified against a live Tally**); a
+value Tally doesn't know is kept selectable with a "not in Tally" hint. The ↻
+refresh re-fetches ledgers, stock items and godowns together.
+`delete_trade_group` (comment required) / `restore_trade_group` follow the
+app-wide soft-delete rule. Status pill: ready (all ledgers assigned) · needs
+ledgers · CA — pending (a **non-bonus** corporate action) · Voucher #… ·
+deleted. **No batch allocation is done here**, and **non-bonus corporate-action
+voucher review is pending** by design (bonus renders — see below).
 
 ### Push Trades to Tally (screen **Alt+U**, `TradeVouchersView`)
 
@@ -466,7 +477,18 @@ under an **inventory ledger** (buys Dr / sells Cr, one `INVENTORYALLOCATIONS.LIS
 per line), **each charge debits its own expense ledger**, and every inventory
 line carries a `BATCHALLOCATIONS.LIST`. A stable `REMOTEID =
 TALLYBRIDGE-TRADE-{groupId}` makes a re-push ALTER, not duplicate.
-Corporate-action groups refuse to render (pending).
+
+**Bonus** groups (every line a bonus receipt, `is_bonus_group`) render via a
+dedicated path (`render_bonus_message`, same intermediate → preview parity):
+one **zero-cost** inventory receipt of the summed quantity into a
+`"{YYYYMMDD} Bonus"` batch (no ledger AMOUNT, no inventory RATE/AMOUNT — the
+receipt has no value), **no party ledger**, balanced by a self-cancelling
+**±1-paise pair on the investor's capital ledger** (`capital_ledger`, Dr 0.01 /
+Cr 0.01) so Tally persists the otherwise-zero voucher. The voucher/batch use the
+report's **corporate-action trade date**. `build_bonus` blocks the group (with a
+reason) until its stock item, inventory ledger, godown and capital ledger are
+assigned. **Other (non-bonus) corporate-action groups still refuse to render**
+(pending review).
 
 **Shares vs ETF inventory ledger**: a group carries **two** inventory ledgers —
 `shares_ledger` (equity) and `etf_ledger` (mutual-fund units) — and each trade
@@ -484,10 +506,12 @@ ledger) and editable per group on the Review Trades screen; migration `0014`
 added `trade_groups.etf_ledger_guid/name`.
 
 **Batches** (`trades::holdings`): a **buy** creates a new batch
-`"{YYYYMMDD} Pur"` (trade date, `MFDON` = trade date); a **sell** depletes
-batches **FIFO** by acquisition date (undated lots last), drawing from Tally's
-opening lots **and** batches this push's own earlier buys create (same-day buy
-feeds same-day sell). A sell that outruns known stock **blocks that group**
+`"{YYYYMMDD} Pur"` and a **bonus** receipt a `"{YYYYMMDD} Bonus"` batch (trade
+date, `MFDON` = trade date); a **sell** depletes batches **FIFO** by acquisition
+date (undated lots last), drawing from Tally's opening lots **and** the batches
+this push's own earlier buys/bonuses create (same-day buy feeds same-day sell;
+bonus receipts also add to `project_holdings`' projected quantity, counted like
+a buy). A sell that outruns known stock **blocks that group**
 (never emits a wrong allocation). The batch-wise holdings are **fetched live
 from Tally on every load and never persisted** (`fetch_stock_holdings` →
 `tally/xml.rs::stock_holdings_request` / `parse_stock_holdings`, **verified
@@ -627,8 +651,10 @@ links, `0006`'s `expense_imports`, `0007`'s `transfer_signatures` (+
 trade-import tables, `0011`'s stock-item/godown caches +
 `trade_groups.godown`, `0012`'s `trade_voucher_log` (trade-voucher push
 audit), `0013`'s `trade_charges.amount` sign fix (dropped the non-negative
-`CHECK` so a charge can be a credit), and `0014`'s `trade_groups.etf_ledger_*`
-(the ETF inventory ledger alongside `shares_ledger_*`).
+`CHECK` so a charge can be a credit), `0014`'s `trade_groups.etf_ledger_*`
+(the ETF inventory ledger alongside `shares_ledger_*`), and `0015`'s
+`trade_groups.capital_ledger_*` (the investor's capital ledger that carries a
+bonus voucher's balancing 1-paise entry).
 
 - **`tally_companies`** `(name PK, guid, fetched_at)` — cached company list.
 - **`tally_ledgers`** `(guid PK, company, name, parent, is_bank,
@@ -685,11 +711,14 @@ audit), `0013`'s `trade_charges.amount` sign fix (dropped the non-negative
 - **`trade_groups`** `(id PK, import_id→trade_imports, broker, investor,
   demat, trade_date, contract_no, source_kind, company, broker_ledger_guid,
   broker_ledger_name, shares_ledger_guid, shares_ledger_name, etf_ledger_guid,
-  etf_ledger_name, godown, net_obligation, narration, tally_voucher_id, deleted,
-  deleted_comment, created_at)` — one voucher-to-be per group; the two
-  inventory ledgers (`shares_*` equity, `etf_*` mutual-fund units, migration
-  `0014`) are chosen per trade line by ISIN. Soft-deleted when superseded by a
-  conflicting re-import or deleted on review (comment required).
+  etf_ledger_name, capital_ledger_guid, capital_ledger_name, godown,
+  net_obligation, narration, tally_voucher_id, deleted, deleted_comment,
+  created_at)` — one voucher-to-be per group; the two inventory ledgers
+  (`shares_*` equity, `etf_*` mutual-fund units, migration `0014`) are chosen
+  per trade line by ISIN, and `capital_*` (migration `0015`) is the investor's
+  capital ledger that carries a bonus voucher's balancing 1-paise entry.
+  Soft-deleted when superseded by a conflicting re-import or deleted on review
+  (comment required).
 - **`trade_lines`** `(id PK, group_id→trade_groups, isin, symbol,
   security_name, action, corporate_action, quantity≥0, rate, amount≥0,
   exchange, order_no, trade_ref, stock_item, dedupe_key)` — `rate` is 1e-4
@@ -737,11 +766,11 @@ rows to imported statement entries, and applies the matches as enrichment. The
 **Import Trades** / **Review Trades** screens (the independent trade module —
 see *Trade module — end-to-end flow*) work end-to-end: multi-file parse of
 broker **contract notes** (`.pdf` via a configured docling converter,
-`.xml`/`.xlsx`) → conflict-checked preview → save → review/edit of company,
-ledgers and stock items; the trade-group Journal-voucher renderer is written
-and tested but unused until voucher push lands, and corporate-action voucher
-review is pending. (Tabular transaction *reports* are parked — they omit
-charges.) The
+`.xml`/`.xlsx`) **and corporate-action reports** → conflict-checked preview →
+save → review/edit of company, ledgers and stock items → push. **Bonus** report
+receipts render (zero-cost stock receipt balanced on the investor's capital
+ledger); other corporate actions import as blocked groups (voucher review
+pending); a report carrying any normal buy/sell is rejected. The
 **Day Book** screen (`ClassifyView`) spans **all** statements/companies and is
 filtered by a GitHub-issues-style **query bar** (`query_entries` +
 `entry_filter_context`; see below) rather than a statement dropdown. It is a
@@ -923,9 +952,10 @@ Done — voucher generation & push (the **Push to Tally** screen, **Alt+P**):
 - **Trade-group push is done** (the **Push Trades to Tally** screen, **Alt+U** —
   see *Push Trades to Tally* under the trade module): per-company Stock Summary +
   Voucher Preview tabs, FIFO batch allocations fetched live from Tally,
-  per-company confirm posting one Journal voucher per group. Only
-  **corporate-action trade vouchers still await their format review** (the
-  renderer refuses them for now).
+  per-company confirm posting one Journal voucher per group. **Bonus** receipts
+  (from corporate-action reports) push as their zero-cost stock-receipt voucher.
+  Only **non-bonus corporate-action trade vouchers still await their format
+  review** (the renderer refuses them for now).
 - **Manual classification is wired** for all four kinds in the Day Book
   (normal/contra/fund-transfer/cross-posting conversions, pair selection,
   bulk actions). The cross-company mirror columns (`is_mirror`/

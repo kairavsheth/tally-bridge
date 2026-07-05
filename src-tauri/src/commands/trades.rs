@@ -188,6 +188,7 @@ pub async fn import_trade_files(
             let mut broker_ledger = None;
             let mut shares_ledger = None;
             let mut etf_ledger = None;
+            let mut capital_ledger = None;
             let mut godown = None;
             if let Some(company) = &company {
                 let ledgers = match ledger_cache.entry(company.clone()) {
@@ -202,6 +203,10 @@ pub async fn import_trade_files(
                 shares_ledger = trades::matching::suggest_shares_ledger(ledgers)
                     .map(|l| (l.guid.clone(), l.name.clone()));
                 etf_ledger = trades::matching::suggest_etf_ledger(ledgers)
+                    .map(|l| (l.guid.clone(), l.name.clone()));
+                // The investor's capital ledger carries a bonus voucher's
+                // balancing 1-paise entry.
+                capital_ledger = trades::matching::suggest_capital_ledger(ledgers, &g.investor)
                     .map(|l| (l.guid.clone(), l.name.clone()));
                 for c in &mut g.charges {
                     if let Some(l) = trades::matching::suggest_charge_ledger(ledgers, &c.kind) {
@@ -249,6 +254,8 @@ pub async fn import_trade_files(
                 shares_ledger_name: shares_ledger.map(|l| l.1),
                 etf_ledger_guid: etf_ledger.as_ref().map(|l| l.0.clone()),
                 etf_ledger_name: etf_ledger.map(|l| l.1),
+                capital_ledger_guid: capital_ledger.as_ref().map(|l| l.0.clone()),
+                capital_ledger_name: capital_ledger.map(|l| l.1),
                 godown,
                 conflict,
             });

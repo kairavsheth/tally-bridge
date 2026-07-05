@@ -583,6 +583,10 @@ export interface TradeGroupPreview {
   sharesLedgerName: string | null;
   etfLedgerGuid: string | null;
   etfLedgerName: string | null;
+  /** The investor's capital ledger ("Cap - <investor>") carrying a bonus
+   *  voucher's balancing 1-paise entry (required only for bonus groups). */
+  capitalLedgerGuid: string | null;
+  capitalLedgerName: string | null;
   /** Tally godown the holdings sit in (godowns represent the broker/demat). */
   godown: string | null;
   conflict: TradeConflict | null;
@@ -640,6 +644,8 @@ export interface ConfirmTradeGroup {
   sharesLedgerName: string | null;
   etfLedgerGuid: string | null;
   etfLedgerName: string | null;
+  capitalLedgerGuid: string | null;
+  capitalLedgerName: string | null;
   godown: string | null;
   /** keepNew | keepOld — required when the group conflicts. */
   resolution: string | null;
@@ -679,6 +685,8 @@ export interface TradeGroupRow {
   sharesLedgerName: string | null;
   etfLedgerGuid: string | null;
   etfLedgerName: string | null;
+  capitalLedgerGuid: string | null;
+  capitalLedgerName: string | null;
   godown: string | null;
   netObligation: number | null;
   narration: string | null;
@@ -701,6 +709,8 @@ export interface TradeReviewPatch {
   sharesLedgerName: string | null;
   etfLedgerGuid: string | null;
   etfLedgerName: string | null;
+  capitalLedgerGuid: string | null;
+  capitalLedgerName: string | null;
   godown: string | null;
   narration: string | null;
   charges: ChargeLedgerPatch[];

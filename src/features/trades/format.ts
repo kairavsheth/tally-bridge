@@ -53,3 +53,24 @@ export function neededInventoryLedgers(g: TradeGroupPreview | TradeGroupRow): {
     etf: g.trades.some((t) => isEtf(t)),
   };
 }
+
+/** A bonus-share receipt — the one corporate action the app renders (as a
+ *  zero-cost stock receipt). Mirrors the backend `is_bonus_line`. */
+export function isBonus(t: TradeLine): boolean {
+  return (
+    t.action === "corporateAction" &&
+    (t.corporateAction ?? "").trim().toLowerCase() === "bonus"
+  );
+}
+
+/** A group that is entirely bonus receipts — it renders (needs a capital
+ *  ledger), unlike other corporate-action groups which are pending review. */
+export function isBonusGroup(g: TradeGroupPreview | TradeGroupRow): boolean {
+  return g.trades.length > 0 && g.trades.every(isBonus);
+}
+
+/** Whether the group carries a corporate action still pending its voucher
+ *  review (any non-bonus corporate action). */
+export function hasPendingCorporateAction(g: TradeGroupPreview | TradeGroupRow): boolean {
+  return g.trades.some((t) => t.action === "corporateAction" && !isBonus(t));
+}

@@ -896,6 +896,11 @@ pub struct TradeGroupPreview {
     /// use `shares_ledger`, ETFs this — routed per trade by ISIN.
     pub etf_ledger_guid: Option<String>,
     pub etf_ledger_name: Option<String>,
+    /// The investor's capital ledger ("Cap - <investor>"), which carries the
+    /// self-cancelling 1-paise balancing entry on a zero-cost bonus voucher.
+    /// Suggested from the investor name; required only for bonus groups.
+    pub capital_ledger_guid: Option<String>,
+    pub capital_ledger_name: Option<String>,
     /// Tally godown the holdings sit in — godowns represent the broker/demat
     /// (suggested by broker name; editable).
     pub godown: Option<String>,
@@ -976,6 +981,12 @@ pub struct ConfirmTradeGroup {
     /// use `shares_ledger`, ETFs this — routed per trade by ISIN.
     pub etf_ledger_guid: Option<String>,
     pub etf_ledger_name: Option<String>,
+    /// The investor's capital ledger ("Cap - <investor>") for a bonus voucher's
+    /// balancing 1-paise entry.
+    #[serde(default)]
+    pub capital_ledger_guid: Option<String>,
+    #[serde(default)]
+    pub capital_ledger_name: Option<String>,
     #[serde(default)]
     pub godown: Option<String>,
     /// keepNew (supersede the old groups) | keepOld (skip this group).
@@ -1031,6 +1042,10 @@ pub struct TradeGroupRow {
     /// use `shares_ledger`, ETFs this — routed per trade by ISIN.
     pub etf_ledger_guid: Option<String>,
     pub etf_ledger_name: Option<String>,
+    /// The investor's capital ledger ("Cap - <investor>") carrying a bonus
+    /// voucher's balancing 1-paise entry (required only for bonus groups).
+    pub capital_ledger_guid: Option<String>,
+    pub capital_ledger_name: Option<String>,
     pub godown: Option<String>,
     pub net_obligation: Option<i64>,
     pub narration: Option<String>,
@@ -1057,6 +1072,11 @@ pub struct TradeReviewPatch {
     /// use `shares_ledger`, ETFs this — routed per trade by ISIN.
     pub etf_ledger_guid: Option<String>,
     pub etf_ledger_name: Option<String>,
+    /// The investor's capital ledger ("Cap - <investor>") for a bonus voucher.
+    #[serde(default)]
+    pub capital_ledger_guid: Option<String>,
+    #[serde(default)]
+    pub capital_ledger_name: Option<String>,
     #[serde(default)]
     pub godown: Option<String>,
     pub narration: Option<String>,

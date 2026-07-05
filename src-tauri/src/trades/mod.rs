@@ -15,9 +15,11 @@
 //! group (net charges over all its trades). Each group later becomes one Tally
 //! voucher.
 //!
-//! **Tabular transaction *reports* are parked** (`report`): they turned out
-//! not to list every charge, so they can't produce voucher-grade data. The
-//! parser is kept compiled/tested; revive it by re-routing in `parse_file`.
+//! **Tabular transaction *reports*** (`report`) are accepted only for
+//! **corporate actions** — they omit the charge breakdown regular trades need,
+//! so a report carrying any normal buy/sell is rejected. Bonus-share receipts
+//! render (zero-cost stock receipt); other corporate actions import as blocked
+//! groups pending their voucher review; dividends are skipped.
 //!
 //! Pure parsing lives here — DB lookups (idempotency conflicts, ledger
 //! matching) are wired in `commands::trades`.
@@ -101,11 +103,11 @@ pub fn parse_file(path: &Path, bytes: &[u8]) -> Result<ParsedTradeFile> {
     if sheets.iter().any(contract_sheet::looks_like_contract_note) {
         contract_sheet::parse(&sheets)
     } else {
-        Err(Error::InvalidInput(format!(
-            "{}: this looks like a transaction report, not a contract note. Reports don't carry \
-             the full charge breakdown — import the broker's contract notes instead.",
-            path.display()
-        )))
+        // A tabular transaction report: accepted only for **corporate actions**
+        // (bonus renders; other CAs import as blocked groups). A report that
+        // carries any normal buy/sell is rejected — reports omit the charge
+        // breakdown regular trades need, so those come from contract notes.
+        report::parse(&sheets)
     }
 }
 
@@ -174,6 +176,15 @@ pub fn dedupe_key(
 
 fn norm_key_part(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// Whether a trade line is a **bonus-share receipt** — the one corporate
+/// action the app renders (as a zero-cost stock receipt with a self-cancelling
+/// 1-paise balancing entry). Other corporate actions are imported but blocked
+/// from rendering (pending review).
+pub fn is_bonus_line(action: &str, corporate_action: Option<&str>) -> bool {
+    action == "corporateAction"
+        && corporate_action.map(|c| c.trim().eq_ignore_ascii_case("bonus")).unwrap_or(false)
 }
 
 /// Fill each line's `dedupe_key` for a group under the given broker slug.

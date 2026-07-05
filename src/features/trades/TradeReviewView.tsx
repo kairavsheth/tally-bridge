@@ -17,6 +17,8 @@ import {
   chargesTotal,
   formatRate,
   formatRupees,
+  hasPendingCorporateAction,
+  isBonusGroup,
   neededInventoryLedgers,
 } from "./format";
 
@@ -27,6 +29,7 @@ interface Draft {
   brokerLedgerGuid: string;
   sharesLedgerGuid: string;
   etfLedgerGuid: string;
+  capitalLedgerGuid: string;
   godown: string;
   narration: string;
   stockItems: Record<number, string>; // line id -> stock item
@@ -39,6 +42,7 @@ function draftFrom(g: TradeGroupRow): Draft {
     brokerLedgerGuid: g.brokerLedgerGuid ?? "",
     sharesLedgerGuid: g.sharesLedgerGuid ?? "",
     etfLedgerGuid: g.etfLedgerGuid ?? "",
+    capitalLedgerGuid: g.capitalLedgerGuid ?? "",
     godown: g.godown ?? "",
     narration: g.narration ?? "",
     stockItems: Object.fromEntries(g.trades.map((t) => [t.id, t.stockItem])),
@@ -60,16 +64,20 @@ function nameOptions(names: string[], current: string) {
   return opts;
 }
 
-/** Everything a non-corporate-action group needs before it can become a voucher.
- *  The Shares/ETF ledger is required only when the note actually has that kind
- *  of trade (a mixed note needs both). */
+/** Everything a group needs before it can become a voucher. The Shares/ETF
+ *  ledger is required only when the group has that kind of trade (a mixed note
+ *  needs both). A **bonus** group is a zero-cost receipt: no broker/charges,
+ *  but it needs a godown and the investor's capital ledger. */
 function isReady(g: TradeGroupRow): boolean {
   const need = neededInventoryLedgers(g);
+  const invOk = (!need.shares || !!g.sharesLedgerGuid) && (!need.etf || !!g.etfLedgerGuid);
+  if (isBonusGroup(g)) {
+    return !!g.company && invOk && !!g.godown && !!g.capitalLedgerGuid;
+  }
   return (
     !!g.company &&
     !!g.brokerLedgerGuid &&
-    (!need.shares || !!g.sharesLedgerGuid) &&
-    (!need.etf || !!g.etfLedgerGuid) &&
+    invOk &&
     g.charges.every((c) => !!c.ledgerGuid)
   );
 }
@@ -191,6 +199,10 @@ export function TradeReviewView() {
         etfLedgerGuid: draft.etfLedgerGuid || null,
         etfLedgerName: draft.etfLedgerGuid
           ? named(draft.etfLedgerGuid, g.etfLedgerGuid, g.etfLedgerName)
+          : null,
+        capitalLedgerGuid: draft.capitalLedgerGuid || null,
+        capitalLedgerName: draft.capitalLedgerGuid
+          ? named(draft.capitalLedgerGuid, g.capitalLedgerGuid, g.capitalLedgerName)
           : null,
         godown: draft.godown.trim() || null,
         narration: draft.narration.trim() || null,
@@ -327,6 +339,7 @@ export function TradeReviewView() {
                           brokerLedgerGuid: "",
                           sharesLedgerGuid: "",
                           etfLedgerGuid: "",
+                          capitalLedgerGuid: "",
                           godown: "",
                           chargeLedgers: {},
                         }
@@ -362,7 +375,7 @@ function StatusPill({ g }: { g: TradeGroupRow }) {
       </span>
     );
   if (g.tallyVoucherId) return <span class="pill pill-new">Voucher #{g.tallyVoucherId}</span>;
-  if (g.trades.some((t) => t.action === "corporateAction"))
+  if (hasPendingCorporateAction(g))
     return (
       <span class="pill pill-soft" title="Corporate-action voucher review is pending">
         CA — pending
@@ -414,6 +427,10 @@ function GroupRow({
   const symbols = [...new Set(g.trades.map((t) => t.symbol))].join(", ");
   const readOnly = g.deleted || !!g.tallyVoucherId;
   const need = neededInventoryLedgers(g);
+  const bonus = isBonusGroup(g);
+  // The investor's capital ledger balances a bonus voucher; show it for any
+  // corporate-action group, required (and highlighted) only for a bonus.
+  const anyCorporateAction = g.trades.some((t) => t.action === "corporateAction");
   // A required slot still empty (only worth flagging on an editable group).
   const pending = (empty: boolean, required = true) =>
     !readOnly && required && empty ? " pending" : "";
@@ -456,23 +473,25 @@ function GroupRow({
                     autoFocus={!readOnly}
                   />
                 </div>
-                <div class={`field${pending(!draft.brokerLedgerGuid)}`}>
-                  <label>Broker / demat ledger (pay-in/out obligation)</label>
-                  <div class="row-inline">
-                    <Combobox
-                      options={ledgerOptions}
-                      value={draft.brokerLedgerGuid}
-                      onChange={(v) => onDraft({ brokerLedgerGuid: v })}
-                      onRefresh={onRefreshLedgers}
-                      placeholder={draft.company ? "Type to filter ledgers…" : "Pick a company first"}
-                      disabled={readOnly || !draft.company}
-                      emptyText="No ledgers cached — refresh"
-                    />
-                    <button type="button" tabIndex={-1} class="ghost" title="Refresh from Tally (Ctrl+R)" onClick={onRefreshLedgers}>
-                      ↻
-                    </button>
+                {!bonus && (
+                  <div class={`field${pending(!draft.brokerLedgerGuid)}`}>
+                    <label>Broker / demat ledger (pay-in/out obligation)</label>
+                    <div class="row-inline">
+                      <Combobox
+                        options={ledgerOptions}
+                        value={draft.brokerLedgerGuid}
+                        onChange={(v) => onDraft({ brokerLedgerGuid: v })}
+                        onRefresh={onRefreshLedgers}
+                        placeholder={draft.company ? "Type to filter ledgers…" : "Pick a company first"}
+                        disabled={readOnly || !draft.company}
+                        emptyText="No ledgers cached — refresh"
+                      />
+                      <button type="button" tabIndex={-1} class="ghost" title="Refresh from Tally (Ctrl+R)" onClick={onRefreshLedgers}>
+                        ↻
+                      </button>
+                    </div>
                   </div>
-                </div>
+                )}
                 <div class={`field${pending(!draft.sharesLedgerGuid, need.shares)}`}>
                   <label>
                     Shares ledger (inventory)
@@ -503,8 +522,28 @@ function GroupRow({
                     emptyText="No ledgers cached — refresh"
                   />
                 </div>
-                <div class="field">
-                  <label>Godown (broker / demat)</label>
+                {anyCorporateAction && (
+                  <div class={`field${pending(!draft.capitalLedgerGuid, bonus)}`}>
+                    <label>
+                      Capital ledger (bonus balancing entry)
+                      {bonus && <span class="req"> · required</span>}
+                    </label>
+                    <Combobox
+                      options={ledgerOptions}
+                      value={draft.capitalLedgerGuid}
+                      onChange={(v) => onDraft({ capitalLedgerGuid: v })}
+                      onRefresh={onRefreshLedgers}
+                      placeholder={draft.company ? "Type to filter ledgers…" : "Pick a company first"}
+                      disabled={readOnly || !draft.company}
+                      emptyText="No ledgers cached — refresh"
+                    />
+                  </div>
+                )}
+                <div class={`field${pending(!draft.godown, bonus)}`}>
+                  <label>
+                    Godown (broker / demat)
+                    {bonus && <span class="req"> · required</span>}
+                  </label>
                   <Combobox
                     options={nameOptions(godowns, draft.godown)}
                     value={draft.godown}

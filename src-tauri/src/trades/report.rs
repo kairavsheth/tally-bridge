@@ -1,22 +1,29 @@
 //! Parser for tabular broker transaction reports (NJ's "Stocks Transaction
-//! Report" and similar): one row per trade, with the investor, demat (BOID)
-//! and per-row charge columns on each row. Header-synonym driven, not
-//! broker-templated, so other brokers' tabular exports (e.g. Groww) map too.
+//! Report" and similar): one row per event, with the investor, demat (BOID)
+//! and per-row columns on each row. Header-synonym driven, not broker-templated.
 //!
-//! Each row is its own trade group — its charges are independent of every
-//! other row. Dividend records (interim/final) are never imported: they are
-//! cash events, not holdings changes.
+//! Reports omit the per-trade charge breakdown regular trades need, so this
+//! path is **corporate-action only**:
+//! - **Dividend** rows are skipped (cash events, not holdings changes).
+//! - **Bonus** rows become groups the app renders as a zero-cost stock receipt
+//!   (see `vouchers::trade`), one voucher per investor + scrip + date.
+//! - Other **corporate actions** (DE-MERGE / SPLIT / RIGHT ISSUE / …) import as
+//!   groups that are **blocked** from rendering (their voucher review is
+//!   pending), so nothing is silently dropped.
+//! - Any **normal buy/sell** (or other non-corporate-action trade) makes the
+//!   whole file **rejected** — import the broker's contract notes for those.
 //!
-//! **PARKED**: reports turned out not to list every charge, so they can't
-//! produce voucher-grade data — `parse_file` no longer routes to this parser
-//! (import contract notes instead). The code and its tests are kept intact;
-//! revive it by restoring the report branch in `trades::parse_file`. Hence the
-//! crate-level dead-code allow below (the parser is only reached from tests).
-#![allow(dead_code)]
+//! Corporate-action rows for the same investor + scrip + date + kind are
+//! aggregated into one group (their quantities sum); bonus is booked at zero
+//! cost, so its rate/amount are dropped.
 
-use crate::error::Result;
-use crate::models::{TradeCharge, TradeLine};
-use crate::trades::{charges, value, ParsedTradeFile, ParsedTradeGroup, Sheet};
+use std::collections::HashMap;
+
+use chrono::NaiveDate;
+
+use crate::error::{Error, Result};
+use crate::models::TradeLine;
+use crate::trades::{value, ParsedTradeFile, ParsedTradeGroup, Sheet};
 
 /// Column roles recognized in a report header.
 #[derive(Debug, Default)]
@@ -35,8 +42,6 @@ struct Columns {
     qty: Option<usize>,
     price: Option<usize>,
     amount: Option<usize>,
-    /// (column, printed header) for each charge column.
-    charges: Vec<(usize, String)>,
 }
 
 fn map_header(row: &[String]) -> Columns {
@@ -63,20 +68,10 @@ fn map_header(row: &[String]) -> Columns {
             _ if h == "qty" || h == "quantity" => c.qty = Some(i),
             _ if h.starts_with("price") || h == "rate" || h.contains("trade price") => c.price = Some(i),
             _ if h.starts_with("amount") || h == "value" || h.contains("net amount") => c.amount = Some(i),
-            _ if is_charge_header(h) => c.charges.push((i, cell.trim().to_string())),
             _ => {}
         }
     }
     c
-}
-
-fn is_charge_header(h: &str) -> bool {
-    [
-        "brokerage", "stt", "stamp", "igst", "cgst", "sgst", "utgst", "gst",
-        "other charges", "dp charges", "transaction charges", "sebi", "exchange charges",
-    ]
-    .iter()
-    .any(|k| h.contains(k))
 }
 
 /// A header row must at least name the date, a share identity, a quantity
@@ -88,28 +83,72 @@ fn is_header(c: &Columns) -> bool {
         && (c.price.is_some() || c.amount.is_some())
 }
 
+/// One corporate-action row before it is aggregated into a group.
+struct CaRow {
+    investor: String,
+    demat: Option<String>,
+    isin: Option<String>,
+    symbol: String,
+    security_name: Option<String>,
+    exchange: Option<String>,
+    order_no: Option<String>,
+    date: NaiveDate,
+    /// Corporate-action kind as printed (BONUS / DE-MERGE / …).
+    kind: String,
+    is_bonus: bool,
+    qty: i64,
+    /// Notional value (paise) and rate (1e-4 rupees) as printed — kept for the
+    /// review display of non-bonus actions; dropped (zeroed) for bonus.
+    amount: i64,
+    rate: i64,
+}
+
+/// Scan state shared across a file's sheets.
+#[derive(Default)]
+struct Acc {
+    broker: String,
+    rows: Vec<CaRow>,
+    skipped_dividends: usize,
+    /// Set on the first normal/non-corporate-action trade — rejects the file.
+    rejected: Option<String>,
+    warnings: Vec<String>,
+}
+
 pub fn parse(sheets: &[Sheet]) -> Result<ParsedTradeFile> {
-    let mut out = ParsedTradeFile::default();
+    let mut acc = Acc::default();
     for sheet in sheets {
-        parse_sheet(sheet, &mut out);
+        parse_sheet(sheet, &mut acc);
     }
+    if let Some(reason) = acc.rejected {
+        return Err(Error::InvalidInput(reason));
+    }
+
+    let mut out = ParsedTradeFile {
+        broker: acc.broker,
+        groups: Vec::new(),
+        skipped_dividends: acc.skipped_dividends,
+        warnings: acc.warnings,
+    };
+    aggregate(acc.rows, &mut out.groups);
+
     if out.groups.is_empty() && out.skipped_dividends == 0 && out.warnings.is_empty() {
         out.warnings.push(
-            "no trade rows recognized — expected a report with date/scrip/qty/price columns".into(),
+            "no corporate-action rows recognized — expected a report with date/scrip/qty columns"
+                .into(),
         );
     }
     Ok(out)
 }
 
-fn parse_sheet(sheet: &Sheet, out: &mut ParsedTradeFile) {
+fn parse_sheet(sheet: &Sheet, acc: &mut Acc) {
     // Broker, if the report banner names one.
-    if out.broker.is_empty() {
+    if acc.broker.is_empty() {
         for row in sheet.rows.iter().take(6) {
             for cell in row {
                 let l = cell.to_lowercase();
                 for known in ["zerodha", "groww", "nj india"] {
                     if l.contains(known) {
-                        out.broker = crate::trades::broker_slug(known);
+                        acc.broker = crate::trades::broker_slug(known);
                     }
                 }
             }
@@ -135,39 +174,22 @@ fn parse_sheet(sheet: &Sheet, out: &mut ParsedTradeFile) {
     };
 
     for row in sheet.rows.iter().skip(header_idx + 1) {
+        // Non-data rows (section headers, totals, notes) lack a date/quantity
+        // and are silently skipped.
         let Some(date) = value::parse_date(&get(row, cols.date)) else { continue };
-        let (Some(qty), price, amt) = (
-            value::parse_qty(&get(row, cols.qty)),
-            value::parse_rate(&get(row, cols.price)),
-            value::parse_paise(&get(row, cols.amount)),
-        ) else {
-            continue;
-        };
+        let Some(qty) = value::parse_qty(&get(row, cols.qty)) else { continue };
+        let price = value::parse_rate(&get(row, cols.price));
+        let amt = value::parse_paise(&get(row, cols.amount));
 
         let nature = get(row, cols.nature);
         let txn_type = get(row, cols.txn_type);
         let type_l = format!("{} {}", nature, txn_type).to_lowercase();
+
+        // Dividends are cash events — never a holdings change.
         if type_l.contains("dividend") {
-            out.skipped_dividends += 1;
+            acc.skipped_dividends += 1;
             continue;
         }
-        let action = if nature.to_lowercase().contains("normal") || nature.is_empty() {
-            if txn_type.to_lowercase().contains("sell") || txn_type.eq_ignore_ascii_case("s") {
-                "sell"
-            } else if txn_type.to_lowercase().contains("buy") || txn_type.eq_ignore_ascii_case("b") {
-                "buy"
-            } else if qty < 0 {
-                "sell"
-            } else {
-                "buy"
-            }
-        } else {
-            "corporateAction"
-        };
-
-        let amount = amt.map(i64::abs).or_else(|| price.map(|p| (qty.abs() * p + 50) / 100));
-        let rate = price.or_else(|| amount.map(|a| a * 100 / qty.abs().max(1)));
-        let (Some(amount), Some(rate)) = (amount, rate) else { continue };
 
         let symbol = opt(row, cols.symbol)
             .or_else(|| opt(row, cols.name))
@@ -177,60 +199,113 @@ fn parse_sheet(sheet: &Sheet, out: &mut ParsedTradeFile) {
             continue;
         }
 
-        let mut row_charges = Vec::new();
-        for (ci, label) in &cols.charges {
-            if let Some(p) = value::parse_paise(&get(row, Some(*ci))) {
-                if p != 0 {
-                    row_charges.push(TradeCharge {
-                        id: 0,
-                        kind: charges::charge_kind(label).into(),
-                        name: label.clone(),
-                        // Keep the printed sign: usually a positive cost, but
-                        // a rounding/rebate column can be negative — not
-                        // always a debit.
-                        amount: p,
-                        ledger_guid: None,
-                        ledger_name: None,
-                    });
-                }
+        // Only corporate actions are importable from a report; anything else
+        // (a normal buy/sell, an off-market/auction transfer) rejects the file.
+        if !nature.to_lowercase().contains("corporate action") {
+            if acc.rejected.is_none() {
+                let label = if txn_type.is_empty() { nature.clone() } else { txn_type.clone() };
+                acc.rejected = Some(format!(
+                    "this report contains non-corporate-action trades (e.g. {} — {} on {}); the \
+                     report import handles corporate actions only. Import the broker's contract \
+                     notes for regular buys/sells.",
+                    if label.is_empty() { "a normal trade" } else { label.as_str() },
+                    symbol,
+                    date,
+                ));
             }
+            continue;
         }
 
-        let line = TradeLine {
-            id: 0,
-            isin: opt(row, cols.isin),
-            stock_item: symbol.clone(),
-            symbol,
-            security_name: opt(row, cols.name),
-            action: action.into(),
-            corporate_action: (action == "corporateAction").then(|| {
-                if txn_type.is_empty() { nature.clone() } else { txn_type.clone() }
-            }),
-            quantity: qty.abs(),
-            rate,
-            amount,
-            exchange: opt(row, cols.exchange),
-            order_no: opt(row, cols.order_no),
-            trade_ref: None,
-            dedupe_key: String::new(),
+        let kind = if txn_type.is_empty() { nature.clone() } else { txn_type.clone() };
+        let is_bonus = crate::trades::is_bonus_line("corporateAction", Some(&kind));
+
+        // Bonus is a free receipt (zero cost); other actions keep their printed
+        // notional for the review display only.
+        let (amount, rate) = if is_bonus {
+            (0, 0)
+        } else {
+            let amount = amt.map(i64::abs).or_else(|| price.map(|p| (qty.abs() * p + 50) / 100)).unwrap_or(0);
+            let rate = price.or_else(|| (qty != 0).then(|| amount * 100 / qty.abs())).unwrap_or(0);
+            (amount, rate)
         };
 
-        // One row = one group: its charge columns are independent per row.
-        out.groups.push(ParsedTradeGroup {
+        acc.rows.push(CaRow {
             investor: get(row, cols.investor),
             demat: opt(row, cols.demat).or_else(|| opt(row, cols.ucc)),
-            trade_date: date,
-            contract_no: None,
-            source_kind: "report".into(),
-            trades: vec![line],
-            charges: row_charges,
-            net_obligation: None,
+            isin: opt(row, cols.isin),
+            security_name: opt(row, cols.name),
+            exchange: opt(row, cols.exchange),
+            order_no: opt(row, cols.order_no),
+            symbol,
+            date,
+            kind,
+            is_bonus,
+            qty: qty.abs(),
+            amount,
+            rate,
         });
     }
 
-    if cols.investor.is_none() && !out.groups.is_empty() {
-        out.warnings
+    if cols.investor.is_none() && !acc.rows.is_empty() {
+        acc.warnings
             .push(format!("sheet {}: no investor column — set the investor on review", sheet.name));
+    }
+}
+
+/// Aggregate corporate-action rows into groups: one per investor + scrip + date
+/// + kind (quantities summed). A bonus group is one voucher-to-be.
+fn aggregate(rows: Vec<CaRow>, groups: &mut Vec<ParsedTradeGroup>) {
+    // Preserve first-seen order for stable output.
+    let mut index: HashMap<(String, String, String, NaiveDate, String), usize> = HashMap::new();
+    for r in rows {
+        let share = r.isin.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&r.symbol);
+        let key = (
+            r.investor.to_lowercase(),
+            r.demat.clone().unwrap_or_default().to_lowercase(),
+            share.to_lowercase(),
+            r.date,
+            r.kind.to_lowercase(),
+        );
+        match index.get(&key) {
+            Some(&gi) => {
+                let line = &mut groups[gi].trades[0];
+                line.quantity += r.qty;
+                line.amount += r.amount;
+                // Keep the average notional rate for a merged non-bonus group.
+                if !r.is_bonus && line.quantity != 0 {
+                    line.rate = line.amount * 100 / line.quantity;
+                }
+            }
+            None => {
+                let line = TradeLine {
+                    id: 0,
+                    isin: r.isin,
+                    symbol: r.symbol.clone(),
+                    security_name: r.security_name,
+                    action: "corporateAction".into(),
+                    corporate_action: Some(r.kind.clone()),
+                    quantity: r.qty,
+                    rate: r.rate,
+                    amount: r.amount,
+                    exchange: r.exchange,
+                    order_no: r.order_no,
+                    trade_ref: None,
+                    stock_item: r.symbol,
+                    dedupe_key: String::new(),
+                };
+                index.insert(key, groups.len());
+                groups.push(ParsedTradeGroup {
+                    investor: r.investor,
+                    demat: r.demat,
+                    trade_date: r.date,
+                    contract_no: None,
+                    source_kind: "report".into(),
+                    trades: vec![line],
+                    charges: Vec::new(),
+                    net_obligation: None,
+                });
+            }
+        }
     }
 }
 
@@ -242,71 +317,79 @@ mod tests {
         cells.iter().map(|s| s.to_string()).collect()
     }
 
-    fn nj_sheet() -> Sheet {
-        Sheet {
-            name: "Sheet0".into(),
-            rows: vec![
-                r(&["Transaction Report  : 01-04-2024 To 31-03-2025"]),
-                r(&[]),
-                r(&["Buy Trades , Corporate Action Trades"]),
-                r(&[]),
-                r(&[
-                    "Sr. No.", "BOID", "Investor", "Traded UCC", "Trxn Nature", "Trxn Type",
-                    "Order No", "Order Time", "Trade Date", "Exchange", "ISIN",
-                    "Scrip code / Symbol", "Scrip", "Qty", "Price (₹)", "Amount (₹)",
-                    "Brokerage", "STT", "Stamp Duty", "IGST", "CGST", "SGST", "UTGST",
-                    "Other Charges", "Remarks",
-                ]),
-                r(&[
-                    "1", "1206420099993429", "TEST INVESTOR", "1309002", "Corporate Action",
-                    "Interim Dividend", "NA", "NA", "21-02-2025", "NSE CASH", "INE199A01012",
-                    "PGHL", "PROCTER & GAMBLE HEALTH", "50", "80", "4000", "0.00", "0.00",
-                    "0.00", "0.00", "0.00", "0.00", "0.00", "0.00", "Rs. 80.00 PER SHARE",
-                ]),
-                r(&[
-                    "2", "1206420099993530", "SECOND INVESTOR", "1309001", "Normal", "Normal Buy",
-                    "1200000039630471", "01:37 PM", "24-09-2024", "NSE CASH", "INF769K01JP9",
-                    "GOLDETF", "MIRAE ASSET MUTUAL FUND", "4065", "73.74", "299742.25", "20.00",
-                    "0.00", "45.00", "5.45", "0.00", "0.00", "0.00", "0.00", "NSE MARKET TRADES",
-                ]),
-                r(&[
-                    "3", "1206420099993530", "SECOND INVESTOR", "1309001", "Corporate Action",
-                    "DE-MERGE", "NA", "NA", "06-01-2025", "NSE CASH", "INE379A01028",
-                    "ITCHOTELS", "ITC HOTELS LIMITED", "5", "266.78", "1333.92", "0.00", "0.00",
-                    "0.00", "0.00", "0.00", "0.00", "0.00", "0.00", "NA",
-                ]),
-            ],
-        }
+    fn header() -> Vec<String> {
+        r(&[
+            "Sr. No.", "BOID", "Investor", "Traded UCC", "Trxn Nature", "Trxn Type",
+            "Order No", "Order Time", "Trade Date", "Exchange", "ISIN",
+            "Scrip code / Symbol", "Scrip", "Qty", "Price (₹)", "Amount (₹)",
+            "Brokerage", "STT", "Stamp Duty", "IGST", "CGST", "SGST", "UTGST",
+            "Other Charges", "Remarks",
+        ])
+    }
+
+    /// A corporate-action row (dividend/bonus/de-merge/…) with all-zero charges.
+    fn ca(investor: &str, boid: &str, ttype: &str, date: &str, isin: &str, sym: &str, qty: &str, price: &str, amount: &str) -> Vec<String> {
+        r(&[
+            "1", boid, investor, "1309001", "Corporate Action", ttype, "NA", "NA", date,
+            "NSE CASH", isin, sym, sym, qty, price, amount, "0.00", "0.00", "0.00", "0.00",
+            "0.00", "0.00", "0.00", "0.00", "NA",
+        ])
+    }
+
+    fn sheet(rows: Vec<Vec<String>>) -> Sheet {
+        let mut all = vec![
+            r(&["Transaction Report  : 01-04-2024 To 31-03-2025"]),
+            r(&[]),
+            r(&["Buy Trades , Corporate Actions (Buy), Off market - IN"]),
+            r(&[]),
+            header(),
+        ];
+        all.extend(rows);
+        Sheet { name: "Sheet0".into(), rows: all }
     }
 
     #[test]
-    fn parses_rows_into_groups_and_skips_dividends() {
-        let f = parse(&[nj_sheet()]).unwrap();
+    fn bonus_rows_aggregate_and_dividends_skip() {
+        // Two Reliance bonus rows for one investor on one date (5 + 1) → one
+        // group of 6; a dividend is skipped; a de-merge imports as its own group.
+        let f = parse(&[sheet(vec![
+            ca("KISHAN NAVIN DESAI", "1309001", "BONUS", "28-10-2024", "INE002A01018", "RELIANCE", "5.0", "1162.2", "5810.99"),
+            ca("KISHAN NAVIN DESAI", "1309001", "BONUS", "28-10-2024", "INE002A01018", "RELIANCE", "1.0", "1170.74", "1170.74"),
+            ca("KISHAN NAVIN DESAI", "1309001", "Interim Dividend", "12-02-2025", "INE154A01025", "ITC", "97.0", "6.5", "630.5"),
+            ca("KISHAN NAVIN DESAI", "1309001", "DE-MERGE", "06-01-2025", "INE379A01028", "ITCHOTELS", "4.0", "597.53", "2390.13"),
+        ])])
+        .unwrap();
+        // A report doesn't name its broker in the banner (only in footer notes);
+        // the broker is set on the import preview. Here it's left blank.
         assert_eq!(f.skipped_dividends, 1);
         assert_eq!(f.groups.len(), 2);
 
-        let buy = &f.groups[0];
-        assert_eq!(buy.investor, "SECOND INVESTOR");
-        assert_eq!(buy.demat.as_deref(), Some("1206420099993530"));
-        assert_eq!(buy.source_kind, "report");
-        assert_eq!(buy.trade_date.to_string(), "2024-09-24");
-        assert_eq!(buy.trades.len(), 1);
-        let t = &buy.trades[0];
-        assert_eq!(t.symbol, "GOLDETF");
-        assert_eq!(t.isin.as_deref(), Some("INF769K01JP9"));
-        assert_eq!(t.action, "buy");
-        assert_eq!(t.quantity, 4065);
-        assert_eq!(t.rate, 737_400);
-        assert_eq!(t.amount, 29_974_225);
-        // Nonzero charges only: brokerage, stamp duty, IGST.
-        let kinds: Vec<&str> = buy.charges.iter().map(|c| c.kind.as_str()).collect();
-        assert_eq!(kinds, vec!["brokerage", "stampDuty", "gstIgst"]);
-        assert_eq!(buy.charges[0].amount, 2_000);
+        let bonus = f.groups.iter().find(|g| g.trades[0].corporate_action.as_deref() == Some("BONUS")).unwrap();
+        assert_eq!(bonus.trades.len(), 1);
+        let t = &bonus.trades[0];
+        assert_eq!(t.action, "corporateAction");
+        assert_eq!(t.quantity, 6); // 5 + 1
+        assert_eq!(t.amount, 0); // zero cost
+        assert_eq!(t.rate, 0);
+        assert_eq!(t.isin.as_deref(), Some("INE002A01018"));
+        assert!(crate::trades::is_bonus_line(&t.action, t.corporate_action.as_deref()));
 
-        let ca = &f.groups[1];
-        assert_eq!(ca.trades[0].action, "corporateAction");
-        assert_eq!(ca.trades[0].corporate_action.as_deref(), Some("DE-MERGE"));
-        assert!(ca.charges.is_empty());
+        let demerge = f.groups.iter().find(|g| g.trades[0].corporate_action.as_deref() == Some("DE-MERGE")).unwrap();
+        assert_eq!(demerge.trades[0].quantity, 4);
+        assert!(demerge.trades[0].amount > 0); // notional kept for display
+    }
+
+    #[test]
+    fn a_normal_trade_rejects_the_whole_file() {
+        let mut rows = vec![ca("A", "b", "BONUS", "28-10-2024", "INE002A01018", "RELIANCE", "5", "1000", "5000")];
+        rows.push(r(&[
+            "2", "b", "A", "1309001", "Normal", "Normal Buy", "1200000039630471", "01:37 PM",
+            "24-09-2024", "NSE CASH", "INF769K01JP9", "GOLDETF", "MIRAE ETF", "4065", "73.74",
+            "299742.25", "20.00", "0.00", "45.00", "5.45", "0.00", "0.00", "0.00", "0.00", "NSE",
+        ]));
+        let err = parse(&[sheet(rows)]).unwrap_err().to_string();
+        assert!(err.contains("non-corporate-action"), "{err}");
+        assert!(err.contains("GOLDETF"), "{err}");
     }
 
     #[test]

@@ -11,7 +11,7 @@ import type {
   TradeImportSaveResult,
   TradeLine,
 } from "../../lib/types";
-import { actionLabel, chargesTotal, formatRupees } from "./format";
+import { actionLabel, chargesTotal, formatRupees, isBonus } from "./format";
 
 type Resolution = "keepNew" | "keepOld";
 
@@ -157,6 +157,8 @@ export function TradeImportView() {
             sharesLedgerName: g.sharesLedgerName,
             etfLedgerGuid: g.etfLedgerGuid,
             etfLedgerName: g.etfLedgerName,
+            capitalLedgerGuid: g.capitalLedgerGuid,
+            capitalLedgerName: g.capitalLedgerName,
             godown: g.godown,
             resolution: resolutions[groupId(f, gi)] ?? null,
           })),
@@ -439,7 +441,14 @@ function GroupRows({
 function ActionCell({ t }: { t: TradeLine }) {
   if (t.action === "corporateAction")
     return (
-      <span class="pill pill-soft" title="Corporate action — voucher review pending">
+      <span
+        class="pill pill-soft"
+        title={
+          isBonus(t)
+            ? "Bonus shares received — booked as a zero-cost stock receipt"
+            : "Corporate action — voucher review pending"
+        }
+      >
         {actionLabel(t)}
       </span>
     );

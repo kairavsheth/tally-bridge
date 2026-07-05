@@ -102,6 +102,11 @@ pub fn project_holdings(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -
             match t.action.as_str() {
                 "buy" => row.net_buy += t.quantity,
                 "sell" => row.net_sell += t.quantity,
+                // A bonus receipt adds to the holding (counted like a buy); other
+                // corporate actions never render, so they don't project.
+                "corporateAction" if crate::trades::is_bonus_line(&t.action, t.corporate_action.as_deref()) => {
+                    row.net_buy += t.quantity
+                }
                 _ => {}
             }
         }
@@ -140,6 +145,9 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
     struct Unit<'a> {
         date: NaiveDate,
         is_sell: bool,
+        /// Batch-name suffix a receipt creates ("Pur" for a buy, "Bonus" for a
+        /// bonus receipt); unused for a sell.
+        suffix: &'static str,
         group_id: i64,
         godown: &'a str,
         stock_item: &'a str,
@@ -150,14 +158,22 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
     for g in groups {
         let Some(godown) = g.godown.as_deref() else { continue };
         for t in &g.trades {
-            let is_sell = match t.action.as_str() {
-                "sell" => true,
-                "buy" => false,
-                _ => continue, // corporateAction never reaches the renderer
+            let (is_sell, suffix) = match t.action.as_str() {
+                "sell" => (true, ""),
+                "buy" => (false, "Pur"),
+                // A bonus receipt creates a "{date} Bonus" batch a later sell can
+                // draw from; other corporate actions never reach the renderer.
+                "corporateAction"
+                    if crate::trades::is_bonus_line(&t.action, t.corporate_action.as_deref()) =>
+                {
+                    (false, "Bonus")
+                }
+                _ => continue,
             };
             units.push(Unit {
                 date: g.trade_date,
                 is_sell,
+                suffix,
                 group_id: g.id,
                 godown,
                 stock_item: &t.stock_item,
@@ -178,9 +194,10 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
     for u in units {
         let key = (u.stock_item.to_string(), u.godown.to_string());
         if !u.is_sell {
-            // A buy creates a new dated batch available to later sells.
+            // A buy/bonus receipt creates a new dated batch available to later
+            // sells ("{date} Pur" for a buy, "{date} Bonus" for a bonus).
             pool.entry(key).or_default().push(Lot {
-                batch: format!("{} Pur", u.date.format("%Y%m%d")),
+                batch: format!("{} {}", u.date.format("%Y%m%d"), u.suffix),
                 acquired: Some(u.date),
                 godown: u.godown.to_string(),
                 qty: u.qty,
@@ -234,6 +251,14 @@ mod tests {
         }
     }
 
+    fn bonus_line(id: i64, item: &str, qty: i64) -> TradeLine {
+        TradeLine {
+            action: "corporateAction".into(),
+            corporate_action: Some("BONUS".into()),
+            ..line(id, item, "buy", qty)
+        }
+    }
+
     fn line(id: i64, item: &str, action: &str, qty: i64) -> TradeLine {
         TradeLine {
             id,
@@ -269,6 +294,8 @@ mod tests {
             shares_ledger_name: None,
             etf_ledger_guid: None,
             etf_ledger_name: None,
+            capital_ledger_guid: None,
+            capital_ledger_name: None,
             godown: godown.map(Into::into),
             net_obligation: None,
             narration: None,
@@ -332,6 +359,27 @@ mod tests {
         assert_eq!(draws.len(), 1);
         assert_eq!(draws[0].batch, "20250526 Pur");
         assert_eq!(draws[0].qty, 40);
+    }
+
+    #[test]
+    fn bonus_receipt_adds_to_holdings_and_feeds_a_later_sell() {
+        // A bonus of 20 is received, then 50 sold: 30 from opening + 20 bonus.
+        let tally = vec![bal("SBIN", "NJ", "old", Some("2020-01-01"), 30)];
+        let groups = vec![
+            group(1, "2024-10-28", Some("NJ"), vec![bonus_line(1, "SBIN", 20)]),
+            group(2, "2025-05-26", Some("NJ"), vec![line(2, "SBIN", "sell", 50)]),
+        ];
+        // Holdings count the bonus like a buy: 30 + 20 = 50.
+        let rows = project_holdings(&tally, &groups);
+        let sbin = rows.iter().find(|r| r.stock_item == "SBIN").unwrap();
+        assert_eq!((sbin.net_buy, sbin.net_sell, sbin.projected), (20, 50, 0));
+        // FIFO draws the bonus batch after the older opening lot.
+        let plan = fifo_allocate(&tally, &groups);
+        assert!(!plan.is_short(2));
+        let draws = plan.line_draws(2, 2);
+        assert_eq!(draws.len(), 2);
+        assert_eq!((draws[0].batch.as_str(), draws[0].qty), ("old", 30));
+        assert_eq!((draws[1].batch.as_str(), draws[1].qty), ("20241028 Bonus", 20));
     }
 
     #[test]

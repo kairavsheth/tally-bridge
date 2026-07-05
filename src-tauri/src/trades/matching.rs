@@ -105,6 +105,44 @@ pub fn suggest_etf_ledger(ledgers: &[TallyLedger]) -> Option<&TallyLedger> {
     suggest_inventory_ledger(ledgers, "etf")
 }
 
+/// The investor's capital ledger ("Cap - <investor>"), which carries a bonus
+/// voucher's self-cancelling 1-paise balancing entry. A capital ("cap"/
+/// "capital") ledger naming every word of the investor; the closest match
+/// (fewest extra words) wins, so "Cap - Kishan Navin Desai" beats
+/// "Cap - Kishan Navin Desai HUF" for investor "Kishan Navin Desai".
+pub fn suggest_capital_ledger<'a>(
+    ledgers: &'a [TallyLedger],
+    investor: &str,
+) -> Option<&'a TallyLedger> {
+    let inv = norm(investor);
+    let inv_words: Vec<&str> = inv.split_whitespace().collect();
+    if inv_words.is_empty() {
+        return None;
+    }
+    let mut best: Option<(&TallyLedger, i32)> = None;
+    for l in ledgers {
+        let name = norm(&l.name);
+        if !(contains_word(&name, "cap") || name.contains("capital")) {
+            continue;
+        }
+        if !inv_words.iter().all(|w| contains_word(&name, w)) {
+            continue;
+        }
+        // Prefer the tightest fit: fewest words beyond "cap"/"capital", the
+        // separator and the investor's own words.
+        let extra = name
+            .split_whitespace()
+            .filter(|w| !matches!(*w, "cap" | "capital" | "-"))
+            .filter(|w| !inv_words.contains(w))
+            .count() as i32;
+        let score = 100 - extra;
+        if best.map(|(_, s)| score > s).unwrap_or(true) {
+            best = Some((l, score));
+        }
+    }
+    best.map(|(l, _)| l)
+}
+
 /// Find an inventory ledger by name (exact match preferred, else a prefix).
 fn suggest_inventory_ledger<'a>(ledgers: &'a [TallyLedger], name: &str) -> Option<&'a TallyLedger> {
     ledgers
@@ -243,6 +281,27 @@ mod tests {
 
     fn d(s: &str) -> NaiveDate {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn capital_ledger_matches_investor_and_prefers_tightest() {
+        let ledgers = vec![
+            ledger("Cap - Kishan Navin Desai"),
+            ledger("Cap - Kishan Navin Desai - HUF"),
+            ledger("Cap - Navin Hasmukhlal Desai"),
+            ledger("Shares"),
+        ];
+        assert_eq!(
+            suggest_capital_ledger(&ledgers, "KISHAN NAVIN DESAI").map(|l| l.name.as_str()),
+            Some("Cap - Kishan Navin Desai")
+        );
+        assert_eq!(
+            suggest_capital_ledger(&ledgers, "Navin Hasmukhlal Desai").map(|l| l.name.as_str()),
+            Some("Cap - Navin Hasmukhlal Desai")
+        );
+        // No capital ledger for the investor -> None (never guesses "Shares").
+        assert!(suggest_capital_ledger(&ledgers, "Anjali Navin Desai").is_none());
+        assert!(suggest_capital_ledger(&ledgers, "").is_none());
     }
 
     #[test]

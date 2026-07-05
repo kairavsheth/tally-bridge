@@ -242,8 +242,22 @@ fn non_blank(s: Option<&str>) -> Option<&str> {
     s.map(str::trim).filter(|s| !s.is_empty())
 }
 
+/// Whether a group is a bonus-share receipt (every line a bonus). Such a group
+/// renders as a zero-cost stock receipt balanced by a 1-paise capital movement,
+/// not as the buy/sell party voucher.
+fn is_bonus_group(group: &TradeGroupRow) -> bool {
+    !group.trades.is_empty()
+        && group
+            .trades
+            .iter()
+            .all(|t| crate::trades::is_bonus_line(&t.action, t.corporate_action.as_deref()))
+}
+
 /// Render the `<TALLYMESSAGE>` block for one trade group, using its FIFO plan.
 pub fn render_trade_message(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<String> {
+    if is_bonus_group(group) {
+        return render_bonus_message(group);
+    }
     let entries = build_entries(group, fifo)?;
     let broker_ledger = group.broker_ledger_name.as_deref().unwrap_or_default();
     let narration = narration_of(group);
@@ -283,6 +297,12 @@ pub fn preview(group: &TradeGroupRow, fifo: &FifoPlan) -> TradeVoucherPreview {
         block_reason: None,
         lines: Vec::new(),
     };
+    if is_bonus_group(group) {
+        return match build_bonus(group) {
+            Ok(b) => TradeVoucherPreview { lines: bonus_lines(&b), ..base },
+            Err(e) => TradeVoucherPreview { blocked: true, block_reason: Some(e.to_string()), ..base },
+        };
+    }
     match build_entries(group, fifo) {
         Ok(entries) => TradeVoucherPreview {
             lines: entries.iter().map(entry_to_line).collect(),
@@ -312,6 +332,125 @@ fn entry_to_line(e: &Entry) -> VoucherLine {
             .collect(),
     });
     VoucherLine { ledger: e.ledger.clone(), amount: e.amount, is_party: e.is_party, inventory }
+}
+
+// --- Bonus (corporate-action) voucher ---------------------------------------
+
+/// A bonus-share receipt ready to render: a zero-cost stock movement into a
+/// "{date} Bonus" batch, balanced by a 1-paise self-cancelling entry on the
+/// investor's capital ledger (Tally rejects a fully-zero voucher).
+struct Bonus {
+    date: NaiveDate,
+    /// Shares or ETF ledger the receipt books under (routed by ISIN).
+    inv_ledger: String,
+    stock_item: String,
+    qty: i64,
+    godown: String,
+    capital_ledger: String,
+}
+
+/// Validate a bonus group and gather its render inputs, or return the reason it
+/// can't be pushed (surfaced as the group's block reason).
+fn build_bonus(group: &TradeGroupRow) -> Result<Bonus> {
+    let qty: i64 = group.trades.iter().map(|t| t.quantity).sum();
+    if qty <= 0 {
+        return Err(Error::InvalidInput("bonus group has no quantity".into()));
+    }
+    let t0 = &group.trades[0];
+    let stock_item = non_blank(Some(t0.stock_item.as_str()))
+        .ok_or_else(|| Error::InvalidInput("assign a stock item for the bonus shares before pushing".into()))?
+        .to_string();
+    let is_etf =
+        crate::trades::matching::is_etf(t0.isin.as_deref(), &t0.symbol, t0.security_name.as_deref());
+    let inv_ledger = if is_etf {
+        non_blank(group.etf_ledger_name.as_deref())
+            .ok_or_else(|| Error::InvalidInput("assign the ETF ledger before pushing".into()))?
+    } else {
+        non_blank(group.shares_ledger_name.as_deref())
+            .ok_or_else(|| Error::InvalidInput("assign the Shares ledger before pushing".into()))?
+    }
+    .to_string();
+    let godown = non_blank(group.godown.as_deref())
+        .ok_or_else(|| Error::InvalidInput("assign the godown before pushing".into()))?
+        .to_string();
+    let capital_ledger = non_blank(group.capital_ledger_name.as_deref())
+        .ok_or_else(|| Error::InvalidInput("assign the capital ledger before pushing".into()))?
+        .to_string();
+    Ok(Bonus { date: group.trade_date, inv_ledger, stock_item, qty, godown, capital_ledger })
+}
+
+/// Render a bonus group as its zero-cost stock-receipt Journal voucher.
+fn render_bonus_message(group: &TradeGroupRow) -> Result<String> {
+    let b = build_bonus(group)?;
+    let narration = narration_of(group);
+    let remote_id = format!("TALLYBRIDGE-TRADE-{}", group.id);
+    let ymd = b.date.format("%Y%m%d");
+
+    let mut xml = String::new();
+    xml.push_str("<TALLYMESSAGE xmlns:UDF=\"TallyUDF\">\n");
+    xml.push_str(&format!(
+        " <VOUCHER REMOTEID=\"{}\" VCHTYPE=\"Journal\" ACTION=\"Create\" OBJVIEW=\"Accounting Voucher View\">\n",
+        escape(&remote_id)
+    ));
+    xml.push_str(&format!("  <DATE>{ymd}</DATE>\n"));
+    xml.push_str(&format!("  <NARRATION>{}</NARRATION>\n", escape(&narration)));
+    xml.push_str("  <VOUCHERTYPENAME>Journal</VOUCHERTYPENAME>\n");
+    xml.push_str("  <PERSISTEDVIEW>Accounting Voucher View</PERSISTEDVIEW>\n");
+    xml.push_str("  <ISINVOICE>No</ISINVOICE>\n");
+    xml.push_str("  <ASPAYSLIP>No</ASPAYSLIP>\n");
+    xml.push_str("  <ISDELETED>No</ISDELETED>\n");
+
+    // Zero-value inventory receipt (no ledger AMOUNT, no inventory rate/amount).
+    xml.push_str("<ALLLEDGERENTRIES.LIST>\n");
+    xml.push_str(&format!(" <LEDGERNAME>{}</LEDGERNAME>\n", escape(&b.inv_ledger)));
+    xml.push_str(" <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>\n");
+    xml.push_str(" <LEDGERFROMITEM>No</LEDGERFROMITEM>\n");
+    xml.push_str(" <ISPARTYLEDGER>No</ISPARTYLEDGER>\n");
+    xml.push_str(" <ISLASTDEEMEDPOSITIVE>Yes</ISLASTDEEMEDPOSITIVE>\n");
+    xml.push_str(" <INVENTORYALLOCATIONS.LIST>\n");
+    xml.push_str(&format!("  <STOCKITEMNAME>{}</STOCKITEMNAME>\n", escape(&b.stock_item)));
+    xml.push_str("  <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>\n");
+    xml.push_str("  <ISLASTDEEMEDPOSITIVE>Yes</ISLASTDEEMEDPOSITIVE>\n");
+    xml.push_str(&format!("  <ACTUALQTY> {} Nos</ACTUALQTY>\n", b.qty));
+    xml.push_str(&format!("  <BILLEDQTY> {} Nos</BILLEDQTY>\n", b.qty));
+    xml.push_str("  <BATCHALLOCATIONS.LIST>\n");
+    xml.push_str(&format!("   <MFDON>{ymd}</MFDON>\n"));
+    xml.push_str(&format!("   <GODOWNNAME>{}</GODOWNNAME>\n", escape(&b.godown)));
+    xml.push_str(&format!("   <BATCHNAME>{ymd} Bonus</BATCHNAME>\n"));
+    xml.push_str(&format!("   <ACTUALQTY> {} Nos</ACTUALQTY>\n", b.qty));
+    xml.push_str(&format!("   <BILLEDQTY> {} Nos</BILLEDQTY>\n", b.qty));
+    xml.push_str("  </BATCHALLOCATIONS.LIST>\n");
+    xml.push_str(" </INVENTORYALLOCATIONS.LIST>\n");
+    xml.push_str("</ALLLEDGERENTRIES.LIST>\n");
+
+    // The 1-paise self-cancelling pair on the capital ledger (Dr then Cr) makes
+    // the otherwise-zero voucher persist. `write_entry` picks the sign side.
+    write_entry(&mut xml, &Entry { ledger: b.capital_ledger.clone(), amount: -1, is_party: false, inventory: Vec::new() });
+    write_entry(&mut xml, &Entry { ledger: b.capital_ledger, amount: 1, is_party: false, inventory: Vec::new() });
+
+    xml.push_str(" </VOUCHER>\n</TALLYMESSAGE>\n");
+    Ok(xml)
+}
+
+/// Preview lines mirroring `render_bonus_message` (inventory receipt + the two
+/// capital lines).
+fn bonus_lines(b: &Bonus) -> Vec<VoucherLine> {
+    let inventory = Some(InventoryPreview {
+        stock_item: b.stock_item.clone(),
+        qty: b.qty,
+        rate: 0,
+        batches: vec![BatchAlloc {
+            batch: format!("{} Bonus", b.date.format("%Y%m%d")),
+            mfdon: Some(b.date),
+            godown: b.godown.clone(),
+            qty: b.qty,
+        }],
+    });
+    vec![
+        VoucherLine { ledger: b.inv_ledger.clone(), amount: 0, is_party: false, inventory },
+        VoucherLine { ledger: b.capital_ledger.clone(), amount: -1, is_party: false, inventory: None },
+        VoucherLine { ledger: b.capital_ledger.clone(), amount: 1, is_party: false, inventory: None },
+    ]
 }
 
 fn write_entry(xml: &mut String, e: &Entry) {
@@ -440,6 +579,8 @@ mod tests {
             shares_ledger_name: Some("Shares".into()),
             etf_ledger_guid: None,
             etf_ledger_name: Some("ETF".into()),
+            capital_ledger_guid: Some("cap".into()),
+            capital_ledger_name: Some("Cap - Navin Hasmukhlal Desai".into()),
             godown: Some("NJ India Invest Pvt Ltd".into()),
             net_obligation: None,
             narration: None,
@@ -645,11 +786,66 @@ mod tests {
         assert!(render_trade_message(&g, &fifo_short).is_err());
     }
 
+    /// A non-bonus corporate action with a custom printed kind.
+    fn ca_line(id: i64, symbol: &str, isin: &str, kind: &str, qty: i64) -> TradeLine {
+        TradeLine {
+            corporate_action: Some(kind.into()),
+            ..line_isin(id, symbol, isin, "corporateAction", qty, 0)
+        }
+    }
+
+    #[test]
+    fn bonus_voucher_is_a_zero_cost_receipt_balanced_on_capital() {
+        // Reliance bonus of 5 (+1 in a second lot) → one 6-share receipt into a
+        // "{date} Bonus" batch, zero value, with the ±0.01 capital pair.
+        let g = group(
+            vec![
+                ca_line(1, "RELIANCE", "INE002A01018", "BONUS", 5),
+                ca_line(2, "RELIANCE", "INE002A01018", "BONUS", 1),
+            ],
+            vec![],
+        );
+        let xml = render_trade_message(&g, &FifoPlan::default()).unwrap();
+
+        assert!(xml.contains("REMOTEID=\"TALLYBRIDGE-TRADE-1\""));
+        assert!(xml.contains("<DATE>20250526</DATE>"));
+        // No party ledger on a bonus voucher.
+        assert!(!xml.contains("<PARTYLEDGERNAME>"));
+        // Zero-value receipt of 6 shares under the Shares ledger.
+        assert!(xml.contains("<LEDGERNAME>Shares</LEDGERNAME>"));
+        assert!(xml.contains("<STOCKITEMNAME>RELIANCE</STOCKITEMNAME>"));
+        assert!(xml.contains("<ACTUALQTY> 6 Nos</ACTUALQTY>"));
+        assert!(xml.contains("<BATCHNAME>20250526 Bonus</BATCHNAME>"));
+        assert!(xml.contains("<MFDON>20250526</MFDON>"));
+        assert!(xml.contains("<GODOWNNAME>NJ India Invest Pvt Ltd</GODOWNNAME>"));
+        // The inventory line carries no rate/amount (zero cost).
+        assert!(!xml.contains("<RATE>"));
+        // Self-cancelling capital pair (Dr 0.01 / Cr 0.01) on the investor's cap.
+        assert!(xml.contains("<LEDGERNAME>Cap - Navin Hasmukhlal Desai</LEDGERNAME>"));
+        assert!(xml.contains("<AMOUNT>-0.01</AMOUNT>"));
+        assert!(xml.contains("<AMOUNT>0.01</AMOUNT>"));
+
+        // The preview mirrors it: a receipt line plus two capital lines.
+        let p = preview(&g, &FifoPlan::default());
+        assert!(!p.blocked);
+        assert_eq!(p.lines.len(), 3);
+        assert!(p.lines[0].inventory.as_ref().unwrap().batches[0].batch.ends_with("Bonus"));
+    }
+
+    #[test]
+    fn bonus_without_a_capital_ledger_is_blocked() {
+        let mut g = group(vec![ca_line(1, "RELIANCE", "INE002A01018", "BONUS", 5)], vec![]);
+        g.capital_ledger_name = None;
+        let err = render_trade_message(&g, &FifoPlan::default()).unwrap_err().to_string();
+        assert!(err.contains("capital ledger"), "{err}");
+        assert!(preview(&g, &FifoPlan::default()).blocked);
+    }
+
     #[test]
     fn refusals() {
         let empty_fifo = FifoPlan::default();
-        // Corporate actions are pending review.
-        let ca = group(vec![line(1, "RELIANCE", "corporateAction", 5, 1)], vec![]);
+        // Non-bonus corporate actions are still pending review.
+        let ca = group(vec![ca_line(1, "ITCHOTELS", "INE379A01028", "DE-MERGE", 4)], vec![]);
         assert!(matches!(
             render_trade_message(&ca, &empty_fifo),
             Err(Error::NotImplemented(_))
