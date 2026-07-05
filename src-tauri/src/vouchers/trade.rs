@@ -270,6 +270,9 @@ pub fn render_trade_message(
     if is_split_group(group) {
         return Ok(render_reallocation(group.id, &build_split(group, tally)?));
     }
+    if is_right_issue_group(group) {
+        return render_right_issue_message(group);
+    }
     let entries = build_entries(group, fifo)?;
     let broker_ledger = group.broker_ledger_name.as_deref().unwrap_or_default();
     let narration = narration_of(group);
@@ -328,6 +331,12 @@ pub fn preview(
     if is_split_group(group) {
         return match build_split(group, tally) {
             Ok(d) => TradeVoucherPreview { narration: d.narration.clone(), lines: demerger_lines(&d), ..base },
+            Err(e) => TradeVoucherPreview { blocked: true, block_reason: Some(e.to_string()), ..base },
+        };
+    }
+    if is_right_issue_group(group) {
+        return match build_right_issue(group) {
+            Ok(entries) => TradeVoucherPreview { lines: entries.iter().map(entry_to_line).collect(), ..base },
             Err(e) => TradeVoucherPreview { blocked: true, block_reason: Some(e.to_string()), ..base },
         };
     }
@@ -883,6 +892,106 @@ fn build_split(group: &TradeGroupRow, tally: &[StockBatchBalance]) -> Result<Dem
     Ok(Demerger { date, narration, invs })
 }
 
+// --- Rights issue (corporate-action) voucher --------------------------------
+
+/// Whether a corporate-action kind is a rights issue.
+fn is_right_issue_kind(kind: Option<&str>) -> bool {
+    kind.map(|k| {
+        let norm: String = k.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+        norm.starts_with("right")
+    })
+    .unwrap_or(false)
+}
+
+/// A group entirely of rights-issue lines — renders as an inventory receipt at
+/// the user-entered subscription rate, the shares ledger debited against a
+/// suspense ledger credited.
+fn is_right_issue_group(group: &TradeGroupRow) -> bool {
+    !group.trades.is_empty()
+        && group
+            .trades
+            .iter()
+            .all(|t| t.action == "corporateAction" && is_right_issue_kind(t.corporate_action.as_deref()))
+}
+
+/// Validate a rights-issue group and build its two ledger entries: the Shares/
+/// ETF ledger debited (with a "{date} Right Issue" batch) for the subscribed
+/// quantity × the review rate, balanced by the suspense ledger credited. The
+/// report's printed rate is the *market* rate, not the subscription cost, so the
+/// rate is a required review input (`right_issue_rate`, 1e-4 rupees).
+fn build_right_issue(group: &TradeGroupRow) -> Result<Vec<Entry>> {
+    let qty: i64 = group.trades.iter().map(|t| t.quantity).sum();
+    if qty <= 0 {
+        return Err(Error::InvalidInput("the rights issue has no quantity".into()));
+    }
+    let rate = group.right_issue_rate.filter(|&r| r > 0).ok_or_else(|| {
+        Error::InvalidInput("enter the rights-issue subscription rate before pushing".into())
+    })?;
+    let t0 = &group.trades[0];
+    let stock_item = non_blank(Some(t0.stock_item.as_str()))
+        .ok_or_else(|| Error::InvalidInput("assign a stock item for the rights shares before pushing".into()))?
+        .to_string();
+    let inv_ledger =
+        inventory_ledger(group, t0.isin.as_deref(), &t0.symbol, t0.security_name.as_deref())?.to_string();
+    let godown = non_blank(group.godown.as_deref())
+        .ok_or_else(|| Error::InvalidInput("assign the godown before pushing".into()))?
+        .to_string();
+    let suspense = non_blank(group.suspense_ledger_name.as_deref())
+        .ok_or_else(|| Error::InvalidInput("assign the suspense ledger before pushing".into()))?
+        .to_string();
+
+    let amount = value_paise(qty, rate);
+    let batch = format!("{} Right Issue", group.trade_date.format("%Y%m%d"));
+    Ok(vec![
+        Entry {
+            ledger: inv_ledger,
+            amount: -amount, // shares received (debited)
+            is_party: false,
+            inventory: vec![Inv {
+                stock_item,
+                rate,
+                qty,
+                amount: -amount,
+                batches: vec![Batch {
+                    name: batch,
+                    mfdon: Some(group.trade_date),
+                    godown,
+                    rate,
+                    qty,
+                    amount: -amount,
+                }],
+            }],
+        },
+        Entry { ledger: suspense, amount, is_party: false, inventory: Vec::new() },
+    ])
+}
+
+/// Render a rights-issue group's Journal voucher (shares Dr, suspense Cr).
+fn render_right_issue_message(group: &TradeGroupRow) -> Result<String> {
+    let entries = build_right_issue(group)?;
+    let narration = narration_of(group);
+    let remote_id = format!("TALLYBRIDGE-TRADE-{}", group.id);
+
+    let mut xml = String::new();
+    xml.push_str("<TALLYMESSAGE xmlns:UDF=\"TallyUDF\">\n");
+    xml.push_str(&format!(
+        " <VOUCHER REMOTEID=\"{}\" VCHTYPE=\"Journal\" ACTION=\"Create\" OBJVIEW=\"Accounting Voucher View\">\n",
+        escape(&remote_id)
+    ));
+    xml.push_str(&format!("  <DATE>{}</DATE>\n", group.trade_date.format("%Y%m%d")));
+    xml.push_str(&format!("  <NARRATION>{}</NARRATION>\n", escape(&narration)));
+    xml.push_str("  <VOUCHERTYPENAME>Journal</VOUCHERTYPENAME>\n");
+    xml.push_str("  <PERSISTEDVIEW>Accounting Voucher View</PERSISTEDVIEW>\n");
+    xml.push_str("  <ISINVOICE>No</ISINVOICE>\n");
+    xml.push_str("  <ASPAYSLIP>No</ASPAYSLIP>\n");
+    xml.push_str("  <ISDELETED>No</ISDELETED>\n");
+    for e in &entries {
+        write_entry(&mut xml, e);
+    }
+    xml.push_str(" </VOUCHER>\n</TALLYMESSAGE>\n");
+    Ok(xml)
+}
+
 fn write_entry(xml: &mut String, e: &Entry) {
     let deemed = if e.amount < 0 { "Yes" } else { "No" };
     xml.push_str("<ALLLEDGERENTRIES.LIST>\n");
@@ -1015,6 +1124,9 @@ mod tests {
             demerger_cost_bps: None,
             split_ratio_from: None,
             split_ratio_to: None,
+            right_issue_rate: None,
+            suspense_ledger_guid: None,
+            suspense_ledger_name: None,
             godown: Some("NJ India Invest Pvt Ltd".into()),
             net_obligation: None,
             narration: None,
@@ -1319,8 +1431,8 @@ mod tests {
     #[test]
     fn refusals() {
         let empty_fifo = FifoPlan::default();
-        // Corporate actions the renderer doesn't handle (e.g. RIGHT ISSUE) pend.
-        let ca = group(vec![ca_line(1, "TATACONSUM", "INE192A01025", "RIGHT ISSUE", 4)], vec![]);
+        // Corporate actions the renderer doesn't handle (e.g. a merger) pend.
+        let ca = group(vec![ca_line(1, "TATACONSUM", "INE192A01025", "MERGER", 4)], vec![]);
         assert!(matches!(
             render_trade_message(&ca, &empty_fifo, &[]),
             Err(Error::NotImplemented(_))
@@ -1395,6 +1507,50 @@ mod tests {
         // Ratio set but no Tally lots for the parent → blocked.
         let err = render_trade_message(&g, &FifoPlan::default(), &[]).unwrap_err().to_string();
         assert!(err.contains("no Tally lots"), "{err}");
+    }
+
+    #[test]
+    fn right_issue_receipts_shares_against_suspense_at_the_review_rate() {
+        // A rights issue of 20 shares subscribed at ₹150 each: the Shares ledger
+        // is debited 20 × 150 = ₹3000 into a "{date} Right Issue" batch and the
+        // suspense ledger is credited the same; the voucher balances to zero.
+        let mut g = group(vec![ca_line(1, "TATACONSUM", "INE192A01025", "RIGHT ISSUE", 20)], vec![]);
+        g.right_issue_rate = Some(1_500_000); // ₹150.00 in 1e-4 rupees
+        g.suspense_ledger_name = Some("Suspense A/c".into());
+        let xml = render_trade_message(&g, &FifoPlan::default(), &[]).unwrap();
+
+        assert!(xml.contains("REMOTEID=\"TALLYBRIDGE-TRADE-1\""));
+        assert!(xml.contains("<DATE>20250526</DATE>"));
+        // No party ledger on a rights-issue voucher.
+        assert!(!xml.contains("<PARTYLEDGERNAME>"));
+        assert!(xml.contains("<LEDGERNAME>Shares</LEDGERNAME>"));
+        assert!(xml.contains("<LEDGERNAME>Suspense A/c</LEDGERNAME>"));
+        assert!(xml.contains("<STOCKITEMNAME>TATACONSUM</STOCKITEMNAME>"));
+        assert!(xml.contains("<RATE>150.00/Nos</RATE>"));
+        assert!(xml.contains("<ACTUALQTY> 20 Nos</ACTUALQTY>"));
+        assert!(xml.contains("<BATCHNAME>20250526 Right Issue</BATCHNAME>"));
+        assert!(xml.contains("<MFDON>20250526</MFDON>"));
+        assert!(xml.contains("<GODOWNNAME>NJ India Invest Pvt Ltd</GODOWNNAME>"));
+        assert!(xml.contains("<AMOUNT>-3000.00</AMOUNT>")); // shares Dr
+        assert!(xml.contains("<AMOUNT>3000.00</AMOUNT>")); // suspense Cr
+        assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
+
+        let p = preview(&g, &FifoPlan::default(), &[]);
+        assert!(!p.blocked, "{:?}", p.block_reason);
+        assert!(p.lines.iter().any(|l| l.ledger == "Shares" && l.inventory.is_some()));
+    }
+
+    #[test]
+    fn right_issue_is_blocked_without_rate_or_suspense() {
+        let mut g = group(vec![ca_line(1, "TATACONSUM", "INE192A01025", "RIGHT ISSUE", 20)], vec![]);
+        // No subscription rate yet.
+        let err = render_trade_message(&g, &FifoPlan::default(), &[]).unwrap_err().to_string();
+        assert!(err.contains("subscription rate"), "{err}");
+        g.right_issue_rate = Some(1_500_000);
+        // Rate set but no suspense ledger → blocked.
+        let err = render_trade_message(&g, &FifoPlan::default(), &[]).unwrap_err().to_string();
+        assert!(err.contains("suspense ledger"), "{err}");
+        assert!(preview(&g, &FifoPlan::default(), &[]).blocked);
     }
 
     #[test]

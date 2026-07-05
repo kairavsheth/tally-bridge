@@ -694,6 +694,12 @@ export interface TradeGroupRow {
   /** Split inputs (SPLIT groups): the old : new quantity ratio. */
   splitRatioFrom: number | null;
   splitRatioTo: number | null;
+  /** Rights-issue inputs (RIGHT ISSUE groups): the subscription rate (1e-4
+   *  rupees — the report prints the market rate, not the cost) and the suspense
+   *  ledger credited for the inventory receipt. */
+  rightIssueRate: number | null;
+  suspenseLedgerGuid: string | null;
+  suspenseLedgerName: string | null;
   godown: string | null;
   netObligation: number | null;
   narration: string | null;
@@ -722,6 +728,9 @@ export interface TradeReviewPatch {
   demergerCostBps: number | null;
   splitRatioFrom: number | null;
   splitRatioTo: number | null;
+  rightIssueRate: number | null;
+  suspenseLedgerGuid: string | null;
+  suspenseLedgerName: string | null;
   godown: string | null;
   narration: string | null;
   charges: ChargeLedgerPatch[];

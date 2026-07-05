@@ -265,7 +265,8 @@ pub fn group_row(conn: &Connection, id: i64) -> Result<Option<TradeGroupRow>> {
                     i.file_name, i.imported_at, g.etf_ledger_guid, g.etf_ledger_name,
                     g.capital_ledger_guid, g.capital_ledger_name,
                     g.parent_stock_item, g.demerger_cost_bps,
-                    g.split_ratio_from, g.split_ratio_to
+                    g.split_ratio_from, g.split_ratio_to,
+                    g.right_issue_rate, g.suspense_ledger_guid, g.suspense_ledger_name
              FROM trade_groups g JOIN trade_imports i ON i.id = g.import_id
              WHERE g.id = ?1",
             [id],
@@ -291,6 +292,9 @@ pub fn group_row(conn: &Connection, id: i64) -> Result<Option<TradeGroupRow>> {
                     demerger_cost_bps: r.get(25)?,
                     split_ratio_from: r.get(26)?,
                     split_ratio_to: r.get(27)?,
+                    right_issue_rate: r.get(28)?,
+                    suspense_ledger_guid: r.get(29)?,
+                    suspense_ledger_name: r.get(30)?,
                     godown: r.get(12)?,
                     net_obligation: r.get(13)?,
                     narration: r.get(14)?,
@@ -379,7 +383,8 @@ pub fn apply_review_patch(conn: &mut Connection, patch: &TradeReviewPatch) -> Re
             etf_ledger_guid = ?9, etf_ledger_name = ?10,
             capital_ledger_guid = ?11, capital_ledger_name = ?12,
             parent_stock_item = ?13, demerger_cost_bps = ?14,
-            split_ratio_from = ?15, split_ratio_to = ?16
+            split_ratio_from = ?15, split_ratio_to = ?16,
+            right_issue_rate = ?17, suspense_ledger_guid = ?18, suspense_ledger_name = ?19
          WHERE id = ?1",
         params![
             patch.group_id,
@@ -398,6 +403,9 @@ pub fn apply_review_patch(conn: &mut Connection, patch: &TradeReviewPatch) -> Re
             patch.demerger_cost_bps,
             patch.split_ratio_from,
             patch.split_ratio_to,
+            patch.right_issue_rate,
+            patch.suspense_ledger_guid,
+            patch.suspense_ledger_name,
         ],
     )?;
     for c in &patch.charges {
@@ -749,6 +757,9 @@ mod tests {
                 demerger_cost_bps: None,
                 split_ratio_from: None,
                 split_ratio_to: None,
+                right_issue_rate: None,
+                suspense_ledger_guid: None,
+                suspense_ledger_name: None,
                 godown: None,
                 narration: None,
                 charges: vec![],
@@ -806,6 +817,9 @@ mod tests {
                 demerger_cost_bps: None,
                 split_ratio_from: None,
                 split_ratio_to: None,
+                right_issue_rate: None,
+                suspense_ledger_guid: None,
+                suspense_ledger_name: None,
                 godown: Some("Zerodha Broking".into()),
                 narration: Some("Contract booked".into()),
                 charges: vec![crate::models::ChargeLedgerPatch {
@@ -843,6 +857,9 @@ mod tests {
                 demerger_cost_bps: None,
                 split_ratio_from: None,
                 split_ratio_to: None,
+                right_issue_rate: None,
+                suspense_ledger_guid: None,
+                suspense_ledger_name: None,
                 godown: None,
                 narration: None,
                 charges: vec![crate::models::ChargeLedgerPatch {
@@ -876,6 +893,9 @@ mod tests {
                 demerger_cost_bps: None,
                 split_ratio_from: None,
                 split_ratio_to: None,
+                right_issue_rate: None,
+                suspense_ledger_guid: None,
+                suspense_ledger_name: None,
                 godown: None,
                 narration: None,
                 charges: vec![],

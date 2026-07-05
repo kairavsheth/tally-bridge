@@ -1060,6 +1060,13 @@ pub struct TradeGroupRow {
     /// from=1, to=5 for a 1-to-5 split). Total value is preserved.
     pub split_ratio_from: Option<i64>,
     pub split_ratio_to: Option<i64>,
+    /// Rights-issue inputs (RIGHT ISSUE groups only): the subscription rate the
+    /// investor paid (1e-4 rupees — the report prints the *market* rate, not the
+    /// cost, so this is entered on review), and the suspense ledger credited for
+    /// the inventory receipt.
+    pub right_issue_rate: Option<i64>,
+    pub suspense_ledger_guid: Option<String>,
+    pub suspense_ledger_name: Option<String>,
     pub godown: Option<String>,
     pub net_obligation: Option<i64>,
     pub narration: Option<String>,
@@ -1102,6 +1109,14 @@ pub struct TradeReviewPatch {
     pub split_ratio_from: Option<i64>,
     #[serde(default)]
     pub split_ratio_to: Option<i64>,
+    /// Rights-issue subscription rate (1e-4 rupees) + suspense ledger credited,
+    /// for a RIGHT ISSUE group.
+    #[serde(default)]
+    pub right_issue_rate: Option<i64>,
+    #[serde(default)]
+    pub suspense_ledger_guid: Option<String>,
+    #[serde(default)]
+    pub suspense_ledger_name: Option<String>,
     #[serde(default)]
     pub godown: Option<String>,
     pub narration: Option<String>,

@@ -95,11 +95,30 @@ export function isSplitGroup(g: TradeGroupPreview | TradeGroupRow): boolean {
   return g.trades.length > 0 && g.trades.every(isSplit);
 }
 
+/** A rights-issue line — renders as an inventory receipt at a user-entered
+ *  subscription rate against a suspense ledger (needs the rate + suspense
+ *  ledger). */
+export function isRightIssue(t: TradeLine): boolean {
+  if (t.action !== "corporateAction") return false;
+  const norm = (t.corporateAction ?? "").replace(/[^a-z0-9]/gi, "").toLowerCase();
+  return norm.startsWith("right");
+}
+
+/** A group entirely of rights-issue lines. */
+export function isRightIssueGroup(g: TradeGroupPreview | TradeGroupRow): boolean {
+  return g.trades.length > 0 && g.trades.every(isRightIssue);
+}
+
 /** Whether the group carries a corporate action still pending its voucher
  *  review (any corporate action the app can't yet render: not bonus, not
- *  de-merge, not split). */
+ *  de-merge, not split, not rights issue). */
 export function hasPendingCorporateAction(g: TradeGroupPreview | TradeGroupRow): boolean {
   return g.trades.some(
-    (t) => t.action === "corporateAction" && !isBonus(t) && !isDemerger(t) && !isSplit(t)
+    (t) =>
+      t.action === "corporateAction" &&
+      !isBonus(t) &&
+      !isDemerger(t) &&
+      !isSplit(t) &&
+      !isRightIssue(t)
   );
 }

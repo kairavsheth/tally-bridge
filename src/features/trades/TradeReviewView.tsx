@@ -20,6 +20,7 @@ import {
   hasPendingCorporateAction,
   isBonusGroup,
   isDemergerGroup,
+  isRightIssueGroup,
   isSplitGroup,
   neededInventoryLedgers,
 } from "./format";
@@ -37,6 +38,9 @@ interface Draft {
   demergerCostPct: string;
   /** Split ratio old:new, as typed (e.g. "1:5"). */
   splitRatio: string;
+  /** Rights-issue subscription rate in rupees, as typed (e.g. "150"). */
+  rightIssueRate: string;
+  suspenseLedgerGuid: string;
   godown: string;
   narration: string;
   stockItems: Record<number, string>; // line id -> stock item
@@ -56,6 +60,8 @@ function draftFrom(g: TradeGroupRow): Draft {
       g.splitRatioFrom != null && g.splitRatioTo != null
         ? `${g.splitRatioFrom}:${g.splitRatioTo}`
         : "",
+    rightIssueRate: g.rightIssueRate != null ? String(g.rightIssueRate / 10000) : "",
+    suspenseLedgerGuid: g.suspenseLedgerGuid ?? "",
     godown: g.godown ?? "",
     narration: g.narration ?? "",
     stockItems: Object.fromEntries(g.trades.map((t) => [t.id, t.stockItem])),
@@ -112,6 +118,16 @@ function isReady(g: TradeGroupRow): boolean {
     // Same stock item (the group line, editable); just needs its ledger + ratio.
     return (
       !!g.company && invOk && g.splitRatioFrom != null && g.splitRatioTo != null
+    );
+  }
+  if (isRightIssueGroup(g)) {
+    // Inventory receipt at the subscription rate against a suspense ledger.
+    return (
+      !!g.company &&
+      invOk &&
+      !!g.godown &&
+      !!g.suspenseLedgerGuid &&
+      g.rightIssueRate != null
     );
   }
   return (
@@ -250,6 +266,13 @@ export function TradeReviewView() {
           : null,
         splitRatioFrom: parseRatio(draft.splitRatio)?.from ?? null,
         splitRatioTo: parseRatio(draft.splitRatio)?.to ?? null,
+        rightIssueRate: draft.rightIssueRate.trim()
+          ? Math.round(parseFloat(draft.rightIssueRate) * 10000)
+          : null,
+        suspenseLedgerGuid: draft.suspenseLedgerGuid || null,
+        suspenseLedgerName: draft.suspenseLedgerGuid
+          ? named(draft.suspenseLedgerGuid, g.suspenseLedgerGuid, g.suspenseLedgerName)
+          : null,
         godown: draft.godown.trim() || null,
         narration: draft.narration.trim() || null,
         charges: g.charges.map((c) => {
@@ -386,6 +409,7 @@ export function TradeReviewView() {
                           sharesLedgerGuid: "",
                           etfLedgerGuid: "",
                           capitalLedgerGuid: "",
+                          suspenseLedgerGuid: "",
                           parentStockItem: "",
                           godown: "",
                           chargeLedgers: {},
@@ -477,6 +501,7 @@ function GroupRow({
   const bonus = isBonusGroup(g);
   const demerger = isDemergerGroup(g);
   const split = isSplitGroup(g);
+  const rightIssue = isRightIssueGroup(g);
   // A required slot still empty (only worth flagging on an editable group).
   const pending = (empty: boolean, required = true) =>
     !readOnly && required && empty ? " pending" : "";
@@ -519,7 +544,7 @@ function GroupRow({
                     autoFocus={!readOnly}
                   />
                 </div>
-                {!bonus && !demerger && !split && (
+                {!bonus && !demerger && !split && !rightIssue && (
                   <div class={`field${pending(!draft.brokerLedgerGuid)}`}>
                     <label>Broker / demat ledger (pay-in/out obligation)</label>
                     <div class="row-inline">
@@ -635,10 +660,44 @@ function GroupRow({
                     />
                   </div>
                 )}
-                <div class={`field${pending(!draft.godown, bonus)}`}>
+                {rightIssue && (
+                  <>
+                    <div class={`field${pending(!draft.rightIssueRate.trim())}`}>
+                      <label>
+                        Subscription rate (₹ per share)
+                        <span class="req"> · required</span>
+                      </label>
+                      <input
+                        type="number"
+                        step="0.0001"
+                        min="0"
+                        value={draft.rightIssueRate}
+                        placeholder="the price paid, not the market rate"
+                        disabled={readOnly}
+                        onInput={(e) => onDraft({ rightIssueRate: (e.target as HTMLInputElement).value })}
+                      />
+                    </div>
+                    <div class={`field${pending(!draft.suspenseLedgerGuid)}`}>
+                      <label>
+                        Suspense ledger (credited)
+                        <span class="req"> · required</span>
+                      </label>
+                      <Combobox
+                        options={ledgerOptions}
+                        value={draft.suspenseLedgerGuid}
+                        onChange={(v) => onDraft({ suspenseLedgerGuid: v })}
+                        onRefresh={onRefreshLedgers}
+                        placeholder={draft.company ? "Type to filter ledgers…" : "Pick a company first"}
+                        disabled={readOnly || !draft.company}
+                        emptyText="No ledgers cached — refresh"
+                      />
+                    </div>
+                  </>
+                )}
+                <div class={`field${pending(!draft.godown, bonus || rightIssue)}`}>
                   <label>
                     Godown (broker / demat)
-                    {bonus && <span class="req"> · required</span>}
+                    {(bonus || rightIssue) && <span class="req"> · required</span>}
                   </label>
                   <Combobox
                     options={nameOptions(godowns, draft.godown)}
