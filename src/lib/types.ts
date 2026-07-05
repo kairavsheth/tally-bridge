@@ -9,6 +9,13 @@ export interface TallyCompany {
   guid: string | null;
 }
 
+/** The configurable Tally connection (host + port). Blank values fall back to
+ *  `localhost:9000` when the endpoint is built. */
+export interface TallyConnection {
+  host: string;
+  port: string;
+}
+
 /** Eligible parent group for intercompany linking. */
 export type LinkGroupKind = "familyLoan" | "addonCard";
 

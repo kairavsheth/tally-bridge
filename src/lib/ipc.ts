@@ -33,6 +33,7 @@ import type {
   LedgerList,
   PushSummary,
   StatementSummary,
+  TallyConnection,
   TradePushSummary,
   TradeVoucherResult,
   VoucherResult,
@@ -106,6 +107,16 @@ export function fetchGodowns(company: string, refresh = false): Promise<TallyMas
 
 export function tallyPing(): Promise<boolean> {
   return invoke("tally_ping");
+}
+
+/** The saved Tally connection (host + port), defaults applied when unset. */
+export function getTallyConnection(): Promise<TallyConnection> {
+  return invoke("get_tally_connection", {});
+}
+
+/** Persist the Tally connection and apply it to the live client immediately. */
+export function setTallyConnection(host: string, port: string): Promise<void> {
+  return invoke("set_tally_connection", { host, port });
 }
 
 // --- Import ---------------------------------------------------------------

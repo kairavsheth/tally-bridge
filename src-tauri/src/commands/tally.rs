@@ -7,16 +7,73 @@
 use chrono::NaiveDateTime;
 use tauri::State;
 
-use crate::db::cache::{self, DEFAULT_TTL_SECS};
+use crate::db::{
+    cache::{self, DEFAULT_TTL_SECS},
+    store,
+};
 use crate::error::{Error, Result};
 use crate::models::{
-    CompanyList, LedgerList, TallyCompany, TallyLedger, TallyMasterList, TallyMasterRef,
+    CompanyList, LedgerList, TallyCompany, TallyConnection, TallyLedger, TallyMasterList,
+    TallyMasterRef,
 };
 use crate::state::AppState;
+use crate::tally::TallyClient;
 
 #[tauri::command]
 pub async fn tally_ping(state: State<'_, AppState>) -> Result<bool> {
     Ok(state.tally.ping().await)
+}
+
+/// The saved Tally connection (host + port), defaults applied when unset.
+#[tauri::command]
+pub async fn get_tally_connection(state: State<'_, AppState>) -> Result<TallyConnection> {
+    let guard = state.db.lock().unwrap();
+    let conn = guard
+        .as_ref()
+        .ok_or_else(|| Error::Auth("database is locked".into()))?;
+    let host = store::get_setting(conn, TallyClient::HOST_SETTING_KEY)?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| TallyClient::DEFAULT_HOST.to_string());
+    let port = store::get_setting(conn, TallyClient::PORT_SETTING_KEY)?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| TallyClient::DEFAULT_PORT.to_string());
+    Ok(TallyConnection { host, port })
+}
+
+/// Persist the Tally connection (host + port) and apply it to the live client
+/// so subsequent requests hit the new endpoint immediately.
+#[tauri::command]
+pub async fn set_tally_connection(
+    state: State<'_, AppState>,
+    host: String,
+    port: String,
+) -> Result<()> {
+    {
+        let guard = state.db.lock().unwrap();
+        let conn = guard
+            .as_ref()
+            .ok_or_else(|| Error::Auth("database is locked".into()))?;
+        store::set_setting(conn, TallyClient::HOST_SETTING_KEY, host.trim())?;
+        store::set_setting(conn, TallyClient::PORT_SETTING_KEY, port.trim())?;
+    }
+    state
+        .tally
+        .set_endpoint(TallyClient::build_endpoint(&host, &port));
+    Ok(())
+}
+
+/// Load the saved host/port from the (unlocked) DB and apply it to the live
+/// client. Called right after unlock/setup so the endpoint matches settings.
+pub fn apply_tally_endpoint(state: &AppState) -> Result<()> {
+    let guard = state.db.lock().unwrap();
+    if let Some(conn) = guard.as_ref() {
+        let host = store::get_setting(conn, TallyClient::HOST_SETTING_KEY)?.unwrap_or_default();
+        let port = store::get_setting(conn, TallyClient::PORT_SETTING_KEY)?.unwrap_or_default();
+        state
+            .tally
+            .set_endpoint(TallyClient::build_endpoint(&host, &port));
+    }
+    Ok(())
 }
 
 /// Companies, from cache unless `refresh` (or the cache is stale/empty).

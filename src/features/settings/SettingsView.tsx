@@ -8,6 +8,8 @@ import {
   fetchCompanies,
   fetchLedgers,
   getSetting,
+  getTallyConnection,
+  setTallyConnection,
   listIntercompanyLinks,
   removeEnrolledKey,
   saveIntercompanyLink,
@@ -159,16 +161,93 @@ export function SettingsView() {
       )}
       {error && <p class="error">{error}</p>}
 
+      <TallyConnectionSection />
+
       <IntercompanyLinksSection />
 
       <TradeConverterSection />
-
-      <h3>Tally</h3>
-      <p class="placeholder">
-        Placeholder. Tally connection (host/port, default company) and
-        database maintenance (export, re-key) will live here.
-      </p>
     </section>
+  );
+}
+
+/** The Tally XML API endpoint (host + port). Tally Prime / ERP 9 listens on
+ *  localhost:9000 by default; point this elsewhere when Tally runs on another
+ *  machine or a custom port. Applied to the live client on save. */
+function TallyConnectionSection() {
+  const [host, setHost] = useState("");
+  const [port, setPort] = useState("");
+  const [loaded, setLoaded] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    getTallyConnection()
+      .then((c) => {
+        setHost(c.host);
+        setPort(c.port);
+      })
+      .catch((e) => setError(String(e)))
+      .finally(() => setLoaded(true));
+  }, []);
+
+  const save = async () => {
+    setBusy(true);
+    setError(null);
+    setNote(null);
+    try {
+      await setTallyConnection(host.trim(), port.trim());
+      setNote("Saved.");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <h3>Tally connection</h3>
+      <p class="placeholder small">
+        The local Tally XML API endpoint. Tally Prime / ERP 9 listens on{" "}
+        <code>localhost:9000</code> by default — change the host/port only if Tally runs on
+        another machine or a custom port (enable "Act as Server" in Tally's F1 → Settings →
+        Connectivity). Leave a field blank to use its default.
+      </p>
+      <div class="import-inputs">
+        <div class="field">
+          <label for="tally-host">Host</label>
+          <input
+            id="tally-host"
+            class="text-input mono"
+            type="text"
+            placeholder="localhost"
+            value={host}
+            disabled={!loaded}
+            onInput={(e) => setHost((e.target as HTMLInputElement).value)}
+          />
+        </div>
+        <div class="field">
+          <label for="tally-port">Port</label>
+          <input
+            id="tally-port"
+            class="text-input mono"
+            type="text"
+            placeholder="9000"
+            value={port}
+            disabled={!loaded}
+            onInput={(e) => setPort((e.target as HTMLInputElement).value)}
+          />
+        </div>
+      </div>
+      <div class="btn-row">
+        <button class="primary" disabled={busy || !loaded} onClick={save}>
+          {busy ? "Saving…" : "Save"}
+        </button>
+      </div>
+      {note && <p class="cache-note">{note}</p>}
+      {error && <p class="error">{error}</p>}
+    </>
   );
 }
 
@@ -178,6 +257,11 @@ export function SettingsView() {
  *  be a full path containing spaces (e.g. "C:\Program Files\...\docling.exe"). */
 const PDF_CONVERTER_COMMAND_KEY = "trades.pdfConverterCommand";
 const PDF_CONVERTER_ARGS_KEY = "trades.pdfConverterArgs";
+
+/** Default converter shown out of the box when nothing has been saved yet —
+ *  mirrors the Rust `trades::convert::DEFAULT_CONVERTER_COMMAND` / `_ARGS`. */
+const DEFAULT_CONVERTER_COMMAND = "docling";
+const DEFAULT_CONVERTER_ARGS = "{input} --output {output}";
 
 /** The command + arguments run to turn a PDF contract note into Markdown.
  *  `{input}` is the source PDF; `{output}` (optional) is where the Markdown
@@ -196,8 +280,16 @@ function TradeConverterSection() {
   useEffect(() => {
     Promise.all([getSetting(PDF_CONVERTER_COMMAND_KEY), getSetting(PDF_CONVERTER_ARGS_KEY)])
       .then(([c, a]) => {
-        setCommand(c ?? "");
-        setArgs(a ?? "");
+        // Never configured yet → prefill the docling default so PDF import
+        // works out of the box (saving persists it). An explicit empty string
+        // is a deliberate "disable", so it's kept as-is.
+        if (c === null) {
+          setCommand(DEFAULT_CONVERTER_COMMAND);
+          setArgs(DEFAULT_CONVERTER_ARGS);
+        } else {
+          setCommand(c);
+          setArgs(a ?? "");
+        }
       })
       .catch((e) => setError(String(e)))
       .finally(() => setLoaded(true));

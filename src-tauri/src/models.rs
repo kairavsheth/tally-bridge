@@ -18,6 +18,15 @@ pub struct TallyCompany {
     pub guid: Option<String>,
 }
 
+/// The configurable Tally connection (host + port). Blank values fall back to
+/// `localhost:9000` when the endpoint is built.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TallyConnection {
+    pub host: String,
+    pub port: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TallyLedger {

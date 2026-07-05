@@ -48,25 +48,31 @@ pub async fn import_trade_files(
         let conn = guard
             .as_ref()
             .ok_or_else(|| Error::Auth("database is locked; unlock before importing".into()))?;
-        let command =
-            db::store::get_setting(conn, trades::convert::CONVERTER_COMMAND_KEY)?.unwrap_or_default();
-        let args =
-            db::store::get_setting(conn, trades::convert::CONVERTER_ARGS_KEY)?.unwrap_or_default();
-        if !command.trim().is_empty() {
-            (command, args)
-        } else {
-            // Fall back to the old single-field setting, pre command/args
-            // split ("docling {input}" -> command "docling", args "{input}"),
-            // so a value already saved before this split still works.
-            match db::store::get_setting(conn, "trades.pdfConverter")? {
+        match db::store::get_setting(conn, trades::convert::CONVERTER_COMMAND_KEY)? {
+            // Explicitly configured (an empty string means the user cleared it
+            // to disable PDF import — respect that, don't re-apply the default).
+            Some(command) => {
+                let args = db::store::get_setting(conn, trades::convert::CONVERTER_ARGS_KEY)?
+                    .unwrap_or_default();
+                (command, args)
+            }
+            // Never configured: fall back to the old single-field setting, pre
+            // command/args split ("docling {input}" -> command "docling", args
+            // "{input}"), so a value already saved before this split still
+            // works; otherwise use the docling default so PDF import works out
+            // of the box.
+            None => match db::store::get_setting(conn, "trades.pdfConverter")? {
                 Some(old) if !old.trim().is_empty() => {
                     let mut it = old.trim().splitn(2, char::is_whitespace);
                     let cmd = it.next().unwrap_or_default().to_string();
                     let args = it.next().unwrap_or_default().trim().to_string();
                     (cmd, args)
                 }
-                _ => (String::new(), String::new()),
-            }
+                _ => (
+                    trades::convert::DEFAULT_CONVERTER_COMMAND.to_string(),
+                    trades::convert::DEFAULT_CONVERTER_ARGS.to_string(),
+                ),
+            },
         }
     };
 

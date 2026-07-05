@@ -100,6 +100,8 @@ pub fn run() {
             commands::trades::delete_trade_group,
             commands::trades::restore_trade_group,
             commands::tally::tally_ping,
+            commands::tally::get_tally_connection,
+            commands::tally::set_tally_connection,
             commands::tally::fetch_companies,
             commands::tally::fetch_ledgers,
             commands::tally::fetch_stock_items,

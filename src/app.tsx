@@ -32,20 +32,44 @@ interface MenuItem {
   access: string; // access key letter (Alt+letter)
 }
 
-// Gateway menu. "Day Book" stands in for the current Classify screen, which
-// will grow beyond classification later.
-const MENU: MenuItem[] = [
-  { id: "import", label: "Import Statement", access: "s" },
-  { id: "expense", label: "Import Expense", access: "e" },
-  { id: "trades", label: "Import Trades", access: "t" },
-  { id: "tradeReview", label: "Review Trades", access: "w" },
-  { id: "classify", label: "Day Book", access: "d" },
-  // PARKED (see import above): { id: "rules", label: "Classification Rules", access: "r" },
-  { id: "vouchers", label: "Push to Tally", access: "p" },
-  { id: "tradeVouchers", label: "Push Trades to Tally", access: "u" },
-  // Settings moves off "s" (now Import's) to "g" (settinGs).
-  { id: "settings", label: "Settings", access: "g" },
+interface MenuGroup {
+  heading: string;
+  items: MenuItem[];
+}
+
+// Gateway menu, grouped under Bank / Trades / Config headings. "Day Book"
+// stands in for the current Classify screen, which will grow beyond
+// classification later.
+const MENU: MenuGroup[] = [
+  {
+    heading: "Bank",
+    items: [
+      { id: "import", label: "Import Statement", access: "s" },
+      { id: "expense", label: "Import Expense", access: "e" },
+      { id: "classify", label: "Day Book", access: "d" },
+      // PARKED (see import above): { id: "rules", label: "Classification Rules", access: "r" },
+      { id: "vouchers", label: "Push to Tally", access: "p" },
+    ],
+  },
+  {
+    heading: "Trades",
+    items: [
+      { id: "trades", label: "Import Trades", access: "t" },
+      { id: "tradeReview", label: "Review Trades", access: "w" },
+      { id: "tradeVouchers", label: "Push Trades to Tally", access: "u" },
+    ],
+  },
+  {
+    heading: "Config",
+    items: [
+      // Settings moves off "s" (now Import's) to "g" (settinGs).
+      { id: "settings", label: "Settings", access: "g" },
+    ],
+  },
 ];
+
+// Flat view of every menu item for keyboard lookup and current-screen labels.
+const MENU_ITEMS: MenuItem[] = MENU.flatMap((g) => g.items);
 
 /** Render a label with its access-key letter highlighted (first match). */
 function withAccessKey(label: string, access: string) {
@@ -96,7 +120,7 @@ export function App() {
       lock();
       return;
     }
-    const target = MENU.find((m) => m.access === k);
+    const target = MENU_ITEMS.find((m) => m.access === k);
     if (target) {
       e.preventDefault();
       setScreen(target.id);
@@ -106,7 +130,7 @@ export function App() {
   if (!auth) return null; // checking lock state
   if (!auth.unlocked) return <UnlockView status={auth} onAuthChanged={setAuth} />;
 
-  const current = MENU.find((m) => m.id === screen);
+  const current = MENU_ITEMS.find((m) => m.id === screen);
 
   return (
     <div class="tally-app" onKeyDown={onKeyDown} tabindex={-1}>
@@ -120,15 +144,19 @@ export function App() {
 
       <div class="tally-body">
         <nav class="gateway" aria-label="Gateway menu">
-          <div class="gateway-head">Gateway</div>
-          {MENU.map((m) => (
-            <button
-              key={m.id}
-              class={screen === m.id ? "gateway-item active" : "gateway-item"}
-              onClick={() => setScreen(m.id)}
-            >
-              {withAccessKey(m.label, m.access)}
-            </button>
+          {MENU.map((g) => (
+            <div class="gateway-group" key={g.heading}>
+              <div class="gateway-head">{g.heading}</div>
+              {g.items.map((m) => (
+                <button
+                  key={m.id}
+                  class={screen === m.id ? "gateway-item active" : "gateway-item"}
+                  onClick={() => setScreen(m.id)}
+                >
+                  {withAccessKey(m.label, m.access)}
+                </button>
+              ))}
+            </div>
           ))}
         </nav>
 
@@ -152,16 +180,6 @@ export function App() {
       </div>
 
       <footer class="fkey-bar">
-        {MENU.map((m) => (
-          <button
-            key={m.id}
-            class={screen === m.id ? "fkey active" : "fkey"}
-            onClick={() => setScreen(m.id)}
-            title={`Alt+${m.access.toUpperCase()}`}
-          >
-            <kbd>Alt+{m.access.toUpperCase()}</kbd> {m.label}
-          </button>
-        ))}
         <span class="fkey-spacer" />
         <span class="statusbar">{current?.label}</span>
       </footer>

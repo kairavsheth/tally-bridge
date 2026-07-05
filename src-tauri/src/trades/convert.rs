@@ -30,6 +30,13 @@ use crate::error::{Error, Result};
 pub const CONVERTER_COMMAND_KEY: &str = "trades.pdfConverterCommand";
 pub const CONVERTER_ARGS_KEY: &str = "trades.pdfConverterArgs";
 
+/// Default converter used out of the box when nothing has been configured yet
+/// (`docling {input} --output {output}`). `{output}` resolves to the input's
+/// own directory, which is where docling's `--output` flag writes the `.md`.
+/// Kept in sync with the Settings UI prefill (`SettingsView.tsx`).
+pub const DEFAULT_CONVERTER_COMMAND: &str = "docling";
+pub const DEFAULT_CONVERTER_ARGS: &str = "{input} --output {output}";
+
 /// Convert `pdf_bytes` to Markdown by running `command` with `args_template`.
 /// `tag` makes the temp file names unique (the file hash). Errors carry
 /// actionable text so the UI can tell the user to fix their Settings command.

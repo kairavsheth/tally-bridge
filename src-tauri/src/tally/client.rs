@@ -22,6 +22,29 @@ pub struct TallyClient {
 impl TallyClient {
     pub const DEFAULT_ENDPOINT: &'static str = "http://localhost:9000";
 
+    /// Settings keys holding the configurable Tally host and port.
+    pub const HOST_SETTING_KEY: &'static str = "tally.host";
+    pub const PORT_SETTING_KEY: &'static str = "tally.port";
+
+    /// Defaults applied when the host/port settings are unset or blank —
+    /// Tally Prime / ERP 9 listens here out of the box.
+    pub const DEFAULT_HOST: &'static str = "localhost";
+    pub const DEFAULT_PORT: &'static str = "9000";
+
+    /// Build the HTTP endpoint from a host and port, falling back to the
+    /// defaults for either when blank. The port field also accepts a full
+    /// `host:port` or URL pasted in for convenience.
+    pub fn build_endpoint(host: &str, port: &str) -> String {
+        let host = host.trim();
+        let host = if host.is_empty() { Self::DEFAULT_HOST } else { host };
+        // Strip any scheme the user may have pasted into the host field.
+        let host = host.strip_prefix("http://").or_else(|| host.strip_prefix("https://")).unwrap_or(host);
+        let host = host.trim_end_matches('/');
+        let port = port.trim();
+        let port = if port.is_empty() { Self::DEFAULT_PORT } else { port };
+        format!("http://{host}:{port}")
+    }
+
     /// Installed Tally executable to launch when the API is unreachable.
     const TALLY_EXE: &'static str = r"C:\Program Files\Tally\Tally.ERP9\tally.exe";
 
@@ -159,5 +182,31 @@ impl TallyClient {
         );
         let response = self.post_xml(envelope).await?;
         super::xml::parse_import_response(&response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TallyClient;
+
+    #[test]
+    fn build_endpoint_applies_defaults_and_strips_scheme() {
+        // Both blank -> the default localhost:9000.
+        assert_eq!(TallyClient::build_endpoint("", ""), "http://localhost:9000");
+        // A custom host/port is used verbatim.
+        assert_eq!(
+            TallyClient::build_endpoint("192.168.1.5", "9002"),
+            "http://192.168.1.5:9002"
+        );
+        // Whitespace is trimmed and only one side may fall back.
+        assert_eq!(
+            TallyClient::build_endpoint("  tally.local ", ""),
+            "http://tally.local:9000"
+        );
+        // A pasted scheme / trailing slash on the host is stripped.
+        assert_eq!(
+            TallyClient::build_endpoint("http://desktop/", "9000"),
+            "http://desktop:9000"
+        );
     }
 }

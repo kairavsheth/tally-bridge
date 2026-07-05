@@ -3,7 +3,11 @@
 Lightweight desktop app for accountants: import bank statement CSVs/text
 exports, review and classify transactions against Tally ledgers, generate
 vouchers, and push them to Tally through its local XML API (default
-`http://localhost:9000`). Fully offline — no internet dependency. (A
+`http://localhost:9000`; the host/port are configurable in **Settings → Tally
+connection**, persisted as `tally.host`/`tally.port` and applied to the live
+`TallyClient` on save and on unlock — see `TallyClient::build_endpoint` /
+`commands::tally::apply_tally_endpoint`). Fully offline — no internet
+dependency. (A
 rule/history-based suggestion engine is scaffolded but currently **parked** —
 classification is manual; see *Current status*.)
 
@@ -76,10 +80,13 @@ reason prompt; the Day Book grid still uses native dialogs pending rework.
 ### App shell & keyboard (Tally ERP 9-styled)
 
 `src/app.tsx` renders a title bar, a left **Gateway** menu with highlighted
-access keys, the active screen, a bottom function-key bar, and a status
-line. Screens and hotkeys: **Alt+S** Import Statement, **Alt+E** Import
-Expense, **Alt+T** Import Trades, **Alt+W** Review Trades, **Alt+D** Day Book
-(the `ClassifyView`, to be reworked/renamed),
+access keys (grouped under **Bank** / **Trades** / **Config** headings —
+`MENU` is a list of groups; `MENU_ITEMS` is the flat view used for keyboard
+lookup and the current-screen label), the active screen, and a bottom status
+bar showing only the current screen name on the right (the old function-key
+button row was removed). Screens and hotkeys: **Alt+S** Import Statement,
+**Alt+E** Import Expense, **Alt+T** Import Trades, **Alt+W** Review Trades,
+**Alt+D** Day Book (the `ClassifyView`, to be reworked/renamed),
 **Alt+P** Push to Tally (the home/summary + voucher-push screen, `VouchersView`),
 **Alt+U** Push Trades to Tally (the trade-voucher push screen,
 `TradeVouchersView`), **Alt+G** Settings, **Alt+L** Lock. (The **Rules** screen /
@@ -399,7 +406,12 @@ columns = a group of one.
   buy/sell/CA · qty · amount · charges · status) under a per-group header row
   carrying the **editable investor + demat**; conflicted groups show a
   **Conflict** pill. The PDF converter command is configured in **Settings →
-  Trade import** (blank disables PDF import; xml/xlsx notes still work).
+  Trade import — PDF converter** (`trades::convert::CONVERTER_COMMAND_KEY` /
+  `CONVERTER_ARGS_KEY`). It **defaults to docling out of the box**
+  (`DEFAULT_CONVERTER_COMMAND`/`_ARGS` = `docling` + `{input} --output
+  {output}`, mirrored by the Settings UI prefill) when the setting was never
+  written; an explicit empty command (the user clearing it) still disables PDF
+  import — xml/xlsx notes always work.
 
 ### 2. Conflict resolution (modal)
 

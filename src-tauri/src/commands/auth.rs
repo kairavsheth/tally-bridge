@@ -119,6 +119,7 @@ pub async fn setup_database(
     let conn = db::open_encrypted(&dir.join(DB_FILE), &outcome.master)?;
     *state.db.lock().unwrap() = Some(conn);
     *state.master.lock().unwrap() = Some(outcome.master);
+    super::tally::apply_tally_endpoint(state.inner())?;
 
     Ok(SetupResult { status: status_for(&dir, true)?, recovery_code: outcome.recovery_code })
 }
@@ -150,6 +151,7 @@ pub async fn unlock_database(
     let conn = db::open_encrypted(&dir.join(DB_FILE), &master)?;
     *state.db.lock().unwrap() = Some(conn);
     *state.master.lock().unwrap() = Some(master);
+    super::tally::apply_tally_endpoint(state.inner())?;
     status_for(&dir, true)
 }
 
