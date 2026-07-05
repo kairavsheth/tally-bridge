@@ -691,6 +691,9 @@ export interface TradeGroupRow {
    *  are consumed and split, and the cost % (basis points) to the demerged co. */
   parentStockItem: string | null;
   demergerCostBps: number | null;
+  /** Split inputs (SPLIT groups): the old : new quantity ratio. */
+  splitRatioFrom: number | null;
+  splitRatioTo: number | null;
   godown: string | null;
   netObligation: number | null;
   narration: string | null;
@@ -717,6 +720,8 @@ export interface TradeReviewPatch {
   capitalLedgerName: string | null;
   parentStockItem: string | null;
   demergerCostBps: number | null;
+  splitRatioFrom: number | null;
+  splitRatioTo: number | null;
   godown: string | null;
   narration: string | null;
   charges: ChargeLedgerPatch[];

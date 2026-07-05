@@ -267,6 +267,9 @@ pub fn render_trade_message(
     if is_demerger_group(group) {
         return render_demerger_message(group, tally);
     }
+    if is_split_group(group) {
+        return Ok(render_reallocation(group.id, &build_split(group, tally)?));
+    }
     let entries = build_entries(group, fifo)?;
     let broker_ledger = group.broker_ledger_name.as_deref().unwrap_or_default();
     let narration = narration_of(group);
@@ -318,6 +321,12 @@ pub fn preview(
     }
     if is_demerger_group(group) {
         return match build_demerger(group, tally) {
+            Ok(d) => TradeVoucherPreview { narration: d.narration.clone(), lines: demerger_lines(&d), ..base },
+            Err(e) => TradeVoucherPreview { blocked: true, block_reason: Some(e.to_string()), ..base },
+        };
+    }
+    if is_split_group(group) {
+        return match build_split(group, tally) {
             Ok(d) => TradeVoucherPreview { narration: d.narration.clone(), lines: demerger_lines(&d), ..base },
             Err(e) => TradeVoucherPreview { blocked: true, block_reason: Some(e.to_string()), ..base },
         };
@@ -667,8 +676,14 @@ fn norm_item(s: &str) -> String {
 
 /// Render a demerger group's Journal voucher (cost reallocation across batches).
 fn render_demerger_message(group: &TradeGroupRow, tally: &[StockBatchBalance]) -> Result<String> {
-    let d = build_demerger(group, tally)?;
-    let remote_id = format!("TALLYBRIDGE-TRADE-{}", group.id);
+    Ok(render_reallocation(group.id, &build_demerger(group, tally)?))
+}
+
+/// Serialize a batch-reallocation intermediate (demerger or split) to its
+/// `<TALLYMESSAGE>` Journal voucher: inventory bucketed by (ledger, side) so a
+/// single Shares book collapses to one Dr / one Cr line that nets to zero.
+fn render_reallocation(group_id: i64, d: &Demerger) -> String {
+    let remote_id = format!("TALLYBRIDGE-TRADE-{group_id}");
 
     let mut xml = String::new();
     xml.push_str("<TALLYMESSAGE xmlns:UDF=\"TallyUDF\">\n");
@@ -712,7 +727,7 @@ fn render_demerger_message(group: &TradeGroupRow, tally: &[StockBatchBalance]) -
         xml.push_str("</ALLLEDGERENTRIES.LIST>\n");
     }
     xml.push_str(" </VOUCHER>\n</TALLYMESSAGE>\n");
-    Ok(xml)
+    xml
 }
 
 fn write_demerger_inventory(xml: &mut String, inv: &DemInv) {
@@ -770,6 +785,102 @@ fn demerger_lines(d: &Demerger) -> Vec<VoucherLine> {
             }
         })
         .collect()
+}
+
+// --- Split (corporate-action) voucher ---------------------------------------
+
+/// Whether a corporate-action kind is a stock split / consolidation.
+fn is_split_kind(kind: Option<&str>) -> bool {
+    kind.map(|k| {
+        let norm: String = k.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+        norm.starts_with("split") || norm.starts_with("consolidat") || norm.starts_with("subdiv")
+    })
+    .unwrap_or(false)
+}
+
+/// A group entirely of split lines — renders as a quantity reallocation on the
+/// same stock item (value preserved), reusing the demerger serialization.
+fn is_split_group(group: &TradeGroupRow) -> bool {
+    !group.trades.is_empty()
+        && group
+            .trades
+            .iter()
+            .all(|t| t.action == "corporateAction" && is_split_kind(t.corporate_action.as_deref()))
+}
+
+/// Build a split as a batch reallocation: consume each Tally lot of the stock
+/// and re-receive it with the quantity scaled by `to/from`, keeping the lot's
+/// cost (so the per-unit rate scales by the inverse and total value is
+/// unchanged). The stock item is the group line's own (editable on Review).
+fn build_split(group: &TradeGroupRow, tally: &[StockBatchBalance]) -> Result<Demerger> {
+    let from = group.split_ratio_from.filter(|&f| f > 0);
+    let to = group.split_ratio_to.filter(|&t| t > 0);
+    let (Some(from), Some(to)) = (from, to) else {
+        return Err(Error::InvalidInput(
+            "enter the split ratio (old : new quantity) before pushing".into(),
+        ));
+    };
+
+    let head = &group.trades[0];
+    let item = non_blank(Some(head.stock_item.as_str()))
+        .ok_or_else(|| Error::InvalidInput("assign the stock item being split before pushing".into()))?;
+    let ledger = inventory_ledger(group, head.isin.as_deref(), &head.symbol, head.security_name.as_deref())?;
+
+    let want = norm_item(item);
+    let lots: Vec<&StockBatchBalance> =
+        tally.iter().filter(|b| norm_item(&b.stock_item) == want && b.qty > 0).collect();
+    if lots.is_empty() {
+        return Err(Error::InvalidInput(format!(
+            "no Tally lots found for \"{item}\" — check the stock-item name and that Tally is reachable"
+        )));
+    }
+    let total_cost: i64 = lots.iter().map(|l| l.value).sum();
+    if total_cost <= 0 {
+        return Err(Error::InvalidInput(
+            "the holding has no acquisition cost — a zero-value split can't be booked".into(),
+        ));
+    }
+
+    let date = group.trade_date;
+    let new_batch = |orig: &str| format!("{orig} Split {}", date.format("%Y%m%d"));
+
+    let mut invs = Vec::new();
+    for l in &lots {
+        let new_qty = (l.qty * to + from / 2) / from; // round(old × to / from)
+        if new_qty <= 0 {
+            return Err(Error::InvalidInput(format!(
+                "lot \"{}\" ({} units) rounds to zero shares under the {from}:{to} ratio",
+                l.batch, l.qty
+            )));
+        }
+        // Re-receive the scaled quantity at the same cost (Dr, new dated batch).
+        invs.push(DemInv {
+            ledger: ledger.to_string(),
+            is_debit: true,
+            stock_item: item.to_string(),
+            qty: new_qty,
+            cost: l.value,
+            batch: new_batch(&l.batch),
+            mfdon: date,
+            godown: l.godown.clone().unwrap_or_default(),
+        });
+        // Consume the original lot at its full cost (Cr).
+        invs.push(DemInv {
+            ledger: ledger.to_string(),
+            is_debit: false,
+            stock_item: item.to_string(),
+            qty: l.qty,
+            cost: l.value,
+            batch: l.batch.clone(),
+            mfdon: l.acquired.unwrap_or(date),
+            godown: l.godown.clone().unwrap_or_default(),
+        });
+    }
+
+    let narration = non_blank(group.narration.as_deref())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Split of {item} in the ratio {from}:{to}"));
+    Ok(Demerger { date, narration, invs })
 }
 
 fn write_entry(xml: &mut String, e: &Entry) {
@@ -902,6 +1013,8 @@ mod tests {
             capital_ledger_name: Some("Cap - Navin Hasmukhlal Desai".into()),
             parent_stock_item: None,
             demerger_cost_bps: None,
+            split_ratio_from: None,
+            split_ratio_to: None,
             godown: Some("NJ India Invest Pvt Ltd".into()),
             net_obligation: None,
             narration: None,
@@ -1164,10 +1277,50 @@ mod tests {
     }
 
     #[test]
+    fn split_scales_quantity_and_preserves_value() {
+        // A 1:5 split of ITC: two lots (10 @ ₹1951.71, 280 @ 0). Each lot is
+        // consumed at full cost and re-received at 5× quantity for the SAME cost
+        // (per-unit rate ÷5); the voucher nets to zero.
+        let mut g = group(vec![ca_line(1, "ITC Ltd", "INE154A01025", "SPLIT", 0)], vec![]);
+        g.split_ratio_from = Some(1);
+        g.split_ratio_to = Some(5);
+        g.trade_date = NaiveDate::from_ymd_opt(2025, 1, 13).unwrap();
+        let tally = vec![
+            bal_val("ITC Ltd", "20200710 Pur", "2020-07-10", 10, 195171),
+            bal_val("ITC Ltd", "20100812 Bonus", "2010-08-12", 280, 0),
+        ];
+        let xml = render_trade_message(&g, &FifoPlan::default(), &tally).unwrap();
+
+        // Same stock item throughout; single Shares ledger; balances to zero.
+        assert!(xml.contains("<STOCKITEMNAME>ITC Ltd</STOCKITEMNAME>"));
+        assert!(!xml.contains("<STOCKITEMNAME>ITC Hotels"));
+        assert!(xml.contains("<LEDGERNAME>Shares</LEDGERNAME>"));
+        assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
+        // Re-received 50 units (10×5) at the original ₹1951.71 (rate ÷5 = 39.03).
+        assert!(xml.contains("<ACTUALQTY> 50 Nos</ACTUALQTY>"));
+        assert!(xml.contains("<AMOUNT>-1951.71</AMOUNT>")); // re-receive (Dr)
+        assert!(xml.contains("<AMOUNT>1951.71</AMOUNT>")); // consume (Cr)
+        assert!(xml.contains("<BATCHNAME>20200710 Pur Split 20250113</BATCHNAME>"));
+        assert!(xml.contains("<MFDON>20250113</MFDON>"));
+        // Zero-cost bonus lot: 280 → 1400, no rate/amount.
+        assert!(xml.contains("<ACTUALQTY> 1400 Nos</ACTUALQTY>"));
+
+        let p = preview(&g, &FifoPlan::default(), &tally);
+        assert!(!p.blocked, "{:?}", p.block_reason);
+    }
+
+    #[test]
+    fn split_without_a_ratio_is_blocked() {
+        let g = group(vec![ca_line(1, "ITC Ltd", "INE154A01025", "SPLIT", 0)], vec![]);
+        let err = render_trade_message(&g, &FifoPlan::default(), &[]).unwrap_err().to_string();
+        assert!(err.contains("split ratio"), "{err}");
+    }
+
+    #[test]
     fn refusals() {
         let empty_fifo = FifoPlan::default();
-        // Corporate actions the renderer doesn't handle (e.g. SPLIT) are pending.
-        let ca = group(vec![ca_line(1, "TATACONSUM", "INE192A01025", "SPLIT", 4)], vec![]);
+        // Corporate actions the renderer doesn't handle (e.g. RIGHT ISSUE) pend.
+        let ca = group(vec![ca_line(1, "TATACONSUM", "INE192A01025", "RIGHT ISSUE", 4)], vec![]);
         assert!(matches!(
             render_trade_message(&ca, &empty_fifo, &[]),
             Err(Error::NotImplemented(_))

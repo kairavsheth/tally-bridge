@@ -303,6 +303,8 @@ mod tests {
             capital_ledger_name: None,
             parent_stock_item: None,
             demerger_cost_bps: None,
+            split_ratio_from: None,
+            split_ratio_to: None,
             godown: godown.map(Into::into),
             net_obligation: None,
             narration: None,

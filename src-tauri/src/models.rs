@@ -1056,6 +1056,10 @@ pub struct TradeGroupRow {
     /// moves to the demerged company.
     pub parent_stock_item: Option<String>,
     pub demerger_cost_bps: Option<i64>,
+    /// Split inputs (SPLIT groups only): the old : new quantity ratio (e.g.
+    /// from=1, to=5 for a 1-to-5 split). Total value is preserved.
+    pub split_ratio_from: Option<i64>,
+    pub split_ratio_to: Option<i64>,
     pub godown: Option<String>,
     pub net_obligation: Option<i64>,
     pub narration: Option<String>,
@@ -1093,6 +1097,11 @@ pub struct TradeReviewPatch {
     pub parent_stock_item: Option<String>,
     #[serde(default)]
     pub demerger_cost_bps: Option<i64>,
+    /// Split ratio (old : new quantity) for a SPLIT group.
+    #[serde(default)]
+    pub split_ratio_from: Option<i64>,
+    #[serde(default)]
+    pub split_ratio_to: Option<i64>,
     #[serde(default)]
     pub godown: Option<String>,
     pub narration: Option<String>,

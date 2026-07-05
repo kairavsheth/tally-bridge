@@ -20,6 +20,7 @@ import {
   hasPendingCorporateAction,
   isBonusGroup,
   isDemergerGroup,
+  isSplitGroup,
   neededInventoryLedgers,
 } from "./format";
 
@@ -34,6 +35,8 @@ interface Draft {
   parentStockItem: string;
   /** Cost % moving to the demerged company, as typed (e.g. "13.51"). */
   demergerCostPct: string;
+  /** Split ratio old:new, as typed (e.g. "1:5"). */
+  splitRatio: string;
   godown: string;
   narration: string;
   stockItems: Record<number, string>; // line id -> stock item
@@ -49,11 +52,25 @@ function draftFrom(g: TradeGroupRow): Draft {
     capitalLedgerGuid: g.capitalLedgerGuid ?? "",
     parentStockItem: g.parentStockItem ?? "",
     demergerCostPct: g.demergerCostBps != null ? String(g.demergerCostBps / 100) : "",
+    splitRatio:
+      g.splitRatioFrom != null && g.splitRatioTo != null
+        ? `${g.splitRatioFrom}:${g.splitRatioTo}`
+        : "",
     godown: g.godown ?? "",
     narration: g.narration ?? "",
     stockItems: Object.fromEntries(g.trades.map((t) => [t.id, t.stockItem])),
     chargeLedgers: Object.fromEntries(g.charges.map((c) => [c.id, c.ledgerGuid ?? ""])),
   };
+}
+
+/** Parse a split ratio typed as "old:new" (or "old/new") into positive
+ *  integers, or null when it isn't a valid pair. */
+function parseRatio(s: string): { from: number; to: number } | null {
+  const m = s.trim().match(/^(\d+)\s*[:/]\s*(\d+)$/);
+  if (!m) return null;
+  const from = parseInt(m[1], 10);
+  const to = parseInt(m[2], 10);
+  return from > 0 && to > 0 ? { from, to } : null;
 }
 
 /** Options for a name-keyed picker (stock items / godowns): the fetched
@@ -89,6 +106,12 @@ function isReady(g: TradeGroupRow): boolean {
       (!need.etf || !!g.etfLedgerGuid) &&
       !!g.parentStockItem &&
       g.demergerCostBps != null
+    );
+  }
+  if (isSplitGroup(g)) {
+    // Same stock item (the group line, editable); just needs its ledger + ratio.
+    return (
+      !!g.company && invOk && g.splitRatioFrom != null && g.splitRatioTo != null
     );
   }
   return (
@@ -225,6 +248,8 @@ export function TradeReviewView() {
         demergerCostBps: draft.demergerCostPct.trim()
           ? Math.round(parseFloat(draft.demergerCostPct) * 100)
           : null,
+        splitRatioFrom: parseRatio(draft.splitRatio)?.from ?? null,
+        splitRatioTo: parseRatio(draft.splitRatio)?.to ?? null,
         godown: draft.godown.trim() || null,
         narration: draft.narration.trim() || null,
         charges: g.charges.map((c) => {
@@ -451,6 +476,7 @@ function GroupRow({
   const need = neededInventoryLedgers(g);
   const bonus = isBonusGroup(g);
   const demerger = isDemergerGroup(g);
+  const split = isSplitGroup(g);
   // A required slot still empty (only worth flagging on an editable group).
   const pending = (empty: boolean, required = true) =>
     !readOnly && required && empty ? " pending" : "";
@@ -493,7 +519,7 @@ function GroupRow({
                     autoFocus={!readOnly}
                   />
                 </div>
-                {!bonus && !demerger && (
+                {!bonus && !demerger && !split && (
                   <div class={`field${pending(!draft.brokerLedgerGuid)}`}>
                     <label>Broker / demat ledger (pay-in/out obligation)</label>
                     <div class="row-inline">
@@ -593,6 +619,21 @@ function GroupRow({
                       />
                     </div>
                   </>
+                )}
+                {split && (
+                  <div class={`field${pending(!parseRatio(draft.splitRatio))}`}>
+                    <label>
+                      Split ratio (old : new)
+                      <span class="req"> · required</span>
+                    </label>
+                    <input
+                      type="text"
+                      value={draft.splitRatio}
+                      placeholder="e.g. 1:5 (or 5:1 for a reverse split)"
+                      disabled={readOnly}
+                      onInput={(e) => onDraft({ splitRatio: (e.target as HTMLInputElement).value })}
+                    />
+                  </div>
                 )}
                 <div class={`field${pending(!draft.godown, bonus)}`}>
                   <label>

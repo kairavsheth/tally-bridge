@@ -82,9 +82,24 @@ export function isDemergerGroup(g: TradeGroupPreview | TradeGroupRow): boolean {
   return g.trades.length > 0 && g.trades.every(isDemerger);
 }
 
+/** A stock split / consolidation line — renders as a quantity reallocation
+ *  (needs the old:new ratio). */
+export function isSplit(t: TradeLine): boolean {
+  if (t.action !== "corporateAction") return false;
+  const norm = (t.corporateAction ?? "").replace(/[^a-z0-9]/gi, "").toLowerCase();
+  return norm.startsWith("split") || norm.startsWith("consolidat") || norm.startsWith("subdiv");
+}
+
+/** A group entirely of split lines. */
+export function isSplitGroup(g: TradeGroupPreview | TradeGroupRow): boolean {
+  return g.trades.length > 0 && g.trades.every(isSplit);
+}
+
 /** Whether the group carries a corporate action still pending its voucher
  *  review (any corporate action the app can't yet render: not bonus, not
- *  de-merge). */
+ *  de-merge, not split). */
 export function hasPendingCorporateAction(g: TradeGroupPreview | TradeGroupRow): boolean {
-  return g.trades.some((t) => t.action === "corporateAction" && !isBonus(t) && !isDemerger(t));
+  return g.trades.some(
+    (t) => t.action === "corporateAction" && !isBonus(t) && !isDemerger(t) && !isSplit(t)
+  );
 }
