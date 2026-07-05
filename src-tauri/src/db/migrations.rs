@@ -23,6 +23,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("sql/0013_trade_charges_signed_amount.sql"),
     include_str!("sql/0014_trade_etf_ledger.sql"),
     include_str!("sql/0015_trade_capital_ledger.sql"),
+    include_str!("sql/0016_trade_demerger.sql"),
 ];
 
 pub fn apply(conn: &Connection) -> Result<()> {

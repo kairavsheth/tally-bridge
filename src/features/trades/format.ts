@@ -69,8 +69,22 @@ export function isBonusGroup(g: TradeGroupPreview | TradeGroupRow): boolean {
   return g.trades.length > 0 && g.trades.every(isBonus);
 }
 
+/** A de-merge line — renders as the demerger cost-split voucher (needs a parent
+ *  stock item + cost %). Label varies ("DE-MERGE", "Demerger", …). */
+export function isDemerger(t: TradeLine): boolean {
+  if (t.action !== "corporateAction") return false;
+  const norm = (t.corporateAction ?? "").replace(/[^a-z0-9]/gi, "").toLowerCase();
+  return norm.startsWith("demerg");
+}
+
+/** A group entirely of de-merge lines. */
+export function isDemergerGroup(g: TradeGroupPreview | TradeGroupRow): boolean {
+  return g.trades.length > 0 && g.trades.every(isDemerger);
+}
+
 /** Whether the group carries a corporate action still pending its voucher
- *  review (any non-bonus corporate action). */
+ *  review (any corporate action the app can't yet render: not bonus, not
+ *  de-merge). */
 export function hasPendingCorporateAction(g: TradeGroupPreview | TradeGroupRow): boolean {
-  return g.trades.some((t) => t.action === "corporateAction" && !isBonus(t));
+  return g.trades.some((t) => t.action === "corporateAction" && !isBonus(t) && !isDemerger(t));
 }

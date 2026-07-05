@@ -19,6 +19,7 @@ import {
   formatRupees,
   hasPendingCorporateAction,
   isBonusGroup,
+  isDemergerGroup,
   neededInventoryLedgers,
 } from "./format";
 
@@ -30,6 +31,9 @@ interface Draft {
   sharesLedgerGuid: string;
   etfLedgerGuid: string;
   capitalLedgerGuid: string;
+  parentStockItem: string;
+  /** Cost % moving to the demerged company, as typed (e.g. "13.51"). */
+  demergerCostPct: string;
   godown: string;
   narration: string;
   stockItems: Record<number, string>; // line id -> stock item
@@ -43,6 +47,8 @@ function draftFrom(g: TradeGroupRow): Draft {
     sharesLedgerGuid: g.sharesLedgerGuid ?? "",
     etfLedgerGuid: g.etfLedgerGuid ?? "",
     capitalLedgerGuid: g.capitalLedgerGuid ?? "",
+    parentStockItem: g.parentStockItem ?? "",
+    demergerCostPct: g.demergerCostBps != null ? String(g.demergerCostBps / 100) : "",
     godown: g.godown ?? "",
     narration: g.narration ?? "",
     stockItems: Object.fromEntries(g.trades.map((t) => [t.id, t.stockItem])),
@@ -73,6 +79,17 @@ function isReady(g: TradeGroupRow): boolean {
   const invOk = (!need.shares || !!g.sharesLedgerGuid) && (!need.etf || !!g.etfLedgerGuid);
   if (isBonusGroup(g)) {
     return !!g.company && invOk && !!g.godown && !!g.capitalLedgerGuid;
+  }
+  if (isDemergerGroup(g)) {
+    // The parent (equity) books under Shares; the demerged company under its own
+    // ledger (per ISIN). Godown comes from each Tally lot, so isn't required here.
+    return (
+      !!g.company &&
+      !!g.sharesLedgerGuid &&
+      (!need.etf || !!g.etfLedgerGuid) &&
+      !!g.parentStockItem &&
+      g.demergerCostBps != null
+    );
   }
   return (
     !!g.company &&
@@ -203,6 +220,10 @@ export function TradeReviewView() {
         capitalLedgerGuid: draft.capitalLedgerGuid || null,
         capitalLedgerName: draft.capitalLedgerGuid
           ? named(draft.capitalLedgerGuid, g.capitalLedgerGuid, g.capitalLedgerName)
+          : null,
+        parentStockItem: draft.parentStockItem.trim() || null,
+        demergerCostBps: draft.demergerCostPct.trim()
+          ? Math.round(parseFloat(draft.demergerCostPct) * 100)
           : null,
         godown: draft.godown.trim() || null,
         narration: draft.narration.trim() || null,
@@ -340,6 +361,7 @@ export function TradeReviewView() {
                           sharesLedgerGuid: "",
                           etfLedgerGuid: "",
                           capitalLedgerGuid: "",
+                          parentStockItem: "",
                           godown: "",
                           chargeLedgers: {},
                         }
@@ -428,9 +450,7 @@ function GroupRow({
   const readOnly = g.deleted || !!g.tallyVoucherId;
   const need = neededInventoryLedgers(g);
   const bonus = isBonusGroup(g);
-  // The investor's capital ledger balances a bonus voucher; show it for any
-  // corporate-action group, required (and highlighted) only for a bonus.
-  const anyCorporateAction = g.trades.some((t) => t.action === "corporateAction");
+  const demerger = isDemergerGroup(g);
   // A required slot still empty (only worth flagging on an editable group).
   const pending = (empty: boolean, required = true) =>
     !readOnly && required && empty ? " pending" : "";
@@ -473,7 +493,7 @@ function GroupRow({
                     autoFocus={!readOnly}
                   />
                 </div>
-                {!bonus && (
+                {!bonus && !demerger && (
                   <div class={`field${pending(!draft.brokerLedgerGuid)}`}>
                     <label>Broker / demat ledger (pay-in/out obligation)</label>
                     <div class="row-inline">
@@ -522,11 +542,11 @@ function GroupRow({
                     emptyText="No ledgers cached — refresh"
                   />
                 </div>
-                {anyCorporateAction && (
-                  <div class={`field${pending(!draft.capitalLedgerGuid, bonus)}`}>
+                {bonus && (
+                  <div class={`field${pending(!draft.capitalLedgerGuid)}`}>
                     <label>
                       Capital ledger (bonus balancing entry)
-                      {bonus && <span class="req"> · required</span>}
+                      <span class="req"> · required</span>
                     </label>
                     <Combobox
                       options={ledgerOptions}
@@ -538,6 +558,41 @@ function GroupRow({
                       emptyText="No ledgers cached — refresh"
                     />
                   </div>
+                )}
+                {demerger && (
+                  <>
+                    <div class={`field${pending(!draft.parentStockItem)}`}>
+                      <label>
+                        Parent stock item (being demerged)
+                        <span class="req"> · required</span>
+                      </label>
+                      <Combobox
+                        options={nameOptions(stockItems, draft.parentStockItem)}
+                        value={draft.parentStockItem}
+                        onChange={(v) => onDraft({ parentStockItem: v })}
+                        onRefresh={onRefreshLedgers}
+                        placeholder={draft.company ? "Parent stock item in Tally…" : "Pick a company first"}
+                        disabled={readOnly || !draft.company}
+                        emptyText="No stock items cached — refresh"
+                      />
+                    </div>
+                    <div class={`field${pending(!draft.demergerCostPct.trim())}`}>
+                      <label>
+                        Cost % to demerged company
+                        <span class="req"> · required</span>
+                      </label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        max="100"
+                        value={draft.demergerCostPct}
+                        placeholder="e.g. 13.51"
+                        disabled={readOnly}
+                        onInput={(e) => onDraft({ demergerCostPct: (e.target as HTMLInputElement).value })}
+                      />
+                    </div>
+                  </>
                 )}
                 <div class={`field${pending(!draft.godown, bonus)}`}>
                   <label>

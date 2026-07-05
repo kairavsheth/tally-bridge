@@ -204,6 +204,7 @@ pub fn parse_stock_holdings(xml: &str) -> Result<Vec<crate::models::StockBatchBa
     let mut godown: Option<String> = None;
     let mut mfdon: Option<String> = None;
     let mut qty: Option<i64> = None;
+    let mut value: Option<i64> = None;
     let mut field: Option<String> = None;
     let mut buf = Vec::new();
 
@@ -217,7 +218,7 @@ pub fn parse_stock_holdings(xml: &str) -> Result<Vec<crate::models::StockBatchBa
                     stock_item = attr(&e, "NAME");
                 } else if t == "BATCHALLOCATIONS.LIST" {
                     in_batch = true;
-                    (batch_name, godown, mfdon, qty) = (None, None, None, None);
+                    (batch_name, godown, mfdon, qty, value) = (None, None, None, None, None);
                 } else if in_batch {
                     field = Some(t);
                 }
@@ -234,6 +235,9 @@ pub fn parse_stock_holdings(xml: &str) -> Result<Vec<crate::models::StockBatchBa
                         "GODOWNNAME" => godown = Some(val),
                         "MFDON" => mfdon = Some(val),
                         "OPENINGBALANCE" if qty.is_none() => qty = parse_stock_qty(&val),
+                        // Batch acquisition cost (Tally stores it negative for an
+                        // asset); kept absolute in paise for the demerger split.
+                        "OPENINGVALUE" if value.is_none() => value = parse_amount(&val).map(i64::abs),
                         _ => {}
                     }
                 }
@@ -251,6 +255,7 @@ pub fn parse_stock_holdings(xml: &str) -> Result<Vec<crate::models::StockBatchBa
                                 acquired: mfdon.take().as_deref().and_then(parse_tally_date),
                                 qty: q,
                                 rate: 0,
+                                value: value.take().unwrap_or(0),
                             });
                         }
                     }
@@ -904,8 +909,10 @@ mod tests {
         assert_eq!(rows[0].acquired.map(|d| d.to_string()).as_deref(), Some("2023-05-15"));
         assert_eq!(rows[0].qty, 6);
         assert_eq!(rows[0].rate, 0); // ignored — batch rate always comes from the trade line
+        assert_eq!(rows[0].value, 258159); // |OPENINGVALUE| in paise, the demerger cost basis
         assert_eq!(rows[1].batch, "20230606 Pur");
         assert_eq!(rows[1].qty, 30);
+        assert_eq!(rows[1].value, 1326488);
     }
 
     #[test]

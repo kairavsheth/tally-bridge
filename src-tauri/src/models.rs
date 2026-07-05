@@ -131,6 +131,11 @@ pub struct StockBatchBalance {
     pub qty: i64,
     /// Closing rate in 1e-4 rupees (0 when Tally doesn't return one).
     pub rate: i64,
+    /// Acquisition cost of the batch in paise, positive (Tally's `OPENINGVALUE`,
+    /// stored negative for an asset, taken absolute). The demerger renderer
+    /// splits this across the retained and demerged holdings; 0 for a zero-cost
+    /// (bonus/gift) lot.
+    pub value: i64,
 }
 
 /// One row of the trade push's **Stock Summary** tab: the projected holding of
@@ -1046,6 +1051,11 @@ pub struct TradeGroupRow {
     /// voucher's balancing 1-paise entry (required only for bonus groups).
     pub capital_ledger_guid: Option<String>,
     pub capital_ledger_name: Option<String>,
+    /// Demerger inputs (DE-MERGE groups only): the parent stock item whose Tally
+    /// lots are consumed and split, and the cost percentage (basis points) that
+    /// moves to the demerged company.
+    pub parent_stock_item: Option<String>,
+    pub demerger_cost_bps: Option<i64>,
     pub godown: Option<String>,
     pub net_obligation: Option<i64>,
     pub narration: Option<String>,
@@ -1077,6 +1087,12 @@ pub struct TradeReviewPatch {
     pub capital_ledger_guid: Option<String>,
     #[serde(default)]
     pub capital_ledger_name: Option<String>,
+    /// Demerger inputs (DE-MERGE groups): parent stock item + cost % (bps) to
+    /// the demerged company.
+    #[serde(default)]
+    pub parent_stock_item: Option<String>,
+    #[serde(default)]
+    pub demerger_cost_bps: Option<i64>,
     #[serde(default)]
     pub godown: Option<String>,
     pub narration: Option<String>,

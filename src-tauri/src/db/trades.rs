@@ -263,7 +263,8 @@ pub fn group_row(conn: &Connection, id: i64) -> Result<Option<TradeGroupRow>> {
                     g.shares_ledger_guid, g.shares_ledger_name, g.godown, g.net_obligation,
                     g.narration, g.tally_voucher_id, g.deleted, g.deleted_comment,
                     i.file_name, i.imported_at, g.etf_ledger_guid, g.etf_ledger_name,
-                    g.capital_ledger_guid, g.capital_ledger_name
+                    g.capital_ledger_guid, g.capital_ledger_name,
+                    g.parent_stock_item, g.demerger_cost_bps
              FROM trade_groups g JOIN trade_imports i ON i.id = g.import_id
              WHERE g.id = ?1",
             [id],
@@ -285,6 +286,8 @@ pub fn group_row(conn: &Connection, id: i64) -> Result<Option<TradeGroupRow>> {
                     etf_ledger_name: r.get(21)?,
                     capital_ledger_guid: r.get(22)?,
                     capital_ledger_name: r.get(23)?,
+                    parent_stock_item: r.get(24)?,
+                    demerger_cost_bps: r.get(25)?,
                     godown: r.get(12)?,
                     net_obligation: r.get(13)?,
                     narration: r.get(14)?,
@@ -371,7 +374,8 @@ pub fn apply_review_patch(conn: &mut Connection, patch: &TradeReviewPatch) -> Re
             company = ?2, broker_ledger_guid = ?3, broker_ledger_name = ?4,
             shares_ledger_guid = ?5, shares_ledger_name = ?6, godown = ?7, narration = ?8,
             etf_ledger_guid = ?9, etf_ledger_name = ?10,
-            capital_ledger_guid = ?11, capital_ledger_name = ?12
+            capital_ledger_guid = ?11, capital_ledger_name = ?12,
+            parent_stock_item = ?13, demerger_cost_bps = ?14
          WHERE id = ?1",
         params![
             patch.group_id,
@@ -386,6 +390,8 @@ pub fn apply_review_patch(conn: &mut Connection, patch: &TradeReviewPatch) -> Re
             patch.etf_ledger_name,
             patch.capital_ledger_guid,
             patch.capital_ledger_name,
+            patch.parent_stock_item.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            patch.demerger_cost_bps,
         ],
     )?;
     for c in &patch.charges {
@@ -733,6 +739,8 @@ mod tests {
                 etf_ledger_name: None,
                 capital_ledger_guid: None,
                 capital_ledger_name: None,
+                parent_stock_item: None,
+                demerger_cost_bps: None,
                 godown: None,
                 narration: None,
                 charges: vec![],
@@ -786,6 +794,8 @@ mod tests {
                 etf_ledger_name: Some("ETF".into()),
                 capital_ledger_guid: None,
                 capital_ledger_name: None,
+                parent_stock_item: None,
+                demerger_cost_bps: None,
                 godown: Some("Zerodha Broking".into()),
                 narration: Some("Contract booked".into()),
                 charges: vec![crate::models::ChargeLedgerPatch {
@@ -819,6 +829,8 @@ mod tests {
                 etf_ledger_name: None,
                 capital_ledger_guid: None,
                 capital_ledger_name: None,
+                parent_stock_item: None,
+                demerger_cost_bps: None,
                 godown: None,
                 narration: None,
                 charges: vec![crate::models::ChargeLedgerPatch {
@@ -848,6 +860,8 @@ mod tests {
                 etf_ledger_name: None,
                 capital_ledger_guid: None,
                 capital_ledger_name: None,
+                parent_stock_item: None,
+                demerger_cost_bps: None,
                 godown: None,
                 narration: None,
                 charges: vec![],

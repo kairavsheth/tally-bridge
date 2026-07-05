@@ -687,6 +687,10 @@ export interface TradeGroupRow {
   etfLedgerName: string | null;
   capitalLedgerGuid: string | null;
   capitalLedgerName: string | null;
+  /** Demerger inputs (DE-MERGE groups): the parent stock item whose Tally lots
+   *  are consumed and split, and the cost % (basis points) to the demerged co. */
+  parentStockItem: string | null;
+  demergerCostBps: number | null;
   godown: string | null;
   netObligation: number | null;
   narration: string | null;
@@ -711,6 +715,8 @@ export interface TradeReviewPatch {
   etfLedgerName: string | null;
   capitalLedgerGuid: string | null;
   capitalLedgerName: string | null;
+  parentStockItem: string | null;
+  demergerCostBps: number | null;
   godown: string | null;
   narration: string | null;
   charges: ChargeLedgerPatch[];

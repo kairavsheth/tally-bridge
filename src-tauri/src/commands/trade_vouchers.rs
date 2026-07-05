@@ -47,7 +47,7 @@ fn company_push(
     let fifo = fifo_allocate(tally, groups);
     let holdings = project_holdings(tally, groups);
 
-    let vouchers: Vec<_> = groups.iter().map(|g| trade::preview(g, &fifo)).collect();
+    let vouchers: Vec<_> = groups.iter().map(|g| trade::preview(g, &fifo, tally)).collect();
     let ready_groups = vouchers.iter().filter(|v| !v.blocked).count() as i64;
     let blocked_groups = vouchers.iter().filter(|v| v.blocked).count() as i64;
     let blockers: Vec<String> = vouchers
@@ -139,7 +139,7 @@ pub async fn push_trade_vouchers(
     //    already surfaces them).
     let mut pending = Vec::new();
     for g in &groups {
-        if let Ok(message) = trade::render_trade_message(g, &fifo) {
+        if let Ok(message) = trade::render_trade_message(g, &fifo, &tally) {
             pending.push(Pending {
                 group_id: g.id,
                 message,

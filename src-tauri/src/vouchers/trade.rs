@@ -24,7 +24,7 @@ use chrono::NaiveDate;
 
 use crate::error::{Error, Result};
 use crate::models::{
-    BatchAlloc, InventoryPreview, TradeGroupRow, TradeVoucherPreview, VoucherLine,
+    BatchAlloc, InventoryPreview, StockBatchBalance, TradeGroupRow, TradeVoucherPreview, VoucherLine,
 };
 use crate::tally::xml::escape;
 use crate::trades::holdings::FifoPlan;
@@ -253,10 +253,19 @@ fn is_bonus_group(group: &TradeGroupRow) -> bool {
             .all(|t| crate::trades::is_bonus_line(&t.action, t.corporate_action.as_deref()))
 }
 
-/// Render the `<TALLYMESSAGE>` block for one trade group, using its FIFO plan.
-pub fn render_trade_message(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<String> {
+/// Render the `<TALLYMESSAGE>` block for one trade group. `fifo` covers the
+/// sell allocations; `tally` (the live batch holdings) is the source a demerger
+/// splits the parent's lots from.
+pub fn render_trade_message(
+    group: &TradeGroupRow,
+    fifo: &FifoPlan,
+    tally: &[StockBatchBalance],
+) -> Result<String> {
     if is_bonus_group(group) {
         return render_bonus_message(group);
+    }
+    if is_demerger_group(group) {
+        return render_demerger_message(group, tally);
     }
     let entries = build_entries(group, fifo)?;
     let broker_ledger = group.broker_ledger_name.as_deref().unwrap_or_default();
@@ -286,7 +295,11 @@ pub fn render_trade_message(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<St
 
 /// Build the structured preview for one group: its ledger lines when ready, or
 /// `blocked` + the reason when it can't be pushed.
-pub fn preview(group: &TradeGroupRow, fifo: &FifoPlan) -> TradeVoucherPreview {
+pub fn preview(
+    group: &TradeGroupRow,
+    fifo: &FifoPlan,
+    tally: &[StockBatchBalance],
+) -> TradeVoucherPreview {
     let base = TradeVoucherPreview {
         group_id: group.id,
         date: group.trade_date,
@@ -300,6 +313,12 @@ pub fn preview(group: &TradeGroupRow, fifo: &FifoPlan) -> TradeVoucherPreview {
     if is_bonus_group(group) {
         return match build_bonus(group) {
             Ok(b) => TradeVoucherPreview { lines: bonus_lines(&b), ..base },
+            Err(e) => TradeVoucherPreview { blocked: true, block_reason: Some(e.to_string()), ..base },
+        };
+    }
+    if is_demerger_group(group) {
+        return match build_demerger(group, tally) {
+            Ok(d) => TradeVoucherPreview { narration: d.narration.clone(), lines: demerger_lines(&d), ..base },
             Err(e) => TradeVoucherPreview { blocked: true, block_reason: Some(e.to_string()), ..base },
         };
     }
@@ -453,6 +472,306 @@ fn bonus_lines(b: &Bonus) -> Vec<VoucherLine> {
     ]
 }
 
+// --- Demerger (corporate-action) voucher ------------------------------------
+
+/// Whether a corporate-action kind is a de-merge (the printed label varies:
+/// "DE-MERGE", "Demerger", "de merge" …).
+fn is_demerger_kind(kind: Option<&str>) -> bool {
+    kind.map(|k| {
+        let norm: String = k.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+        norm.starts_with("demerg")
+    })
+    .unwrap_or(false)
+}
+
+/// A group entirely of de-merge lines — renders as the demerger cost-split
+/// voucher (consume the parent's lots, re-create retained + demerged lots).
+fn is_demerger_group(group: &TradeGroupRow) -> bool {
+    !group.trades.is_empty()
+        && group
+            .trades
+            .iter()
+            .all(|t| t.action == "corporateAction" && is_demerger_kind(t.corporate_action.as_deref()))
+}
+
+/// One inventory movement in a demerger voucher.
+struct DemInv {
+    ledger: String,
+    is_debit: bool, // true = receipt (Dr), false = issue/consume (Cr)
+    stock_item: String,
+    qty: i64,
+    cost: i64, // paise, ≥0; 0 = a zero-cost lot (rate/amount omitted)
+    batch: String,
+    mfdon: NaiveDate,
+    godown: String,
+}
+
+struct Demerger {
+    date: NaiveDate,
+    narration: String,
+    invs: Vec<DemInv>,
+}
+
+/// Whole-unit largest-remainder split of `total` across `weights`, summing to
+/// `total` exactly (each share ≈ total × weight / Σweights).
+fn largest_remainder(total: i64, weights: &[i64]) -> Vec<i64> {
+    let sum: i64 = weights.iter().sum();
+    if sum <= 0 || total <= 0 {
+        return vec![0; weights.len()];
+    }
+    let mut base: Vec<i64> = weights.iter().map(|w| total * w / sum).collect();
+    let mut assigned: i64 = base.iter().sum();
+    // Distribute the leftover to the largest fractional remainders.
+    let mut order: Vec<usize> = (0..weights.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse((total * weights[i]) % sum));
+    let mut oi = 0;
+    while assigned < total && !order.is_empty() {
+        base[order[oi % order.len()]] += 1;
+        assigned += 1;
+        oi += 1;
+    }
+    base
+}
+
+/// Round `cost × bps / 10000` (paise), half-up.
+fn apply_bps(cost: i64, bps: i64) -> i64 {
+    (cost * bps + 5000) / 10_000
+}
+
+/// Validate a demerger group against the live Tally lots and build its split.
+fn build_demerger(group: &TradeGroupRow, tally: &[StockBatchBalance]) -> Result<Demerger> {
+    let parent_item = non_blank(group.parent_stock_item.as_deref()).ok_or_else(|| {
+        Error::InvalidInput("assign the parent stock item (the security being demerged) before pushing".into())
+    })?;
+    let bps = group.demerger_cost_bps.ok_or_else(|| {
+        Error::InvalidInput("enter the demerger cost % (share of cost moving to the demerged company) before pushing".into())
+    })?;
+    if !(0..=10_000).contains(&bps) {
+        return Err(Error::InvalidInput("the demerger cost % must be between 0 and 100".into()));
+    }
+
+    // The demerged company (its stock item / ISIN / total quantity) comes from
+    // the report line(s); grouping guarantees one scrip per group.
+    let head = &group.trades[0];
+    let demerged_item = non_blank(Some(head.stock_item.as_str()))
+        .ok_or_else(|| Error::InvalidInput("assign a stock item for the demerged shares before pushing".into()))?;
+    let demerged_qty: i64 = group.trades.iter().map(|t| t.quantity).sum();
+    if demerged_qty <= 0 {
+        return Err(Error::InvalidInput("the demerger has no demerged quantity".into()));
+    }
+
+    // Both stocks book under the group's Shares/ETF ledger, routed by ISIN
+    // (parent has no ISIN here, so it routes by name → Shares).
+    let parent_ledger = inventory_ledger(group, None, parent_item, None)?;
+    let demerged_ledger =
+        inventory_ledger(group, head.isin.as_deref(), &head.symbol, head.security_name.as_deref())?;
+
+    // The parent's current Tally lots (name match, ignoring case/spacing).
+    let want = norm_item(parent_item);
+    let lots: Vec<&StockBatchBalance> =
+        tally.iter().filter(|b| norm_item(&b.stock_item) == want && b.qty > 0).collect();
+    if lots.is_empty() {
+        return Err(Error::InvalidInput(format!(
+            "no Tally lots found for the parent stock \"{parent_item}\" — check the stock-item name and that Tally is reachable"
+        )));
+    }
+    let total_parent_cost: i64 = lots.iter().map(|l| l.value).sum();
+    if total_parent_cost <= 0 {
+        return Err(Error::InvalidInput(
+            "the parent holding has no acquisition cost to apportion (all lots are zero-cost)".into(),
+        ));
+    }
+
+    // Split the demerged quantity across lots proportionally by lot quantity.
+    let weights: Vec<i64> = lots.iter().map(|l| l.qty).collect();
+    let dem_qtys = largest_remainder(demerged_qty, &weights);
+
+    let date = group.trade_date;
+    let new_batch = |orig: &str| format!("{orig} Demerged {parent_item} {}", date.format("%Y%m%d"));
+
+    let mut invs = Vec::new();
+    // Debits first (retained parent + demerged company), then the consumes.
+    for (i, l) in lots.iter().enumerate() {
+        let godown = l.godown.clone().unwrap_or_default();
+        let dq = dem_qtys[i];
+        let demerged_cost = if dq > 0 { apply_bps(l.value, bps) } else { 0 };
+        let retained_cost = l.value - demerged_cost;
+        // Retained parent lot: same quantity, reduced cost, new dated batch.
+        invs.push(DemInv {
+            ledger: parent_ledger.to_string(),
+            is_debit: true,
+            stock_item: parent_item.to_string(),
+            qty: l.qty,
+            cost: retained_cost,
+            batch: new_batch(&l.batch),
+            mfdon: date,
+            godown: godown.clone(),
+        });
+        // Demerged company lot: apportioned quantity + cost (skip if it rounds
+        // to zero shares).
+        if dq > 0 {
+            invs.push(DemInv {
+                ledger: demerged_ledger.to_string(),
+                is_debit: true,
+                stock_item: demerged_item.to_string(),
+                qty: dq,
+                cost: demerged_cost,
+                batch: new_batch(&l.batch),
+                mfdon: date,
+                godown: godown.clone(),
+            });
+        }
+    }
+    for l in &lots {
+        // Consume the whole original lot at its full original cost.
+        invs.push(DemInv {
+            ledger: parent_ledger.to_string(),
+            is_debit: false,
+            stock_item: parent_item.to_string(),
+            qty: l.qty,
+            cost: l.value,
+            batch: l.batch.clone(),
+            mfdon: l.acquired.unwrap_or(date),
+            godown: l.godown.clone().unwrap_or_default(),
+        });
+    }
+
+    let retained_pct = format!("{:.2}", (10_000 - bps) as f64 / 100.0);
+    let demerged_pct = format!("{:.2}", bps as f64 / 100.0);
+    let narration = non_blank(group.narration.as_deref()).map(str::to_string).unwrap_or_else(|| {
+        format!("Demerger of {parent_item} in the ratio {retained_pct}% : {demerged_pct}% of acquisition cost")
+    });
+
+    Ok(Demerger { date, narration, invs })
+}
+
+/// The Shares/ETF ledger a stock books under (mirrors the buy/sell routing).
+fn inventory_ledger<'a>(
+    group: &'a TradeGroupRow,
+    isin: Option<&str>,
+    symbol: &str,
+    security_name: Option<&str>,
+) -> Result<&'a str> {
+    if crate::trades::matching::is_etf(isin, symbol, security_name) {
+        non_blank(group.etf_ledger_name.as_deref())
+            .ok_or_else(|| Error::InvalidInput("assign the ETF ledger before pushing".into()))
+    } else {
+        non_blank(group.shares_ledger_name.as_deref())
+            .ok_or_else(|| Error::InvalidInput("assign the Shares ledger before pushing".into()))
+    }
+}
+
+fn norm_item(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// Render a demerger group's Journal voucher (cost reallocation across batches).
+fn render_demerger_message(group: &TradeGroupRow, tally: &[StockBatchBalance]) -> Result<String> {
+    let d = build_demerger(group, tally)?;
+    let remote_id = format!("TALLYBRIDGE-TRADE-{}", group.id);
+
+    let mut xml = String::new();
+    xml.push_str("<TALLYMESSAGE xmlns:UDF=\"TallyUDF\">\n");
+    xml.push_str(&format!(
+        " <VOUCHER REMOTEID=\"{}\" VCHTYPE=\"Journal\" ACTION=\"Create\" OBJVIEW=\"Accounting Voucher View\">\n",
+        escape(&remote_id)
+    ));
+    xml.push_str(&format!("  <DATE>{}</DATE>\n", d.date.format("%Y%m%d")));
+    xml.push_str(&format!("  <NARRATION>{}</NARRATION>\n", escape(&d.narration)));
+    xml.push_str("  <VOUCHERTYPENAME>Journal</VOUCHERTYPENAME>\n");
+    xml.push_str("  <PERSISTEDVIEW>Accounting Voucher View</PERSISTEDVIEW>\n");
+    xml.push_str("  <ISINVOICE>No</ISINVOICE>\n");
+    xml.push_str("  <ASPAYSLIP>No</ASPAYSLIP>\n");
+    xml.push_str("  <ISDELETED>No</ISDELETED>\n");
+
+    // Bucket inventory by (ledger, side), first-seen order — so a single Shares
+    // ledger collapses retained + demerged into one debit line and the consume
+    // into one credit line, while a split (Shares + ETF) keeps them apart.
+    let mut buckets: Vec<((String, bool), Vec<&DemInv>)> = Vec::new();
+    for inv in &d.invs {
+        let key = (inv.ledger.clone(), inv.is_debit);
+        match buckets.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, v)) => v.push(inv),
+            None => buckets.push((key, vec![inv])),
+        }
+    }
+    for ((ledger, is_debit), invs) in &buckets {
+        let net: i64 = invs.iter().map(|i| if *is_debit { -i.cost } else { i.cost }).sum();
+        let deemed = if net < 0 { "Yes" } else { "No" };
+        xml.push_str("<ALLLEDGERENTRIES.LIST>\n");
+        xml.push_str(&format!(" <LEDGERNAME>{}</LEDGERNAME>\n", escape(ledger)));
+        xml.push_str(&format!(" <ISDEEMEDPOSITIVE>{deemed}</ISDEEMEDPOSITIVE>\n"));
+        xml.push_str(" <LEDGERFROMITEM>No</LEDGERFROMITEM>\n");
+        xml.push_str(" <ISPARTYLEDGER>No</ISPARTYLEDGER>\n");
+        xml.push_str(&format!(" <ISLASTDEEMEDPOSITIVE>{deemed}</ISLASTDEEMEDPOSITIVE>\n"));
+        xml.push_str(&format!(" <AMOUNT>{}</AMOUNT>\n", rupees(net)));
+        xml.push_str(&format!(" <VATEXPAMOUNT>{}</VATEXPAMOUNT>\n", rupees(net)));
+        for inv in invs {
+            write_demerger_inventory(&mut xml, inv);
+        }
+        xml.push_str("</ALLLEDGERENTRIES.LIST>\n");
+    }
+    xml.push_str(" </VOUCHER>\n</TALLYMESSAGE>\n");
+    Ok(xml)
+}
+
+fn write_demerger_inventory(xml: &mut String, inv: &DemInv) {
+    let signed = if inv.is_debit { -inv.cost } else { inv.cost };
+    let deemed = if inv.is_debit { "Yes" } else { "No" };
+    let rate = if inv.qty != 0 { inv.cost * 100 / inv.qty } else { 0 };
+    xml.push_str(" <INVENTORYALLOCATIONS.LIST>\n");
+    xml.push_str(&format!("  <STOCKITEMNAME>{}</STOCKITEMNAME>\n", escape(&inv.stock_item)));
+    xml.push_str(&format!("  <ISDEEMEDPOSITIVE>{deemed}</ISDEEMEDPOSITIVE>\n"));
+    xml.push_str(&format!("  <ISLASTDEEMEDPOSITIVE>{deemed}</ISLASTDEEMEDPOSITIVE>\n"));
+    if inv.cost != 0 {
+        xml.push_str(&format!("  <RATE>{}/Nos</RATE>\n", rate_str(rate)));
+        xml.push_str(&format!("  <AMOUNT>{}</AMOUNT>\n", rupees(signed)));
+    }
+    xml.push_str(&format!("  <ACTUALQTY> {} Nos</ACTUALQTY>\n", inv.qty));
+    xml.push_str(&format!("  <BILLEDQTY> {} Nos</BILLEDQTY>\n", inv.qty));
+    xml.push_str("  <BATCHALLOCATIONS.LIST>\n");
+    xml.push_str(&format!("   <MFDON>{}</MFDON>\n", inv.mfdon.format("%Y%m%d")));
+    xml.push_str(&format!("   <GODOWNNAME>{}</GODOWNNAME>\n", escape(&inv.godown)));
+    xml.push_str(&format!("   <BATCHNAME>{}</BATCHNAME>\n", escape(&inv.batch)));
+    if inv.cost != 0 {
+        xml.push_str(&format!("   <AMOUNT>{}</AMOUNT>\n", rupees(signed)));
+    }
+    xml.push_str(&format!("   <ACTUALQTY> {} Nos</ACTUALQTY>\n", inv.qty));
+    xml.push_str(&format!("   <BILLEDQTY> {} Nos</BILLEDQTY>\n", inv.qty));
+    if inv.cost != 0 {
+        xml.push_str(&format!("   <BATCHRATE>{}/Nos</BATCHRATE>\n", rate_str(rate)));
+    }
+    xml.push_str("  </BATCHALLOCATIONS.LIST>\n");
+    xml.push_str(" </INVENTORYALLOCATIONS.LIST>\n");
+}
+
+/// Preview lines mirroring the demerger XML: one per inventory movement.
+fn demerger_lines(d: &Demerger) -> Vec<VoucherLine> {
+    d.invs
+        .iter()
+        .map(|inv| {
+            let signed = if inv.is_debit { -inv.cost } else { inv.cost };
+            let rate = if inv.qty != 0 { inv.cost * 100 / inv.qty } else { 0 };
+            VoucherLine {
+                ledger: inv.ledger.clone(),
+                amount: signed,
+                is_party: false,
+                inventory: Some(InventoryPreview {
+                    stock_item: inv.stock_item.clone(),
+                    qty: inv.qty,
+                    rate,
+                    batches: vec![BatchAlloc {
+                        batch: inv.batch.clone(),
+                        mfdon: Some(inv.mfdon),
+                        godown: inv.godown.clone(),
+                        qty: inv.qty,
+                    }],
+                }),
+            }
+        })
+        .collect()
+}
+
 fn write_entry(xml: &mut String, e: &Entry) {
     let deemed = if e.amount < 0 { "Yes" } else { "No" };
     xml.push_str("<ALLLEDGERENTRIES.LIST>\n");
@@ -581,6 +900,8 @@ mod tests {
             etf_ledger_name: Some("ETF".into()),
             capital_ledger_guid: Some("cap".into()),
             capital_ledger_name: Some("Cap - Navin Hasmukhlal Desai".into()),
+            parent_stock_item: None,
+            demerger_cost_bps: None,
             godown: Some("NJ India Invest Pvt Ltd".into()),
             net_obligation: None,
             narration: None,
@@ -602,6 +923,7 @@ mod tests {
             acquired: Some(NaiveDate::parse_from_str(acquired, "%Y-%m-%d").unwrap()),
             qty,
             rate: 0,
+            value: 0,
         }
     }
 
@@ -635,7 +957,7 @@ mod tests {
         );
         let tally = vec![bal("SBIN", "NJ India Invest Pvt Ltd", "20200518", "2020-05-18", 100)];
         let fifo = fifo_allocate(&tally, std::slice::from_ref(&g));
-        let xml = render_trade_message(&g, &fifo).unwrap();
+        let xml = render_trade_message(&g, &fifo, &[]).unwrap();
 
         assert!(xml.contains("REMOTEID=\"TALLYBRIDGE-TRADE-1\""));
         assert!(xml.contains("<DATE>20250526</DATE>"));
@@ -669,7 +991,7 @@ mod tests {
         );
         let tally = vec![bal("SBIN", "NJ India Invest Pvt Ltd", "20200518", "2020-05-18", 100)];
         let fifo = fifo_allocate(&tally, std::slice::from_ref(&g));
-        let xml = render_trade_message(&g, &fifo).unwrap();
+        let xml = render_trade_message(&g, &fifo, &[]).unwrap();
         // The credit line is positive (Cr) in Tally's convention, unlike the
         // STT debit line right above it.
         assert!(xml.contains("<LEDGERNAME>Exps - (Trading) STT</LEDGERNAME>\n <ISDEEMEDPOSITIVE>Yes"));
@@ -688,7 +1010,7 @@ mod tests {
             Some("Exps - (Trading) STT"),
         )]);
         let fifo = fifo_allocate(&[], std::slice::from_ref(&g));
-        let xml = render_trade_message(&g, &fifo).unwrap();
+        let xml = render_trade_message(&g, &fifo, &[]).unwrap();
         assert!(xml.contains("<BATCHNAME>20250526 Pur</BATCHNAME>"));
         assert!(xml.contains("<MFDON>20250526</MFDON>"));
         // Shares debited (buy), broker credited (payable).
@@ -709,7 +1031,7 @@ mod tests {
             vec![charge("STT", 3_200, Some("Exps - (Trading) STT"))],
         );
         let fifo = fifo_allocate(&[], std::slice::from_ref(&g));
-        let xml = render_trade_message(&g, &fifo).unwrap();
+        let xml = render_trade_message(&g, &fifo, &[]).unwrap();
 
         // Both inventory ledgers appear, each with its own stock item.
         assert!(xml.contains("<LEDGERNAME>Shares</LEDGERNAME>"));
@@ -722,7 +1044,7 @@ mod tests {
         assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
 
         // The preview mirrors it: one Shares line and one ETF line.
-        let p = preview(&g, &fifo);
+        let p = preview(&g, &fifo, &[]);
         assert!(p.lines.iter().any(|l| l.ledger == "Shares" && l.inventory.is_some()));
         assert!(p.lines.iter().any(|l| l.ledger == "ETF" && l.inventory.is_some()));
     }
@@ -732,14 +1054,14 @@ mod tests {
         let mut g = group(vec![line_isin(1, "GOLDBEES", "INF204KB17I5", "buy", 100, 730_000)], vec![]);
         g.etf_ledger_name = None; // no ETF ledger assigned
         let fifo = fifo_allocate(&[], std::slice::from_ref(&g));
-        let err = render_trade_message(&g, &fifo).unwrap_err().to_string();
+        let err = render_trade_message(&g, &fifo, &[]).unwrap_err().to_string();
         assert!(err.contains("ETF ledger"), "{err}");
         // A pure-shares note is unaffected by the missing ETF ledger.
         let shares = group(vec![line_isin(1, "BAJAJHFL", "INE377Y01014", "buy", 10, 1_616_000)], vec![]);
         let mut shares = shares;
         shares.etf_ledger_name = None;
         let fifo2 = fifo_allocate(&[], std::slice::from_ref(&shares));
-        assert!(render_trade_message(&shares, &fifo2).is_ok());
+        assert!(render_trade_message(&shares, &fifo2, &[]).is_ok());
     }
 
     #[test]
@@ -751,7 +1073,7 @@ mod tests {
             bal("SBIN", "NJ India Invest Pvt Ltd", "newlot", "2023-01-01", 100),
         ];
         let fifo = fifo_allocate(&tally, std::slice::from_ref(&g));
-        let xml = render_trade_message(&g, &fifo).unwrap();
+        let xml = render_trade_message(&g, &fifo, &[]).unwrap();
         assert!(xml.contains("<BATCHNAME>oldlot</BATCHNAME>"));
         assert!(xml.contains("<BATCHNAME>newlot</BATCHNAME>"));
         // Two batch amounts: 40*800=32000, 20*800=16000; inventory 48000 Cr.
@@ -768,7 +1090,7 @@ mod tests {
         )]);
         let tally = vec![bal("SBIN", "NJ India Invest Pvt Ltd", "b", "2020-05-18", 100)];
         let fifo = fifo_allocate(&tally, std::slice::from_ref(&g));
-        let p = preview(&g, &fifo);
+        let p = preview(&g, &fifo, &[]);
         assert!(!p.blocked);
         let party = p.lines.iter().find(|l| l.is_party).unwrap();
         assert!(party.amount < 0); // broker debited
@@ -780,10 +1102,10 @@ mod tests {
 
         // A short holding blocks the group with a reason (nothing rendered).
         let fifo_short = fifo_allocate(&[], std::slice::from_ref(&g));
-        let blocked = preview(&g, &fifo_short);
+        let blocked = preview(&g, &fifo_short, &[]);
         assert!(blocked.blocked);
         assert!(blocked.block_reason.unwrap().contains("batch stock"));
-        assert!(render_trade_message(&g, &fifo_short).is_err());
+        assert!(render_trade_message(&g, &fifo_short, &[]).is_err());
     }
 
     /// A non-bonus corporate action with a custom printed kind.
@@ -805,7 +1127,7 @@ mod tests {
             ],
             vec![],
         );
-        let xml = render_trade_message(&g, &FifoPlan::default()).unwrap();
+        let xml = render_trade_message(&g, &FifoPlan::default(), &[]).unwrap();
 
         assert!(xml.contains("REMOTEID=\"TALLYBRIDGE-TRADE-1\""));
         assert!(xml.contains("<DATE>20250526</DATE>"));
@@ -826,7 +1148,7 @@ mod tests {
         assert!(xml.contains("<AMOUNT>0.01</AMOUNT>"));
 
         // The preview mirrors it: a receipt line plus two capital lines.
-        let p = preview(&g, &FifoPlan::default());
+        let p = preview(&g, &FifoPlan::default(), &[]);
         assert!(!p.blocked);
         assert_eq!(p.lines.len(), 3);
         assert!(p.lines[0].inventory.as_ref().unwrap().batches[0].batch.ends_with("Bonus"));
@@ -836,24 +1158,90 @@ mod tests {
     fn bonus_without_a_capital_ledger_is_blocked() {
         let mut g = group(vec![ca_line(1, "RELIANCE", "INE002A01018", "BONUS", 5)], vec![]);
         g.capital_ledger_name = None;
-        let err = render_trade_message(&g, &FifoPlan::default()).unwrap_err().to_string();
+        let err = render_trade_message(&g, &FifoPlan::default(), &[]).unwrap_err().to_string();
         assert!(err.contains("capital ledger"), "{err}");
-        assert!(preview(&g, &FifoPlan::default()).blocked);
+        assert!(preview(&g, &FifoPlan::default(), &[]).blocked);
     }
 
     #[test]
     fn refusals() {
         let empty_fifo = FifoPlan::default();
-        // Non-bonus corporate actions are still pending review.
-        let ca = group(vec![ca_line(1, "ITCHOTELS", "INE379A01028", "DE-MERGE", 4)], vec![]);
+        // Corporate actions the renderer doesn't handle (e.g. SPLIT) are pending.
+        let ca = group(vec![ca_line(1, "TATACONSUM", "INE192A01025", "SPLIT", 4)], vec![]);
         assert!(matches!(
-            render_trade_message(&ca, &empty_fifo),
+            render_trade_message(&ca, &empty_fifo, &[]),
             Err(Error::NotImplemented(_))
         ));
 
         // A charge without its expense ledger cannot render.
         let g = group(vec![line(1, "SBIN", "buy", 50, 7_950_000)], vec![charge("STT", 4_000, None)]);
-        assert!(render_trade_message(&g, &empty_fifo).is_err());
+        assert!(render_trade_message(&g, &empty_fifo, &[]).is_err());
+    }
+
+    fn bal_val(item: &str, batch: &str, acquired: &str, qty: i64, value: i64) -> StockBatchBalance {
+        StockBatchBalance {
+            stock_item: item.into(),
+            godown: Some("Main Location".into()),
+            batch: batch.into(),
+            acquired: Some(NaiveDate::parse_from_str(acquired, "%Y-%m-%d").unwrap()),
+            qty,
+            rate: 0,
+            value,
+        }
+    }
+
+    #[test]
+    fn demerger_splits_each_parent_lot_by_cost_ratio() {
+        // ITC → ITC + ITC Hotels, 13.51% of cost to ITC Hotels, 1 new per 10 ITC.
+        // Parent lots: 10 @ ₹1951.71 (purchased) + 280 @ 0 (bonus). Demerged
+        // total from the report = 29 (1 + 28). Books under the single Shares
+        // ledger; matches the verified sample's amounts.
+        let mut g = group(vec![ca_line(1, "ITC Hotels Ltd", "INE379A01028", "DE-MERGE", 29)], vec![]);
+        g.parent_stock_item = Some("ITC Ltd".into());
+        g.demerger_cost_bps = Some(1351); // 13.51%
+        g.trade_date = NaiveDate::from_ymd_opt(2025, 1, 13).unwrap();
+        let tally = vec![
+            bal_val("ITC Ltd", "20200710 Pur", "2020-07-10", 10, 195171),
+            bal_val("ITC Ltd", "20100812 Bonus", "2010-08-12", 280, 0),
+        ];
+        let xml = render_trade_message(&g, &FifoPlan::default(), &tally).unwrap();
+
+        assert!(xml.contains("<DATE>20250113</DATE>"));
+        // Purchased lot: ITC Hotels gets 1 @ ₹263.68 (13.51%), ITC keeps ₹1688.03.
+        assert!(xml.contains("<STOCKITEMNAME>ITC Hotels Ltd</STOCKITEMNAME>"));
+        assert!(xml.contains("<AMOUNT>-263.68</AMOUNT>")); // demerged receipt (Dr)
+        assert!(xml.contains("<BATCHNAME>20200710 Pur Demerged ITC Ltd 20250113</BATCHNAME>"));
+        assert!(xml.contains("<BATCHNAME>20100812 Bonus Demerged ITC Ltd 20250113</BATCHNAME>"));
+        // Consume the original lot at full cost (Cr), mfdon = original date.
+        assert!(xml.contains("<BATCHNAME>20200710 Pur</BATCHNAME>"));
+        assert!(xml.contains("<AMOUNT>1951.71</AMOUNT>")); // parent consume (Cr)
+        // New batches carry the demerge date as mfdon.
+        assert!(xml.contains("<MFDON>20250113</MFDON>"));
+        // Single Shares ledger for both stocks; the whole voucher balances.
+        assert!(xml.contains("<LEDGERNAME>Shares</LEDGERNAME>"));
+        assert!(!xml.contains("<LEDGERNAME>ITC"));
+        assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
+
+        // 28 demerged ITC Hotels shares come from the zero-cost bonus lot (no rate).
+        assert!(xml.contains("<ACTUALQTY> 28 Nos</ACTUALQTY>"));
+
+        // Preview mirrors it and isn't blocked.
+        let p = preview(&g, &FifoPlan::default(), &tally);
+        assert!(!p.blocked, "{:?}", p.block_reason);
+        assert!(p.lines.iter().any(|l| l.ledger == "Shares" && l.inventory.is_some()));
+    }
+
+    #[test]
+    fn demerger_is_blocked_without_parent_or_ratio_or_lots() {
+        let mut g = group(vec![ca_line(1, "ITC Hotels Ltd", "INE379A01028", "DE-MERGE", 29)], vec![]);
+        // No parent stock item / ratio yet.
+        assert!(render_trade_message(&g, &FifoPlan::default(), &[]).unwrap_err().to_string().contains("parent stock"));
+        g.parent_stock_item = Some("ITC Ltd".into());
+        assert!(render_trade_message(&g, &FifoPlan::default(), &[]).unwrap_err().to_string().contains("cost %"));
+        g.demerger_cost_bps = Some(1351);
+        // Ratio set but no Tally lots for the parent → blocked.
+        let err = render_trade_message(&g, &FifoPlan::default(), &[]).unwrap_err().to_string();
+        assert!(err.contains("no Tally lots"), "{err}");
     }
 
     #[test]

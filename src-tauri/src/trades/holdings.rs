@@ -206,7 +206,11 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
         }
 
         let lots = pool.entry(key).or_default();
-        lots.sort_by_key(|l| fifo_key(l.acquired));
+        // Oldest acquisition first, then by batch name. After a demerger the new
+        // batches all carry the demerge date as mfdon (so `acquired` no longer
+        // orders them), but their names keep the original acquisition-date prefix
+        // — so the batch-name tiebreak restores original-procurement FIFO order.
+        lots.sort_by(|a, b| fifo_key(a.acquired).cmp(&fifo_key(b.acquired)).then_with(|| a.batch.cmp(&b.batch)));
         let mut need = u.qty;
         let mut draws = Vec::new();
         for lot in lots.iter_mut() {
@@ -248,6 +252,7 @@ mod tests {
             acquired: acquired.map(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").unwrap()),
             qty,
             rate: 0,
+            value: 0,
         }
     }
 
@@ -296,6 +301,8 @@ mod tests {
             etf_ledger_name: None,
             capital_ledger_guid: None,
             capital_ledger_name: None,
+            parent_stock_item: None,
+            demerger_cost_bps: None,
             godown: godown.map(Into::into),
             net_obligation: None,
             narration: None,
@@ -380,6 +387,21 @@ mod tests {
         assert_eq!(draws.len(), 2);
         assert_eq!((draws[0].batch.as_str(), draws[0].qty), ("old", 30));
         assert_eq!((draws[1].batch.as_str(), draws[1].qty), ("20241028 Bonus", 20));
+    }
+
+    #[test]
+    fn fifo_tiebreaks_same_mfdon_by_batch_name() {
+        // Two demerged lots share the demerge-date mfdon; FIFO must consume the
+        // one whose name carries the older original date first (batch-name order).
+        let tally = vec![
+            bal("ITC", "NJ", "20200710 Demerged ITC 20250113", Some("2025-01-13"), 10),
+            bal("ITC", "NJ", "20100812 Demerged ITC 20250113", Some("2025-01-13"), 5),
+        ];
+        let groups = vec![group(1, "2025-06-01", Some("NJ"), vec![line(1, "ITC", "sell", 12)])];
+        let draws = fifo_allocate(&tally, &groups).line_draws(1, 1).to_vec();
+        assert_eq!(draws.len(), 2);
+        assert_eq!((draws[0].batch.as_str(), draws[0].qty), ("20100812 Demerged ITC 20250113", 5));
+        assert_eq!((draws[1].batch.as_str(), draws[1].qty), ("20200710 Demerged ITC 20250113", 7));
     }
 
     #[test]
