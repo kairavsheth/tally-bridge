@@ -456,8 +456,13 @@ mirror the backend block reasons). Stock items and godowns are **name-keyed
 dropdowns** fed from Tally (`fetch_stock_items` / `fetch_godowns`, cached per
 company like ledgers — migration `0011`; requests in
 `tally/xml.rs::masters_request`, **not yet verified against a live Tally**); a
-value Tally doesn't know is kept selectable with a "not in Tally" hint. The ↻
-refresh re-fetches ledgers, stock items and godowns together.
+value Tally doesn't know is kept selectable with a "not in Tally" hint. **Every
+Tally-fed picker carries a visible ↻ refresh button** (a shared
+`RefreshableCombobox` wrapper mirroring the bank Import screen; ↻ / Ctrl+R both
+force a live re-fetch, bypassing the 24h cache) — the company picker refreshes
+the company list, every other picker (ledgers, stock items, godowns, per-line
+stock items, per-charge ledgers) re-fetches ledgers, stock items and godowns
+together for the group's company.
 `delete_trade_group` (comment required) / `restore_trade_group` follow the
 app-wide soft-delete rule. Status pill: ready (all ledgers assigned) · needs
 ledgers · CA — pending (a corporate action the renderer can't yet handle — not

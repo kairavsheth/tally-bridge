@@ -79,6 +79,28 @@ function parseRatio(s: string): { from: number; to: number } | null {
   return from > 0 && to > 0 ? { from, to } : null;
 }
 
+/** A `Combobox` paired with a visible ↻ button, mirroring the banking Import
+ *  screen's ledger/company pickers — every Tally-fed dropdown here refreshes the
+ *  same way (the ↻ and Ctrl+R both call `onRefresh`, which forces a live
+ *  re-fetch, not the 24h cache). */
+function RefreshableCombobox(props: Parameters<typeof Combobox>[0] & { onRefresh: () => void }) {
+  return (
+    <div class="row-inline">
+      <Combobox {...props} />
+      <button
+        type="button"
+        tabIndex={-1}
+        class="ghost"
+        title="Refresh from Tally (Ctrl+R)"
+        disabled={props.disabled}
+        onClick={props.onRefresh}
+      >
+        ↻
+      </button>
+    </div>
+  );
+}
+
 /** Options for a name-keyed picker (stock items / godowns): the fetched
  *  Tally names, plus the current value when Tally doesn't know it yet. */
 function nameOptions(names: string[], current: string) {
@@ -163,11 +185,19 @@ export function TradeReviewView() {
       setError(String(e));
     }
   };
+  /** The company list — cached, refreshed from Tally on demand (↻ / Ctrl+R),
+   *  same as the banking Import screen. */
+  const loadCompanies = async (refresh = false) => {
+    try {
+      const r = await fetchCompanies(refresh);
+      setCompanies(r.companies.map((c) => c.name));
+    } catch (e) {
+      if (refresh) setError(String(e));
+    }
+  };
   useEffect(() => {
     load();
-    fetchCompanies(false)
-      .then((r) => setCompanies(r.companies.map((c) => c.name)))
-      .catch(() => {});
+    loadCompanies(false);
   }, []);
 
   /** Ledgers, stock items and godowns for a company (the editor needs all
@@ -419,6 +449,7 @@ export function TradeReviewView() {
                   loadMasters(company);
                 }}
                 onRefreshLedgers={() => draft?.company && loadMasters(draft.company, true)}
+                onRefreshCompanies={() => loadCompanies(true)}
                 onSave={() => save(g)}
                 onDelete={() => remove(g)}
                 onRestore={() => restore(g)}
@@ -473,6 +504,7 @@ function GroupRow({
   onDraft,
   onCompany,
   onRefreshLedgers,
+  onRefreshCompanies,
   onSave,
   onDelete,
   onRestore,
@@ -490,6 +522,7 @@ function GroupRow({
   onDraft: (patch: Partial<Draft>) => void;
   onCompany: (company: string) => void;
   onRefreshLedgers: () => void;
+  onRefreshCompanies: () => void;
   onSave: () => void;
   onDelete: () => void;
   onRestore: () => void;
@@ -535,32 +568,29 @@ function GroupRow({
               <div class="import-inputs">
                 <div class={`field${pending(!draft.company)}`}>
                   <label>Company</label>
-                  <Combobox
+                  <RefreshableCombobox
                     options={companyOptions}
                     value={draft.company}
                     onChange={onCompany}
+                    onRefresh={onRefreshCompanies}
                     placeholder="Type to filter companies…"
                     disabled={readOnly}
+                    emptyText="No companies — refresh"
                     autoFocus={!readOnly}
                   />
                 </div>
                 {!bonus && !demerger && !split && !rightIssue && (
                   <div class={`field${pending(!draft.brokerLedgerGuid)}`}>
                     <label>Broker / demat ledger (pay-in/out obligation)</label>
-                    <div class="row-inline">
-                      <Combobox
-                        options={ledgerOptions}
-                        value={draft.brokerLedgerGuid}
-                        onChange={(v) => onDraft({ brokerLedgerGuid: v })}
-                        onRefresh={onRefreshLedgers}
-                        placeholder={draft.company ? "Type to filter ledgers…" : "Pick a company first"}
-                        disabled={readOnly || !draft.company}
-                        emptyText="No ledgers cached — refresh"
-                      />
-                      <button type="button" tabIndex={-1} class="ghost" title="Refresh from Tally (Ctrl+R)" onClick={onRefreshLedgers}>
-                        ↻
-                      </button>
-                    </div>
+                    <RefreshableCombobox
+                      options={ledgerOptions}
+                      value={draft.brokerLedgerGuid}
+                      onChange={(v) => onDraft({ brokerLedgerGuid: v })}
+                      onRefresh={onRefreshLedgers}
+                      placeholder={draft.company ? "Type to filter ledgers…" : "Pick a company first"}
+                      disabled={readOnly || !draft.company}
+                      emptyText="No ledgers cached — refresh"
+                    />
                   </div>
                 )}
                 <div class={`field${pending(!draft.sharesLedgerGuid, need.shares)}`}>
@@ -568,7 +598,7 @@ function GroupRow({
                     Shares ledger (inventory)
                     {need.shares && <span class="req"> · required</span>}
                   </label>
-                  <Combobox
+                  <RefreshableCombobox
                     options={ledgerOptions}
                     value={draft.sharesLedgerGuid}
                     onChange={(v) => onDraft({ sharesLedgerGuid: v })}
@@ -583,7 +613,7 @@ function GroupRow({
                     ETF ledger (inventory)
                     {need.etf && <span class="req"> · required</span>}
                   </label>
-                  <Combobox
+                  <RefreshableCombobox
                     options={ledgerOptions}
                     value={draft.etfLedgerGuid}
                     onChange={(v) => onDraft({ etfLedgerGuid: v })}
@@ -599,7 +629,7 @@ function GroupRow({
                       Capital ledger (bonus balancing entry)
                       <span class="req"> · required</span>
                     </label>
-                    <Combobox
+                    <RefreshableCombobox
                       options={ledgerOptions}
                       value={draft.capitalLedgerGuid}
                       onChange={(v) => onDraft({ capitalLedgerGuid: v })}
@@ -617,7 +647,7 @@ function GroupRow({
                         Parent stock item (being demerged)
                         <span class="req"> · required</span>
                       </label>
-                      <Combobox
+                      <RefreshableCombobox
                         options={nameOptions(stockItems, draft.parentStockItem)}
                         value={draft.parentStockItem}
                         onChange={(v) => onDraft({ parentStockItem: v })}
@@ -682,7 +712,7 @@ function GroupRow({
                         Suspense ledger (credited)
                         <span class="req"> · required</span>
                       </label>
-                      <Combobox
+                      <RefreshableCombobox
                         options={ledgerOptions}
                         value={draft.suspenseLedgerGuid}
                         onChange={(v) => onDraft({ suspenseLedgerGuid: v })}
@@ -699,7 +729,7 @@ function GroupRow({
                     Godown (broker / demat)
                     {(bonus || rightIssue) && <span class="req"> · required</span>}
                   </label>
-                  <Combobox
+                  <RefreshableCombobox
                     options={nameOptions(godowns, draft.godown)}
                     value={draft.godown}
                     onChange={(v) => onDraft({ godown: v })}
@@ -744,7 +774,7 @@ function GroupRow({
                       <td class="num">{formatRate(t.rate)}</td>
                       <td class="num">{formatRupees(t.amount)}</td>
                       <td>
-                        <Combobox
+                        <RefreshableCombobox
                           options={nameOptions(stockItems, draft.stockItems[t.id] ?? t.stockItem)}
                           value={draft.stockItems[t.id] ?? t.stockItem}
                           onChange={(v) =>
@@ -778,7 +808,7 @@ function GroupRow({
                         <td title={c.kind}>{c.name}</td>
                         <td class="num">{formatRupees(c.amount)}</td>
                         <td>
-                          <Combobox
+                          <RefreshableCombobox
                             options={ledgerOptions}
                             value={draft.chargeLedgers[c.id] ?? ""}
                             onChange={(v) =>
