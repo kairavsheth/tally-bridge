@@ -439,8 +439,25 @@ transaction per file).
 
 ### 3. Review — `list_trade_groups` / `save_trade_review`
 
-The Review Trades screen lists stored groups (filter text + show-deleted
-toggle); clicking a row expands an inline editor for **company**, **broker
+The Review Trades screen lists stored groups under a **Day Book-style query
+bar** (`TradeQueryBar` + `tradeFilter.ts` + `tradeSavedQueries.ts` — a
+trade-group parallel of the Day Book's `QueryBar`/`filterQuery`/`savedQueries`,
+reusing the Day Book's generic clause type and pure date/period helpers): typed
+chips over the loaded groups, applied **client-side** by `applyTradeFilter`.
+Fields — `company` / `investor` / `broker` (substring, with autocomplete from
+the loaded groups), `status` (ready / needsLedgers / pending / pushed /
+deleted, via the shared `tradeStatus` helper that also drives the status pill),
+`kind` (buy / sell / bonus / demerger / split / rightIssue / corporateAction,
+matched if any line is that kind), `source` (contractNote / report), and
+`date` / `period` (trade date; `on …` / `between …` via the reused
+`DateFilterPanel`, plus thisFY / prevFY / thisMonth / lastMonth / today).
+Bare-word smart terms resolve to clauses (`ready`, `sell`, `bonus`, `pushed`, a
+company name, `this financial year`, …); `-field:value` negates. Soft-deleted
+groups are hidden unless a `status:deleted` chip asks for them (all groups are
+loaded, `listTradeGroups(true)`, and filtered in memory — there is **no**
+show-deleted toggle). ⭐ starred + 🕘 recent queries persist in the `settings`
+table (keys `trades.starredQueries` / `trades.recentQueries`), same as the Day
+Book. Clicking a row expands an inline editor for **company**, **broker
 (pay-in/pay-out obligation) ledger** (hidden for a **bonus** group — it has no
 broker side, and for a **demerger**), **Shares ledger** + **ETF ledger** (each
 flagged "required" only when the group has that kind of trade), a **capital

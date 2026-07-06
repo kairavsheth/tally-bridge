@@ -122,3 +122,45 @@ export function hasPendingCorporateAction(g: TradeGroupPreview | TradeGroupRow):
       !isRightIssue(t)
   );
 }
+
+/** Everything a group needs before it can become a voucher. The Shares/ETF
+ *  ledger is required only when the group has that kind of trade (a mixed note
+ *  needs both). A **bonus** group is a zero-cost receipt (no broker/charges, but
+ *  a godown + capital ledger); a **demerger** needs its parent stock + cost %; a
+ *  **split** its ratio; a **rights issue** its rate + suspense ledger + godown. */
+export function isReady(g: TradeGroupRow): boolean {
+  const need = neededInventoryLedgers(g);
+  const invOk = (!need.shares || !!g.sharesLedgerGuid) && (!need.etf || !!g.etfLedgerGuid);
+  if (isBonusGroup(g)) {
+    return !!g.company && invOk && !!g.godown && !!g.capitalLedgerGuid;
+  }
+  if (isDemergerGroup(g)) {
+    return (
+      !!g.company &&
+      !!g.sharesLedgerGuid &&
+      (!need.etf || !!g.etfLedgerGuid) &&
+      !!g.parentStockItem &&
+      g.demergerCostBps != null
+    );
+  }
+  if (isSplitGroup(g)) {
+    return !!g.company && invOk && g.splitRatioFrom != null && g.splitRatioTo != null;
+  }
+  if (isRightIssueGroup(g)) {
+    return (
+      !!g.company && invOk && !!g.godown && !!g.suspenseLedgerGuid && g.rightIssueRate != null
+    );
+  }
+  return !!g.company && !!g.brokerLedgerGuid && invOk && g.charges.every((c) => !!c.ledgerGuid);
+}
+
+/** The lifecycle status of a group — the single source of truth behind the
+ *  Review status pill and the `status:` filter. */
+export type TradeStatus = "deleted" | "pushed" | "pending" | "ready" | "needsLedgers";
+
+export function tradeStatus(g: TradeGroupRow): TradeStatus {
+  if (g.deleted) return "deleted";
+  if (g.tallyVoucherId) return "pushed";
+  if (hasPendingCorporateAction(g)) return "pending";
+  return isReady(g) ? "ready" : "needsLedgers";
+}

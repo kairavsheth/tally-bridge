@@ -17,13 +17,28 @@ import {
   chargesTotal,
   formatRate,
   formatRupees,
-  hasPendingCorporateAction,
   isBonusGroup,
   isDemergerGroup,
   isRightIssueGroup,
   isSplitGroup,
   neededInventoryLedgers,
+  tradeStatus,
 } from "./format";
+import { TradeQueryBar } from "./TradeQueryBar";
+import {
+  applyTradeFilter,
+  tradeFilterContext,
+  tradeWantsDeleted,
+  type QueryItem,
+} from "./tradeFilter";
+import {
+  loadRecentTrades,
+  loadStarredTrades,
+  recordRecentTrade,
+  removeSavedTrade,
+  toggleStarTrade,
+  type SavedQuery,
+} from "./tradeSavedQueries";
 
 /** Draft edits for one expanded group (ledger fields keyed by GUID; stock
  *  items and the godown by name — voucher XML references those by name). */
@@ -115,56 +130,11 @@ function nameOptions(names: string[], current: string) {
   return opts;
 }
 
-/** Everything a group needs before it can become a voucher. The Shares/ETF
- *  ledger is required only when the group has that kind of trade (a mixed note
- *  needs both). A **bonus** group is a zero-cost receipt: no broker/charges,
- *  but it needs a godown and the investor's capital ledger. */
-function isReady(g: TradeGroupRow): boolean {
-  const need = neededInventoryLedgers(g);
-  const invOk = (!need.shares || !!g.sharesLedgerGuid) && (!need.etf || !!g.etfLedgerGuid);
-  if (isBonusGroup(g)) {
-    return !!g.company && invOk && !!g.godown && !!g.capitalLedgerGuid;
-  }
-  if (isDemergerGroup(g)) {
-    // The parent (equity) books under Shares; the demerged company under its own
-    // ledger (per ISIN). Godown comes from each Tally lot, so isn't required here.
-    return (
-      !!g.company &&
-      !!g.sharesLedgerGuid &&
-      (!need.etf || !!g.etfLedgerGuid) &&
-      !!g.parentStockItem &&
-      g.demergerCostBps != null
-    );
-  }
-  if (isSplitGroup(g)) {
-    // Same stock item (the group line, editable); just needs its ledger + ratio.
-    return (
-      !!g.company && invOk && g.splitRatioFrom != null && g.splitRatioTo != null
-    );
-  }
-  if (isRightIssueGroup(g)) {
-    // Inventory receipt at the subscription rate against a suspense ledger.
-    return (
-      !!g.company &&
-      invOk &&
-      !!g.godown &&
-      !!g.suspenseLedgerGuid &&
-      g.rightIssueRate != null
-    );
-  }
-  return (
-    !!g.company &&
-    !!g.brokerLedgerGuid &&
-    invOk &&
-    g.charges.every((c) => !!c.ledgerGuid)
-  );
-}
-
 export function TradeReviewView() {
   const dialogs = useDialogs();
   const [groups, setGroups] = useState<TradeGroupRow[]>([]);
-  const [includeDeleted, setIncludeDeleted] = useState(false);
-  const [filter, setFilter] = useState("");
+  // The committed filter chips (Day Book-style query bar).
+  const [items, setItems] = useState<QueryItem[]>([]);
   const [expanded, setExpanded] = useState<number | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [companies, setCompanies] = useState<string[]>([]);
@@ -174,13 +144,18 @@ export function TradeReviewView() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const filterRef = useRef<HTMLInputElement>(null);
+  // Saved/recent/starred queries (persisted in settings).
+  const [recent, setRecent] = useState<SavedQuery[]>([]);
+  const [starred, setStarred] = useState<SavedQuery[]>([]);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const recordTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  useEffect(() => filterRef.current?.focus(), []);
-
-  const load = async (withDeleted = includeDeleted) => {
+  // Load all groups (deleted included) — the filter hides deleted ones unless a
+  // `status:deleted` chip asks for them, mirroring the Day Book.
+  const load = async () => {
     try {
-      setGroups(await listTradeGroups(withDeleted));
+      setGroups(await listTradeGroups(true));
     } catch (e) {
       setError(String(e));
     }
@@ -198,7 +173,25 @@ export function TradeReviewView() {
   useEffect(() => {
     load();
     loadCompanies(false);
+    loadRecentTrades().then(setRecent).catch(() => {});
+    loadStarredTrades().then(setStarred).catch(() => {});
+    return () => {
+      if (recordTimer.current) clearTimeout(recordTimer.current);
+    };
   }, []);
+
+  // Record the committed query as "recent" a few seconds after the filter box
+  // loses focus (matches the Day Book), so passing filters aren't all saved.
+  const clearRecordTimer = () => {
+    if (recordTimer.current) clearTimeout(recordTimer.current);
+    recordTimer.current = null;
+  };
+  const onFilterBlur = () => {
+    clearRecordTimer();
+    recordTimer.current = setTimeout(() => {
+      if (itemsRef.current.length) recordRecentTrade(itemsRef.current).then(setRecent).catch(() => {});
+    }, 5000);
+  };
 
   /** Ledgers, stock items and godowns for a company (the editor needs all
    *  three); each list is fetched at most once unless refreshed. Failures on
@@ -231,23 +224,11 @@ export function TradeReviewView() {
     }
   };
 
-  const visible = useMemo(() => {
-    const q = filter.trim().toLowerCase();
-    if (!q) return groups;
-    return groups.filter((g) =>
-      [
-        g.investor,
-        g.company ?? "",
-        g.broker,
-        g.contractNo ?? "",
-        g.fileName,
-        ...g.trades.map((t) => `${t.symbol} ${t.stockItem} ${t.isin ?? ""}`),
-      ]
-        .join(" ")
-        .toLowerCase()
-        .includes(q)
-    );
-  }, [groups, filter]);
+  const visible = useMemo(() => applyTradeFilter(groups, items), [groups, items]);
+  // Autocomplete draws from every group (including deleted, so `deleted`
+  // filters still complete company/investor/broker names).
+  const filterCtx = useMemo(() => tradeFilterContext(groups), [groups]);
+  const deletedShown = tradeWantsDeleted(items);
 
   const toggle = (g: TradeGroupRow) => {
     setNotice(null);
@@ -362,34 +343,25 @@ export function TradeReviewView() {
     <section class="import-screen">
       <h2 class="screen-title">Review Trades</h2>
 
-      <div class="import-inputs">
-        <div class="field">
-          <label for="trade-filter">Filter</label>
-          <input
-            id="trade-filter"
-            ref={filterRef}
-            type="text"
-            placeholder="investor, company, stock, broker, file…"
-            value={filter}
-            onInput={(e) => setFilter((e.target as HTMLInputElement).value)}
-          />
-        </div>
-        <div class="field">
-          <label>&nbsp;</label>
-          <label class="trade-toggle">
-            <input
-              type="checkbox"
-              checked={includeDeleted}
-              onChange={(e) => {
-                const v = (e.target as HTMLInputElement).checked;
-                setIncludeDeleted(v);
-                load(v);
-              }}
-            />{" "}
-            show deleted
-          </label>
-        </div>
-      </div>
+      <TradeQueryBar
+        items={items}
+        onItemsChange={setItems}
+        ctx={filterCtx}
+        recent={recent}
+        starred={starred}
+        onApplySaved={setItems}
+        onToggleStar={(it) => toggleStarTrade(it).then(setStarred).catch(() => {})}
+        onRemoveSaved={(it) =>
+          removeSavedTrade(it)
+            .then(({ recent: r, starred: s }) => {
+              setRecent(r);
+              setStarred(s);
+            })
+            .catch(() => {})
+        }
+        onInputFocus={clearRecordTimer}
+        onInputBlur={onFilterBlur}
+      />
 
       {error && <p class="error">{error}</p>}
 
@@ -462,7 +434,9 @@ export function TradeReviewView() {
         <span class="hints">click a row to review · company → ledgers → stock items → Save</span>
         <span class="footer-spacer" />
         <span class="muted">
-          {visible.length} group{visible.length !== 1 ? "s" : ""}
+          {items.length ? `${visible.length} of ${groups.length} ` : `${visible.length} `}
+          group{visible.length !== 1 ? "s" : ""}
+          {!deletedShown && groups.some((g) => g.deleted) && " · deleted hidden"}
         </span>
       </div>
     </section>
@@ -470,24 +444,26 @@ export function TradeReviewView() {
 }
 
 function StatusPill({ g }: { g: TradeGroupRow }) {
-  if (g.deleted)
-    return (
-      <span class="pill pill-dup" title={g.deletedComment ?? ""}>
-        deleted
-      </span>
-    );
-  if (g.tallyVoucherId) return <span class="pill pill-new">Voucher #{g.tallyVoucherId}</span>;
-  if (hasPendingCorporateAction(g))
-    return (
-      <span class="pill pill-soft" title="Corporate-action voucher review is pending">
-        CA — pending
-      </span>
-    );
-  return isReady(g) ? (
-    <span class="pill pill-new">ready</span>
-  ) : (
-    <span class="pill pill-conflict">needs ledgers</span>
-  );
+  switch (tradeStatus(g)) {
+    case "deleted":
+      return (
+        <span class="pill pill-dup" title={g.deletedComment ?? ""}>
+          deleted
+        </span>
+      );
+    case "pushed":
+      return <span class="pill pill-new">Voucher #{g.tallyVoucherId}</span>;
+    case "pending":
+      return (
+        <span class="pill pill-soft" title="Corporate-action voucher review is pending">
+          CA — pending
+        </span>
+      );
+    case "ready":
+      return <span class="pill pill-new">ready</span>;
+    default:
+      return <span class="pill pill-conflict">needs ledgers</span>;
+  }
 }
 
 function GroupRow({
