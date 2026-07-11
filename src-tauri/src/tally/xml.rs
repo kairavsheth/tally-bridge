@@ -685,7 +685,15 @@ fn local_name(raw: &[u8]) -> String {
 fn attr(e: &quick_xml::events::BytesStart, want: &str) -> Option<String> {
     e.attributes().flatten().find_map(|a| {
         if local_name(a.key.as_ref()) == want {
-            Some(String::from_utf8_lossy(&a.value).trim().to_string())
+            // Attribute values are XML-escaped — Tally emits `&amp;` for "&" in a
+            // stock-item/ledger `NAME` (e.g. "Larsen &amp; Toubro Ltd"). Decode
+            // the entities so the name matches our stored copy (unescaped);
+            // fall back to the raw bytes if decoding somehow fails.
+            let v = a
+                .unescape_value()
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| String::from_utf8_lossy(&a.value).into_owned());
+            Some(v.trim().to_string())
         } else {
             None
         }
@@ -851,11 +859,11 @@ mod tests {
      </LANGUAGENAME.LIST>
      <BATCHALLOCATIONS.LIST>     </BATCHALLOCATIONS.LIST>
     </STOCKITEM>
-    <STOCKITEM NAME="ITC Ltd" RESERVEDNAME="">
+    <STOCKITEM NAME="Larsen &amp; Toubro Ltd" RESERVEDNAME="">
      <HASMFGDATE TYPE="Logical">Yes</HASMFGDATE>
      <LANGUAGENAME.LIST>
       <NAME.LIST TYPE="String">
-       <NAME>ITC Ltd</NAME>
+       <NAME>Larsen &amp; Toubro Ltd</NAME>
       </NAME.LIST>
       <LANGUAGEID TYPE="Number"> 1033</LANGUAGEID>
      </LANGUAGENAME.LIST>
@@ -903,7 +911,9 @@ mod tests {
         // "Gold Bar" has no batches at all; "Zero Held" has one but at zero
         // balance — neither contributes a row. Two rows from ITC Ltd.
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].stock_item, "ITC Ltd");
+        // The `NAME` attribute is XML-escaped (`&amp;`) and must be decoded so
+        // it matches our stored stock-item name "Larsen & Toubro Ltd".
+        assert_eq!(rows[0].stock_item, "Larsen & Toubro Ltd");
         assert_eq!(rows[0].batch, "20230515 Pur");
         assert_eq!(rows[0].godown.as_deref(), Some("NJ India Invest Pvt Ltd"));
         assert_eq!(rows[0].acquired.map(|d| d.to_string()).as_deref(), Some("2023-05-15"));
