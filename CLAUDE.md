@@ -620,7 +620,18 @@ date, `MFDON` = trade date); a **sell** depletes batches **FIFO** by acquisition
 date **then batch name** (undated lots last), drawing from Tally's opening lots
 **and** the batches this push's own earlier buys/bonuses create (same-day buy
 feeds same-day sell; bonus receipts also add to `project_holdings`' projected
-quantity, counted like a buy). The **batch-name tiebreak** matters after a
+quantity, counted like a buy). **A pending demerger/split in the same push
+transforms the pool** (`fifo_allocate` processes units by date, then phase
+receipt→corporate-action→sell): a demerger **consumes the parent's opening
+(Tally) lots and re-creates** the retained parent lot (full qty, reduced cost)
+plus the demerged-company lot (apportioned qty/cost) in a `"{orig} Demerged
+{parent} {YYYYMMDD}"` batch; a split rescales into `"{orig} Split {YYYYMMDD}"` —
+`demerge_lots`/`split_lots` mirror the renderer's math (batch names must stay in
+lockstep). So a sell **after** a same-push corporate action draws from the **new**
+batches Tally will have, not the now-consumed old ones. Only **opening** lots are
+consumed (a `Lot.from_tally` flag) — a buy this push makes before the demerger
+survives it, matching the renderer, which builds each corporate action from the
+raw Tally snapshot. The **batch-name tiebreak** matters after a
 **demerger** or **split**: their new batches all carry the corporate-action date
 as `MFDON`, so `acquired` no longer orders them, but their names keep the
 original acquisition-date prefix — so sorting by name restores

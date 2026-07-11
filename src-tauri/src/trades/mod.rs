@@ -188,6 +188,28 @@ pub fn is_bonus_line(action: &str, corporate_action: Option<&str>) -> bool {
         && corporate_action.map(|c| c.trim().eq_ignore_ascii_case("bonus")).unwrap_or(false)
 }
 
+/// Whether a line is a de-merge corporate action (label varies: "DE-MERGE",
+/// "Demerger", …). Mirrors the renderer's `is_demerger_kind`.
+pub fn is_demerger_line(action: &str, corporate_action: Option<&str>) -> bool {
+    action == "corporateAction" && ca_norm(corporate_action).starts_with("demerg")
+}
+
+/// Whether a line is a stock split / consolidation. Mirrors the renderer's
+/// `is_split_kind`.
+pub fn is_split_line(action: &str, corporate_action: Option<&str>) -> bool {
+    if action != "corporateAction" {
+        return false;
+    }
+    let n = ca_norm(corporate_action);
+    n.starts_with("split") || n.starts_with("consolidat") || n.starts_with("subdiv")
+}
+
+/// A corporate-action label reduced to lowercase alphanumerics for prefix tests.
+fn ca_norm(ca: Option<&str>) -> String {
+    ca.map(|k| k.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase())
+        .unwrap_or_default()
+}
+
 /// Default deductibility of a charge kind: everything is deductible from
 /// capital gains except STT (which is never allowed as a deduction).
 pub fn charge_deductible_default(kind: &str) -> bool {

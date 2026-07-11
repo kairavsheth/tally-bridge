@@ -62,8 +62,8 @@ fn fifo_key(acquired: Option<NaiveDate>) -> NaiveDate {
 }
 
 /// One available lot in the running pool (a Tally opening batch or a batch this
-/// push's own buy creates).
-#[derive(Clone)]
+/// push's own buy / corporate action creates).
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Lot {
     batch: String,
     acquired: Option<NaiveDate>,
@@ -73,6 +73,117 @@ struct Lot {
     /// `OPENINGVALUE`, or a buy's cost-of-acquisition incl. deductible charges);
     /// depleted alongside `qty` so each draw carries its cost share.
     value: i64,
+    /// True for a Tally opening lot, false for one this push creates (a buy,
+    /// bonus, or corporate-action receipt). A demerger/split consumes only the
+    /// opening lots — matching the renderer, which builds each corporate action
+    /// from the raw Tally snapshot — so this push's own buys before it survive.
+    from_tally: bool,
+}
+
+/// Whole-unit largest-remainder split of `total` across `weights`, summing to
+/// `total` exactly (mirrors the renderer's copy in `vouchers::trade`).
+fn largest_remainder(total: i64, weights: &[i64]) -> Vec<i64> {
+    let sum: i64 = weights.iter().sum();
+    if sum <= 0 || total <= 0 {
+        return vec![0; weights.len()];
+    }
+    let mut base: Vec<i64> = weights.iter().map(|w| total * w / sum).collect();
+    let mut assigned: i64 = base.iter().sum();
+    let mut order: Vec<usize> = (0..weights.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse((total * weights[i]) % sum));
+    let mut oi = 0;
+    while assigned < total && !order.is_empty() {
+        base[order[oi % order.len()]] += 1;
+        assigned += 1;
+        oi += 1;
+    }
+    base
+}
+
+/// `round(cost × bps / 10000)`, half-up (mirrors the renderer's `apply_bps`).
+fn apply_bps(cost: i64, bps: i64) -> i64 {
+    (cost * bps + 5000) / 10_000
+}
+
+/// A stock-item name reduced for spacing/case-insensitive comparison.
+fn norm_item(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// The lots a demerger creates from a parent stock's `lots` — the projected
+/// analogue of the demerger voucher's inventory (`vouchers::trade::
+/// build_demerger`), so a sell after a same-push demerger draws from the new
+/// batches the demerger will create, not the parent's now-consumed old ones.
+/// Each parent lot keeps its full quantity at a reduced cost (the retained
+/// portion) and hands the apportioned quantity + cost to the demerged company;
+/// both go into a `"{orig} Demerged {parent} {YYYYMMDD}"` batch dated the
+/// demerge date. **Batch naming must stay in lockstep with the renderer.**
+struct DemergeResult {
+    /// Retained parent lots (parent stock item).
+    retained: Vec<Lot>,
+    /// Demerged-company lots (the demerged stock item).
+    demerged: Vec<Lot>,
+}
+
+fn demerge_lots(
+    lots: &[Lot],
+    parent_item: &str,
+    demerged_qty: i64,
+    bps: i64,
+    date: NaiveDate,
+) -> DemergeResult {
+    let weights: Vec<i64> = lots.iter().map(|l| l.qty).collect();
+    let dem_qtys = largest_remainder(demerged_qty, &weights);
+    let new_batch = |orig: &str| format!("{orig} Demerged {parent_item} {}", date.format("%Y%m%d"));
+    let mut retained = Vec::new();
+    let mut demerged = Vec::new();
+    for (i, l) in lots.iter().enumerate() {
+        let dq = dem_qtys[i];
+        let demerged_cost = if dq > 0 { apply_bps(l.value, bps) } else { 0 };
+        retained.push(Lot {
+            batch: new_batch(&l.batch),
+            acquired: Some(date),
+            godown: l.godown.clone(),
+            qty: l.qty,
+            value: l.value - demerged_cost,
+            from_tally: false,
+        });
+        if dq > 0 {
+            demerged.push(Lot {
+                batch: new_batch(&l.batch),
+                acquired: Some(date),
+                godown: l.godown.clone(),
+                qty: dq,
+                value: demerged_cost,
+                from_tally: false,
+            });
+        }
+    }
+    DemergeResult { retained, demerged }
+}
+
+/// The lots a split creates from a stock's `lots`: each lot's quantity scales by
+/// `to/from` (value unchanged) into a `"{orig} Split {YYYYMMDD}"` batch dated
+/// the split date — the projected analogue of `vouchers::trade::build_split`. A
+/// lot rounding to zero shares yields `None` (the renderer blocks that group).
+/// **Batch naming must stay in lockstep with the renderer.**
+fn split_lots(lots: &[Lot], from: i64, to: i64, date: NaiveDate) -> Option<Vec<Lot>> {
+    let mut out = Vec::with_capacity(lots.len());
+    for l in lots {
+        let new_qty = (l.qty * to + from / 2) / from;
+        if new_qty <= 0 {
+            return None;
+        }
+        out.push(Lot {
+            batch: format!("{} Split {}", l.batch, date.format("%Y%m%d")),
+            acquired: Some(date),
+            godown: l.godown.clone(),
+            qty: new_qty,
+            value: l.value,
+            from_tally: false,
+        });
+    }
+    Some(out)
 }
 
 /// Get-or-create the accumulator row for one (stock item, godown).
@@ -146,127 +257,261 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
                 godown: godown.to_string(),
                 qty: b.qty.max(0),
                 value: b.value.max(0),
+                from_tally: true,
             });
     }
 
-    // A flat, chronologically-ordered work list. Buys (0) sort before sells (1)
-    // on the same date so a same-day purchase is available to a same-day sale.
-    struct Unit<'a> {
-        date: NaiveDate,
-        is_sell: bool,
-        /// Batch-name suffix a receipt creates ("Pur" for a buy, "Bonus" for a
-        /// bonus receipt); unused for a sell.
-        suffix: &'static str,
-        group_id: i64,
-        godown: &'a str,
-        stock_item: &'a str,
-        line_id: i64,
-        qty: i64,
-        /// Cost basis a receipt (buy) creates for its new lot, in paise —
-        /// the trade value plus its deductible charges (folded into cost);
-        /// zero for a bonus receipt and unused for a sell.
-        value: i64,
+    // A flat, chronologically-ordered work list. Within a date, receipts
+    // (buys/bonus, phase 0) come first, then corporate actions (phase 1) that
+    // transform the opening pool, then sells (phase 2) that draw from the
+    // result — so a same-day buy or demerger feeds a same-day sale.
+    enum Unit<'a> {
+        Receipt {
+            date: NaiveDate,
+            group_id: i64,
+            line_id: i64,
+            godown: &'a str,
+            stock_item: &'a str,
+            qty: i64,
+            value: i64,
+            suffix: &'static str,
+        },
+        Sell {
+            date: NaiveDate,
+            group_id: i64,
+            line_id: i64,
+            godown: &'a str,
+            stock_item: &'a str,
+            qty: i64,
+        },
+        Demerge {
+            date: NaiveDate,
+            group_id: i64,
+            parent_item: &'a str,
+            demerged_item: &'a str,
+            demerged_qty: i64,
+            bps: i64,
+        },
+        Split {
+            date: NaiveDate,
+            group_id: i64,
+            item: &'a str,
+            from: i64,
+            to: i64,
+        },
     }
+    impl Unit<'_> {
+        fn sort_key(&self) -> (NaiveDate, u8, i64, i64) {
+            match self {
+                Unit::Receipt { date, group_id, line_id, .. } => (*date, 0, *group_id, *line_id),
+                Unit::Demerge { date, group_id, .. } | Unit::Split { date, group_id, .. } => {
+                    (*date, 1, *group_id, 0)
+                }
+                Unit::Sell { date, group_id, line_id, .. } => (*date, 2, *group_id, *line_id),
+            }
+        }
+    }
+
     let mut units: Vec<Unit> = Vec::new();
     for g in groups {
+        // A demerger / split transforms the whole opening pool (across godowns);
+        // it doesn't need the group's own godown and emits no per-line lot.
+        if is_all(g, crate::trades::is_demerger_line) {
+            if let (Some(parent), Some(bps)) = (
+                g.parent_stock_item.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                g.demerger_cost_bps,
+            ) {
+                let demerged_qty: i64 = g.trades.iter().map(|t| t.quantity).sum();
+                units.push(Unit::Demerge {
+                    date: g.trade_date,
+                    group_id: g.id,
+                    parent_item: parent,
+                    demerged_item: &g.trades[0].stock_item,
+                    demerged_qty,
+                    bps,
+                });
+            }
+            continue;
+        }
+        if is_all(g, crate::trades::is_split_line) {
+            if let (Some(from), Some(to)) = (g.split_ratio_from, g.split_ratio_to) {
+                if from > 0 && to > 0 {
+                    units.push(Unit::Split {
+                        date: g.trade_date,
+                        group_id: g.id,
+                        item: &g.trades[0].stock_item,
+                        from,
+                        to,
+                    });
+                }
+            }
+            continue;
+        }
+
         let Some(godown) = g.godown.as_deref() else { continue };
         // A buy lot's cost basis includes the deductible charges folded into it,
         // so a same-day-buy-fed sell computes its gain against the true cost.
         // A malformed custom split just omits the add-on here (render blocks it).
         let split = crate::trades::charge_split::ChargeSplit::compute(g).ok();
         for t in &g.trades {
-            let (is_sell, suffix) = match t.action.as_str() {
-                "sell" => (true, ""),
-                "buy" => (false, "Pur"),
+            match t.action.as_str() {
+                "sell" => units.push(Unit::Sell {
+                    date: g.trade_date,
+                    group_id: g.id,
+                    line_id: t.id,
+                    godown,
+                    stock_item: &t.stock_item,
+                    qty: t.quantity,
+                }),
+                "buy" => units.push(Unit::Receipt {
+                    date: g.trade_date,
+                    group_id: g.id,
+                    line_id: t.id,
+                    godown,
+                    stock_item: &t.stock_item,
+                    qty: t.quantity,
+                    value: t.amount
+                        + split.as_ref().map(|s| s.line_deductible_total(g, t.id)).unwrap_or(0),
+                    suffix: "Pur",
+                }),
                 // A bonus receipt creates a "{date} Bonus" batch a later sell can
                 // draw from; other corporate actions never reach the renderer.
                 "corporateAction"
                     if crate::trades::is_bonus_line(&t.action, t.corporate_action.as_deref()) =>
                 {
-                    (false, "Bonus")
+                    units.push(Unit::Receipt {
+                        date: g.trade_date,
+                        group_id: g.id,
+                        line_id: t.id,
+                        godown,
+                        stock_item: &t.stock_item,
+                        qty: t.quantity,
+                        value: 0, // bonus receipts are zero-cost
+                        suffix: "Bonus",
+                    });
                 }
-                _ => continue,
-            };
-            let value = if t.action == "buy" {
-                t.amount + split.as_ref().map(|s| s.line_deductible_total(g, t.id)).unwrap_or(0)
-            } else {
-                0 // sells don't create a lot; bonus receipts are zero-cost
-            };
-            units.push(Unit {
-                date: g.trade_date,
-                is_sell,
-                suffix,
-                group_id: g.id,
-                godown,
-                stock_item: &t.stock_item,
-                line_id: t.id,
-                qty: t.quantity,
-                value,
-            });
+                _ => {}
+            }
         }
     }
-    units.sort_by(|a, b| {
-        a.date
-            .cmp(&b.date)
-            .then(a.is_sell.cmp(&b.is_sell))
-            .then(a.group_id.cmp(&b.group_id))
-            .then(a.line_id.cmp(&b.line_id))
-    });
+    units.sort_by_key(|u| u.sort_key());
 
     let mut plan = FifoPlan::default();
     for u in units {
-        let key = (u.stock_item.to_string(), u.godown.to_string());
-        if !u.is_sell {
-            // A buy/bonus receipt creates a new dated batch available to later
-            // sells ("{date} Pur" for a buy, "{date} Bonus" for a bonus).
-            pool.entry(key).or_default().push(Lot {
-                batch: format!("{} {}", u.date.format("%Y%m%d"), u.suffix),
-                acquired: Some(u.date),
-                godown: u.godown.to_string(),
-                qty: u.qty,
-                value: u.value,
-            });
-            continue;
-        }
-
-        let lots = pool.entry(key).or_default();
-        // Oldest acquisition first, then by batch name. After a demerger the new
-        // batches all carry the demerge date as mfdon (so `acquired` no longer
-        // orders them), but their names keep the original acquisition-date prefix
-        // — so the batch-name tiebreak restores original-procurement FIFO order.
-        lots.sort_by(|a, b| fifo_key(a.acquired).cmp(&fifo_key(b.acquired)).then_with(|| a.batch.cmp(&b.batch)));
-        let mut need = u.qty;
-        let mut draws = Vec::new();
-        for lot in lots.iter_mut() {
-            if need == 0 {
-                break;
+        match u {
+            Unit::Receipt { date, godown, stock_item, qty, value, suffix, .. } => {
+                // A buy/bonus receipt creates a new dated batch available to
+                // later sells ("{date} Pur" for a buy, "{date} Bonus" for a bonus).
+                pool.entry((stock_item.to_string(), godown.to_string())).or_default().push(Lot {
+                    batch: format!("{} {}", date.format("%Y%m%d"), suffix),
+                    acquired: Some(date),
+                    godown: godown.to_string(),
+                    qty,
+                    value,
+                    from_tally: false,
+                });
             }
-            if lot.qty <= 0 {
-                continue;
+            Unit::Demerge { date, parent_item, demerged_item, demerged_qty, bps, .. } => {
+                let parent_lots = take_opening_lots(&mut pool, parent_item);
+                if parent_lots.is_empty() {
+                    continue;
+                }
+                let res = demerge_lots(&parent_lots, parent_item, demerged_qty, bps, date);
+                for l in res.retained {
+                    pool.entry((parent_item.to_string(), l.godown.clone())).or_default().push(l);
+                }
+                for l in res.demerged {
+                    pool.entry((demerged_item.to_string(), l.godown.clone())).or_default().push(l);
+                }
             }
-            let take = lot.qty.min(need);
-            // Apportion the lot's remaining cost basis by quantity; the last
-            // draw of a lot takes whatever cost is left so a lot's cost is
-            // consumed exactly (no rounding drift).
-            let cost = if take == lot.qty { lot.value } else { lot.value * take / lot.qty };
-            lot.qty -= take;
-            lot.value -= cost;
-            need -= take;
-            draws.push(BatchDraw {
-                batch: lot.batch.clone(),
-                mfdon: lot.acquired,
-                godown: lot.godown.clone(),
-                qty: take,
-                cost,
-            });
+            Unit::Split { date, item, from, to, .. } => {
+                let lots = take_opening_lots(&mut pool, item);
+                if lots.is_empty() {
+                    continue;
+                }
+                // A lot that rounds to zero blocks the group in the renderer; the
+                // pool is left without those lots (a later sell is then short).
+                if let Some(new_lots) = split_lots(&lots, from, to, date) {
+                    for l in new_lots {
+                        pool.entry((item.to_string(), l.godown.clone())).or_default().push(l);
+                    }
+                }
+            }
+            Unit::Sell { group_id, line_id, godown, stock_item, qty, .. } => {
+                let lots = pool.entry((stock_item.to_string(), godown.to_string())).or_default();
+                // Oldest acquisition first, then by batch name. After a demerger
+                // the new batches all carry the demerge date as mfdon (so
+                // `acquired` no longer orders them), but their names keep the
+                // original acquisition-date prefix — so the batch-name tiebreak
+                // restores original-procurement FIFO order.
+                lots.sort_by(|a, b| {
+                    fifo_key(a.acquired).cmp(&fifo_key(b.acquired)).then_with(|| a.batch.cmp(&b.batch))
+                });
+                let mut need = qty;
+                let mut draws = Vec::new();
+                for lot in lots.iter_mut() {
+                    if need == 0 {
+                        break;
+                    }
+                    if lot.qty <= 0 {
+                        continue;
+                    }
+                    let take = lot.qty.min(need);
+                    // Apportion the lot's remaining cost basis by quantity; the
+                    // last draw of a lot takes whatever cost is left so a lot's
+                    // cost is consumed exactly (no rounding drift).
+                    let cost = if take == lot.qty { lot.value } else { lot.value * take / lot.qty };
+                    lot.qty -= take;
+                    lot.value -= cost;
+                    need -= take;
+                    draws.push(BatchDraw {
+                        batch: lot.batch.clone(),
+                        mfdon: lot.acquired,
+                        godown: lot.godown.clone(),
+                        qty: take,
+                        cost,
+                    });
+                }
+                if need > 0 {
+                    plan.short_groups.insert(group_id);
+                }
+                plan.draws.insert((group_id, line_id), draws);
+            }
         }
-        if need > 0 {
-            plan.short_groups.insert(u.group_id);
-        }
-        plan.draws.insert((u.group_id, u.line_id), draws);
     }
 
     plan
+}
+
+/// Whether every trade line of a group satisfies `pred` (and the group is
+/// non-empty) — used to detect a whole-group corporate action.
+fn is_all(g: &TradeGroupRow, pred: fn(&str, Option<&str>) -> bool) -> bool {
+    !g.trades.is_empty()
+        && g.trades.iter().all(|t| pred(&t.action, t.corporate_action.as_deref()))
+}
+
+/// Drain a stock's **opening** (Tally) lots from the pool (across all godowns),
+/// leaving this push's own created lots in place. Returns the drained lots; a
+/// demerger/split consumes only these, matching the renderer.
+fn take_opening_lots(pool: &mut HashMap<(String, String), Vec<Lot>>, item: &str) -> Vec<Lot> {
+    let want = norm_item(item);
+    let keys: Vec<(String, String)> =
+        pool.keys().filter(|(it, _)| norm_item(it) == want).cloned().collect();
+    let mut taken = Vec::new();
+    for k in keys {
+        if let Some(v) = pool.get_mut(&k) {
+            let mut keep = Vec::with_capacity(v.len());
+            for l in v.drain(..) {
+                if l.from_tally && l.qty > 0 {
+                    taken.push(l);
+                } else {
+                    keep.push(l);
+                }
+            }
+            *v = keep;
+        }
+    }
+    taken
 }
 
 #[cfg(test)]
@@ -287,9 +532,13 @@ mod tests {
     }
 
     fn bonus_line(id: i64, item: &str, qty: i64) -> TradeLine {
+        ca_line(id, item, qty, "BONUS")
+    }
+
+    fn ca_line(id: i64, item: &str, qty: i64, ca: &str) -> TradeLine {
         TradeLine {
             action: "corporateAction".into(),
-            corporate_action: Some("BONUS".into()),
+            corporate_action: Some(ca.into()),
             ..line(id, item, "buy", qty)
         }
     }
@@ -441,6 +690,72 @@ mod tests {
         assert_eq!(draws.len(), 2);
         assert_eq!((draws[0].batch.as_str(), draws[0].qty), ("20100812 Demerged ITC 20250113", 5));
         assert_eq!((draws[1].batch.as_str(), draws[1].qty), ("20200710 Demerged ITC 20250113", 7));
+    }
+
+    #[test]
+    fn a_sell_after_a_demerger_draws_from_the_new_batches() {
+        // ITC opening lot of 100; a demerger (moving 50 to "Demerged Co") on
+        // 2025-01-13 consumes it and re-creates a retained ITC lot in a new
+        // batch. A later sell of ITC must draw from that batch, not the
+        // now-consumed "20200101 Pur".
+        let tally = vec![bal("ITC", "NJ", "20200101 Pur", Some("2020-01-01"), 100)];
+        let mut dem = group(1, "2025-01-13", Some("NJ"), vec![ca_line(1, "Demerged Co", 50, "DE-MERGE")]);
+        dem.parent_stock_item = Some("ITC".into());
+        dem.demerger_cost_bps = Some(1000);
+        let sell = group(2, "2025-06-01", Some("NJ"), vec![line(2, "ITC", "sell", 30)]);
+
+        let plan = fifo_allocate(&tally, &[dem.clone(), sell]);
+        assert!(!plan.is_short(2));
+        let draws = plan.line_draws(2, 2);
+        assert_eq!(draws.len(), 1);
+        assert_eq!(draws[0].batch, "20200101 Pur Demerged ITC 20250113");
+        assert_eq!(draws[0].qty, 30);
+        // It must NOT touch the pre-demerger batch (Tally has consumed it).
+        assert!(draws.iter().all(|d| d.batch != "20200101 Pur"));
+
+        // And a sell of the demerged company draws from its new lot.
+        let sell2 = group(3, "2025-06-01", Some("NJ"), vec![line(3, "Demerged Co", "sell", 50)]);
+        let plan2 = fifo_allocate(&tally, &[dem, sell2]);
+        assert!(!plan2.is_short(3));
+        let d2 = plan2.line_draws(3, 3);
+        assert_eq!(d2.iter().map(|d| d.qty).sum::<i64>(), 50);
+        assert_eq!(d2[0].batch, "20200101 Pur Demerged ITC 20250113");
+    }
+
+    #[test]
+    fn a_sell_after_a_split_draws_from_the_scaled_batch() {
+        // A 1:5 split of 20 units → 100 in a "…Split…" batch; a later 60-unit
+        // sell draws from it (the un-split 20 would have been short).
+        let tally = vec![bal("XYZ", "NJ", "20210101 Pur", Some("2021-01-01"), 20)];
+        let mut spl = group(1, "2025-02-01", Some("NJ"), vec![ca_line(1, "XYZ", 20, "SPLIT")]);
+        spl.split_ratio_from = Some(1);
+        spl.split_ratio_to = Some(5);
+        let sell = group(2, "2025-06-01", Some("NJ"), vec![line(2, "XYZ", "sell", 60)]);
+
+        let plan = fifo_allocate(&tally, &[spl, sell]);
+        assert!(!plan.is_short(2));
+        let draws = plan.line_draws(2, 2);
+        assert_eq!(draws[0].batch, "20210101 Pur Split 20250201");
+        assert_eq!(draws.iter().map(|d| d.qty).sum::<i64>(), 60);
+    }
+
+    #[test]
+    fn a_same_push_buy_survives_a_later_demerger() {
+        // The demerger consumes only the opening (Tally) lot; a buy this push
+        // makes before it (which the demerger voucher, built from raw Tally,
+        // doesn't touch) stays available. 100 retained + 10 bought = 110.
+        let tally = vec![bal("ITC", "NJ", "20200101 Pur", Some("2020-01-01"), 100)];
+        let buy = group(1, "2024-12-01", Some("NJ"), vec![line(1, "ITC", "buy", 10)]);
+        let mut dem = group(2, "2025-01-13", Some("NJ"), vec![ca_line(2, "Demerged Co", 50, "DE-MERGE")]);
+        dem.parent_stock_item = Some("ITC".into());
+        dem.demerger_cost_bps = Some(1000);
+        let sell = group(3, "2025-06-01", Some("NJ"), vec![line(3, "ITC", "sell", 110)]);
+
+        let plan = fifo_allocate(&tally, &[buy, dem, sell]);
+        assert!(!plan.is_short(3));
+        let batches: Vec<&str> = plan.line_draws(3, 3).iter().map(|d| d.batch.as_str()).collect();
+        assert!(batches.contains(&"20241201 Pur"), "the buy lot survives: {batches:?}");
+        assert!(batches.contains(&"20200101 Pur Demerged ITC 20250113"), "retained lot: {batches:?}");
     }
 
     #[test]
