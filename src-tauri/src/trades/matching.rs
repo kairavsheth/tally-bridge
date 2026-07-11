@@ -105,6 +105,22 @@ pub fn suggest_etf_ledger(ledgers: &[TallyLedger]) -> Option<&TallyLedger> {
     suggest_inventory_ledger(ledgers, "etf")
 }
 
+/// The short-term capital-gains income ledger (name contains "STCG", e.g.
+/// "STCG on Sale of Shares / MF").
+pub fn suggest_stcg_ledger(ledgers: &[TallyLedger]) -> Option<&TallyLedger> {
+    suggest_gain_ledger(ledgers, "stcg")
+}
+
+/// The long-term capital-gains income ledger (name contains "LTCG").
+pub fn suggest_ltcg_ledger(ledgers: &[TallyLedger]) -> Option<&TallyLedger> {
+    suggest_gain_ledger(ledgers, "ltcg")
+}
+
+/// A capital-gains income ledger whose name contains the `stcg`/`ltcg` word.
+fn suggest_gain_ledger<'a>(ledgers: &'a [TallyLedger], needle: &str) -> Option<&'a TallyLedger> {
+    ledgers.iter().find(|l| contains_word(&norm(&l.name), needle))
+}
+
 /// The investor's capital ledger ("Cap - <investor>"), which carries a bonus
 /// voucher's self-cancelling 1-paise balancing entry. A capital ("cap"/
 /// "capital") ledger naming every word of the investor; the closest match

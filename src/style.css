@@ -2618,6 +2618,29 @@ button.txn-ref {
   width: 100%;
   box-sizing: border-box;
 }
+.trade-subtable input[type="checkbox"] {
+  width: auto;
+}
+.trade-subtable select {
+  width: 100%;
+  box-sizing: border-box;
+}
+/* Custom per-scrip charge split: a wrapped row of small labelled inputs. */
+.custom-split {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 2px;
+}
+.custom-split-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.custom-split-item input {
+  width: 90px;
+}
 .trade-detail-foot {
   display: flex;
   align-items: center;

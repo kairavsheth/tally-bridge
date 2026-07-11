@@ -249,9 +249,13 @@ fn finish_contract(c: Contract, out: &mut ParsedTradeFile) {
         if charges::is_total_label(name) || paise == 0 {
             continue;
         }
+        let kind = charges::charge_kind(name).to_string();
         group_charges.push(TradeCharge {
+            deductible: crate::trades::charge_deductible_default(&kind),
+            split_method: crate::trades::charge_split_default(&kind).into(),
+            split_custom: None,
             id: 0,
-            kind: charges::charge_kind(name).into(),
+            kind,
             name: name.clone(),
             // Keep the printed sign: a charge is usually a positive cost, but
             // a rounding/rebate line can be a negative credit — not always a

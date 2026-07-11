@@ -28,6 +28,10 @@ pub struct BatchDraw {
     pub mfdon: Option<NaiveDate>,
     pub godown: String,
     pub qty: i64,
+    /// Acquisition cost of the drawn quantity in paise (the batch's stored
+    /// cost basis, apportioned by quantity) — the cost side of the capital-gains
+    /// calculation. Zero for a zero-cost (bonus/gift) lot.
+    pub cost: i64,
 }
 
 /// FIFO allocations for the sell lines of one company's pending groups, plus
@@ -65,6 +69,10 @@ struct Lot {
     acquired: Option<NaiveDate>,
     godown: String,
     qty: i64,
+    /// Remaining acquisition cost basis of the lot in paise (Tally's
+    /// `OPENINGVALUE`, or a buy's cost-of-acquisition incl. deductible charges);
+    /// depleted alongside `qty` so each draw carries its cost share.
+    value: i64,
 }
 
 /// Get-or-create the accumulator row for one (stock item, godown).
@@ -137,6 +145,7 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
                 acquired: b.acquired,
                 godown: godown.to_string(),
                 qty: b.qty.max(0),
+                value: b.value.max(0),
             });
     }
 
@@ -153,10 +162,18 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
         stock_item: &'a str,
         line_id: i64,
         qty: i64,
+        /// Cost basis a receipt (buy) creates for its new lot, in paise —
+        /// the trade value plus its deductible charges (folded into cost);
+        /// zero for a bonus receipt and unused for a sell.
+        value: i64,
     }
     let mut units: Vec<Unit> = Vec::new();
     for g in groups {
         let Some(godown) = g.godown.as_deref() else { continue };
+        // A buy lot's cost basis includes the deductible charges folded into it,
+        // so a same-day-buy-fed sell computes its gain against the true cost.
+        // A malformed custom split just omits the add-on here (render blocks it).
+        let split = crate::trades::charge_split::ChargeSplit::compute(g).ok();
         for t in &g.trades {
             let (is_sell, suffix) = match t.action.as_str() {
                 "sell" => (true, ""),
@@ -170,6 +187,11 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
                 }
                 _ => continue,
             };
+            let value = if t.action == "buy" {
+                t.amount + split.as_ref().map(|s| s.line_deductible_total(g, t.id)).unwrap_or(0)
+            } else {
+                0 // sells don't create a lot; bonus receipts are zero-cost
+            };
             units.push(Unit {
                 date: g.trade_date,
                 is_sell,
@@ -179,6 +201,7 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
                 stock_item: &t.stock_item,
                 line_id: t.id,
                 qty: t.quantity,
+                value,
             });
         }
     }
@@ -201,6 +224,7 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
                 acquired: Some(u.date),
                 godown: u.godown.to_string(),
                 qty: u.qty,
+                value: u.value,
             });
             continue;
         }
@@ -221,13 +245,19 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
                 continue;
             }
             let take = lot.qty.min(need);
+            // Apportion the lot's remaining cost basis by quantity; the last
+            // draw of a lot takes whatever cost is left so a lot's cost is
+            // consumed exactly (no rounding drift).
+            let cost = if take == lot.qty { lot.value } else { lot.value * take / lot.qty };
             lot.qty -= take;
+            lot.value -= cost;
             need -= take;
             draws.push(BatchDraw {
                 batch: lot.batch.clone(),
                 mfdon: lot.acquired,
                 godown: lot.godown.clone(),
                 qty: take,
+                cost,
             });
         }
         if need > 0 {
@@ -308,6 +338,10 @@ mod tests {
             right_issue_rate: None,
             suspense_ledger_guid: None,
             suspense_ledger_name: None,
+            stcg_ledger_guid: None,
+            stcg_ledger_name: None,
+            ltcg_ledger_guid: None,
+            ltcg_ledger_name: None,
             godown: godown.map(Into::into),
             net_obligation: None,
             narration: None,

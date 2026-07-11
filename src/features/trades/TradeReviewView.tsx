@@ -17,6 +17,7 @@ import {
   chargesTotal,
   formatRate,
   formatRupees,
+  hasSell,
   isBonusGroup,
   isDemergerGroup,
   isRightIssueGroup,
@@ -56,10 +57,17 @@ interface Draft {
   /** Rights-issue subscription rate in rupees, as typed (e.g. "150"). */
   rightIssueRate: string;
   suspenseLedgerGuid: string;
+  /** Capital-gains income ledgers (sell groups). */
+  stcgLedgerGuid: string;
+  ltcgLedgerGuid: string;
   godown: string;
   narration: string;
   stockItems: Record<number, string>; // line id -> stock item
   chargeLedgers: Record<number, string>; // charge id -> ledger guid
+  chargeDeductible: Record<number, boolean>; // charge id -> deductible
+  chargeSplit: Record<number, string>; // charge id -> split method
+  // charge id -> (line id -> its share in rupees, as typed) for a custom split.
+  chargeCustom: Record<number, Record<number, string>>;
 }
 
 function draftFrom(g: TradeGroupRow): Draft {
@@ -77,11 +85,36 @@ function draftFrom(g: TradeGroupRow): Draft {
         : "",
     rightIssueRate: g.rightIssueRate != null ? String(g.rightIssueRate / 10000) : "",
     suspenseLedgerGuid: g.suspenseLedgerGuid ?? "",
+    stcgLedgerGuid: g.stcgLedgerGuid ?? "",
+    ltcgLedgerGuid: g.ltcgLedgerGuid ?? "",
     godown: g.godown ?? "",
     narration: g.narration ?? "",
     stockItems: Object.fromEntries(g.trades.map((t) => [t.id, t.stockItem])),
     chargeLedgers: Object.fromEntries(g.charges.map((c) => [c.id, c.ledgerGuid ?? ""])),
+    chargeDeductible: Object.fromEntries(g.charges.map((c) => [c.id, c.deductible])),
+    chargeSplit: Object.fromEntries(g.charges.map((c) => [c.id, c.splitMethod])),
+    chargeCustom: Object.fromEntries(
+      g.charges.map((c) => {
+        const parsed: Record<string, number> = c.splitCustom ? safeParse(c.splitCustom) : {};
+        return [
+          c.id,
+          Object.fromEntries(
+            g.trades.map((t) => [t.id, parsed[t.id] != null ? String(parsed[t.id] / 100) : ""])
+          ),
+        ];
+      })
+    ),
   };
+}
+
+/** Parse a JSON object of `{lineId: paise}`, tolerating a bad value. */
+function safeParse(s: string): Record<string, number> {
+  try {
+    const v = JSON.parse(s);
+    return v && typeof v === "object" ? v : {};
+  } catch {
+    return {};
+  }
 }
 
 /** Parse a split ratio typed as "old:new" (or "old/new") into positive
@@ -284,14 +317,36 @@ export function TradeReviewView() {
         suspenseLedgerName: draft.suspenseLedgerGuid
           ? named(draft.suspenseLedgerGuid, g.suspenseLedgerGuid, g.suspenseLedgerName)
           : null,
+        stcgLedgerGuid: draft.stcgLedgerGuid || null,
+        stcgLedgerName: draft.stcgLedgerGuid
+          ? named(draft.stcgLedgerGuid, g.stcgLedgerGuid, g.stcgLedgerName)
+          : null,
+        ltcgLedgerGuid: draft.ltcgLedgerGuid || null,
+        ltcgLedgerName: draft.ltcgLedgerGuid
+          ? named(draft.ltcgLedgerGuid, g.ltcgLedgerGuid, g.ltcgLedgerName)
+          : null,
         godown: draft.godown.trim() || null,
         narration: draft.narration.trim() || null,
         charges: g.charges.map((c) => {
           const guid = draft.chargeLedgers[c.id] ?? "";
+          const method = draft.chargeSplit[c.id] ?? c.splitMethod;
+          // Serialize a custom split to JSON of `{lineId: paise}`; only the
+          // custom method carries one.
+          let splitCustom: string | null = null;
+          if (method === "custom") {
+            const entries = g.trades
+              .map((t) => [t.id, draft.chargeCustom[c.id]?.[t.id] ?? ""] as const)
+              .filter(([, v]) => v.trim() !== "")
+              .map(([id, v]) => [id, Math.round(parseFloat(v) * 100)] as const);
+            splitCustom = JSON.stringify(Object.fromEntries(entries));
+          }
           return {
             id: c.id,
             ledgerGuid: guid || null,
             ledgerName: guid ? named(guid, c.ledgerGuid, c.ledgerName) : null,
+            deductible: draft.chargeDeductible[c.id] ?? c.deductible,
+            splitMethod: method as "evenly" | "proportional" | "custom",
+            splitCustom,
           };
         }),
         lines: g.trades.map((t) => ({
@@ -412,6 +467,8 @@ export function TradeReviewView() {
                           etfLedgerGuid: "",
                           capitalLedgerGuid: "",
                           suspenseLedgerGuid: "",
+                          stcgLedgerGuid: "",
+                          ltcgLedgerGuid: "",
                           parentStockItem: "",
                           godown: "",
                           chargeLedgers: {},
@@ -511,6 +568,9 @@ function GroupRow({
   const demerger = isDemergerGroup(g);
   const split = isSplitGroup(g);
   const rightIssue = isRightIssueGroup(g);
+  // A plain sell books a separate capital-gains voucher (capital + STCG + LTCG
+  // ledgers), and its charges carry the deductible/split controls.
+  const sell = hasSell(g) && !bonus && !demerger && !split && !rightIssue;
   // A required slot still empty (only worth flagging on an editable group).
   const pending = (empty: boolean, required = true) =>
     !readOnly && required && empty ? " pending" : "";
@@ -599,10 +659,10 @@ function GroupRow({
                     emptyText="No ledgers cached — refresh"
                   />
                 </div>
-                {bonus && (
+                {(bonus || sell) && (
                   <div class={`field${pending(!draft.capitalLedgerGuid)}`}>
                     <label>
-                      Capital ledger (bonus balancing entry)
+                      Capital ledger ({bonus ? "bonus balancing entry" : "capital-gains adjustment"})
                       <span class="req"> · required</span>
                     </label>
                     <RefreshableCombobox
@@ -615,6 +675,40 @@ function GroupRow({
                       emptyText="No ledgers cached — refresh"
                     />
                   </div>
+                )}
+                {sell && (
+                  <>
+                    <div class={`field${pending(!draft.stcgLedgerGuid)}`}>
+                      <label>
+                        Short-term capital-gains ledger
+                        <span class="req"> · required</span>
+                      </label>
+                      <RefreshableCombobox
+                        options={ledgerOptions}
+                        value={draft.stcgLedgerGuid}
+                        onChange={(v) => onDraft({ stcgLedgerGuid: v })}
+                        onRefresh={onRefreshLedgers}
+                        placeholder={draft.company ? "Type to filter ledgers…" : "Pick a company first"}
+                        disabled={readOnly || !draft.company}
+                        emptyText="No ledgers cached — refresh"
+                      />
+                    </div>
+                    <div class={`field${pending(!draft.ltcgLedgerGuid)}`}>
+                      <label>
+                        Long-term capital-gains ledger
+                        <span class="req"> · required</span>
+                      </label>
+                      <RefreshableCombobox
+                        options={ledgerOptions}
+                        value={draft.ltcgLedgerGuid}
+                        onChange={(v) => onDraft({ ltcgLedgerGuid: v })}
+                        onRefresh={onRefreshLedgers}
+                        placeholder={draft.company ? "Type to filter ledgers…" : "Pick a company first"}
+                        disabled={readOnly || !draft.company}
+                        emptyText="No ledgers cached — refresh"
+                      />
+                    </div>
+                  </>
                 )}
                 {demerger && (
                   <>
@@ -775,33 +869,109 @@ function GroupRow({
                     <tr>
                       <th>Charge</th>
                       <th class="num">Amount</th>
+                      <th title="Deductible from capital gains (all but STT by default)">Deduct.</th>
+                      {g.trades.length > 1 && <th>Split across scrips</th>}
                       <th>Expense ledger</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {g.charges.map((c) => (
-                      <tr key={c.id} class={pending(!(draft.chargeLedgers[c.id] ?? "")).trim()}>
-                        <td title={c.kind}>{c.name}</td>
-                        <td class="num">{formatRupees(c.amount)}</td>
-                        <td>
-                          <RefreshableCombobox
-                            options={ledgerOptions}
-                            value={draft.chargeLedgers[c.id] ?? ""}
-                            onChange={(v) =>
-                              onDraft({
-                                chargeLedgers: { ...draft.chargeLedgers, [c.id]: v },
-                              })
-                            }
-                            onRefresh={onRefreshLedgers}
-                            placeholder={
-                              draft.company ? "Expense ledger for this charge…" : "Pick a company first"
-                            }
-                            disabled={readOnly || !draft.company}
-                            emptyText="No ledgers cached — refresh"
-                          />
-                        </td>
-                      </tr>
-                    ))}
+                    {g.charges.map((c) => {
+                      const method = draft.chargeSplit[c.id] ?? c.splitMethod;
+                      const deductible = draft.chargeDeductible[c.id] ?? c.deductible;
+                      const multi = g.trades.length > 1;
+                      return (
+                        <>
+                          <tr key={c.id} class={pending(!(draft.chargeLedgers[c.id] ?? "")).trim()}>
+                            <td title={c.kind}>{c.name}</td>
+                            <td class="num">{formatRupees(c.amount)}</td>
+                            <td>
+                              <input
+                                type="checkbox"
+                                checked={deductible}
+                                disabled={readOnly}
+                                title="Deductible from capital gains"
+                                onChange={(e) =>
+                                  onDraft({
+                                    chargeDeductible: {
+                                      ...draft.chargeDeductible,
+                                      [c.id]: (e.target as HTMLInputElement).checked,
+                                    },
+                                  })
+                                }
+                              />
+                            </td>
+                            {multi && (
+                              <td>
+                                <select
+                                  value={method}
+                                  disabled={readOnly}
+                                  onChange={(e) =>
+                                    onDraft({
+                                      chargeSplit: {
+                                        ...draft.chargeSplit,
+                                        [c.id]: (e.target as HTMLSelectElement).value,
+                                      },
+                                    })
+                                  }
+                                >
+                                  <option value="evenly">Evenly</option>
+                                  <option value="proportional">By value</option>
+                                  <option value="custom">Custom…</option>
+                                </select>
+                              </td>
+                            )}
+                            <td>
+                              <RefreshableCombobox
+                                options={ledgerOptions}
+                                value={draft.chargeLedgers[c.id] ?? ""}
+                                onChange={(v) =>
+                                  onDraft({
+                                    chargeLedgers: { ...draft.chargeLedgers, [c.id]: v },
+                                  })
+                                }
+                                onRefresh={onRefreshLedgers}
+                                placeholder={
+                                  draft.company ? "Expense ledger for this charge…" : "Pick a company first"
+                                }
+                                disabled={readOnly || !draft.company}
+                                emptyText="No ledgers cached — refresh"
+                              />
+                            </td>
+                          </tr>
+                          {multi && method === "custom" && (
+                            <tr class="trade-custom-split">
+                              <td colSpan={5}>
+                                <div class="custom-split">
+                                  <span class="muted">Amount per scrip (₹, must sum to the charge):</span>
+                                  {g.trades.map((t) => (
+                                    <label key={t.id} class="custom-split-item">
+                                      <span>{t.symbol}</span>
+                                      <input
+                                        type="number"
+                                        step="0.01"
+                                        value={draft.chargeCustom[c.id]?.[t.id] ?? ""}
+                                        disabled={readOnly}
+                                        onInput={(e) =>
+                                          onDraft({
+                                            chargeCustom: {
+                                              ...draft.chargeCustom,
+                                              [c.id]: {
+                                                ...(draft.chargeCustom[c.id] ?? {}),
+                                                [t.id]: (e.target as HTMLInputElement).value,
+                                              },
+                                            },
+                                          })
+                                        }
+                                      />
+                                    </label>
+                                  ))}
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </>
+                      );
+                    })}
                   </tbody>
                 </table>
               )}

@@ -83,6 +83,7 @@ function VoucherPreviewCard({ v }: { v: TradeVoucherPreview }) {
       <div class="push-voucher-head">
         <strong>{v.investor}</strong> · {formatDate(v.date)}
         {v.contractNo && <span class="acct-tail"> · {v.contractNo}</span>}
+        {v.capitalGains && <span class="pill pill-soft"> capital gains</span>}
       </div>
       {v.blocked ? (
         <div class="push-blocked">⚠ {v.blockReason ?? "blocked"}</div>
@@ -274,7 +275,7 @@ export function TradeVouchersView() {
             ) : (
               <div class="push-vouchers">
                 {c.vouchers.map((v) => (
-                  <VoucherPreviewCard key={v.groupId} v={v} />
+                  <VoucherPreviewCard key={`${v.groupId}-${v.capitalGains ? "cg" : "t"}`} v={v} />
                 ))}
               </div>
             )}

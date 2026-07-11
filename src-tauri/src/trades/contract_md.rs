@@ -708,9 +708,13 @@ fn parse_charges_table(
             continue;
         }
         if val != 0 {
+            let kind = charges::charge_kind(&label).to_string();
             out.push(TradeCharge {
+                deductible: crate::trades::charge_deductible_default(&kind),
+                split_method: crate::trades::charge_split_default(&kind).into(),
+                split_custom: None,
                 id: 0,
-                kind: charges::charge_kind(&label).into(),
+                kind,
                 name: label,
                 // `val` is DR/CR-signed (DR negative, CR positive); a charge
                 // is a *cost*, so DR (an amount taken from the client) is a

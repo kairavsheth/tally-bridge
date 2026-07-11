@@ -24,6 +24,7 @@
 //! Pure parsing lives here — DB lookups (idempotency conflicts, ledger
 //! matching) are wired in `commands::trades`.
 
+pub mod charge_split;
 pub mod charges;
 pub mod contract_md;
 mod contract_sheet;
@@ -185,6 +186,22 @@ fn norm_key_part(s: &str) -> String {
 pub fn is_bonus_line(action: &str, corporate_action: Option<&str>) -> bool {
     action == "corporateAction"
         && corporate_action.map(|c| c.trim().eq_ignore_ascii_case("bonus")).unwrap_or(false)
+}
+
+/// Default deductibility of a charge kind: everything is deductible from
+/// capital gains except STT (which is never allowed as a deduction).
+pub fn charge_deductible_default(kind: &str) -> bool {
+    kind != "stt"
+}
+
+/// Default split method for a charge across a group's scrips: brokerage splits
+/// **evenly** per scrip, every other charge **proportionally** by trade value.
+pub fn charge_split_default(kind: &str) -> &'static str {
+    if kind == "brokerage" {
+        "evenly"
+    } else {
+        "proportional"
+    }
 }
 
 /// Fill each line's `dedupe_key` for a group under the given broker slug.

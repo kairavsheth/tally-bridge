@@ -44,7 +44,15 @@ struct Inv {
     stock_item: String,
     rate: i64,
     qty: i64,
+    /// The base value (rate × qty), signed (negative = a buy debit).
     amount: i64,
+    /// Additional cost of acquisition folded into the stock item on a buy — the
+    /// deductible charges allocated to this line, signed (negative = a debit).
+    /// Zero on a sell.
+    addl_amount: i64,
+    /// The deductible charges making up `addl_amount`, as `(ledger, signed
+    /// paise)` — rendered as the batch's `ADDITIONALDETAILS.LIST`.
+    addl_details: Vec<(String, i64)>,
     batches: Vec<Batch>,
 }
 
@@ -111,6 +119,11 @@ fn build_entries(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Vec<Entry>> {
 
     let batch_name = format!("{} Pur", group.trade_date.format("%Y%m%d"));
 
+    // Charges are split across the group's scrips: on a buy each scrip's
+    // deductible share folds into its cost of acquisition; on a sell it stays
+    // expensed (and reduces the gain in the separate CG voucher).
+    let split = crate::trades::charge_split::ChargeSplit::compute(group)?;
+
     // Each trade line books its inventory under the Shares ledger (equity) or
     // the ETF ledger (mutual-fund units), routed by its ISIN — so one voucher
     // can carry both when a note mixes them. Buckets keep first-seen ledger
@@ -136,12 +149,23 @@ fn build_entries(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Vec<Entry>> {
         match t.action.as_str() {
             "buy" => {
                 let amt = value_paise(t.quantity, t.rate);
+                // Deductible charges allocated to this scrip become additional
+                // cost of acquisition (Tally ADDLAMOUNT + ADDITIONALDETAILS).
+                let addl = split.line_deductible_total(group, t.id);
+                let details: Vec<(String, i64)> = split
+                    .line_deductible_details(group, t.id)
+                    .into_iter()
+                    .map(|(ledger, a)| (ledger, -a)) // a debit adds to cost
+                    .collect();
                 b.buy_total += amt;
+                b.buy_addl += addl;
                 b.buys.push(Inv {
                     stock_item: t.stock_item.clone(),
                     rate: t.rate,
                     qty: t.quantity,
-                    amount: -amt, // inventory debited on a buy
+                    amount: -amt, // inventory debited on a buy (base value)
+                    addl_amount: -addl,
+                    addl_details: details,
                     batches: vec![Batch {
                         name: batch_name.clone(),
                         mfdon: Some(group.trade_date),
@@ -173,6 +197,8 @@ fn build_entries(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Vec<Entry>> {
                     rate: t.rate,
                     qty: t.quantity,
                     amount: line_amt, // inventory credited on a sell
+                    addl_amount: 0,
+                    addl_details: Vec::new(),
                     batches,
                 });
             }
@@ -183,8 +209,9 @@ fn build_entries(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Vec<Entry>> {
     let buy_total: i64 = buckets.iter().map(|b| b.buy_total).sum();
     let sell_total: i64 = buckets.iter().map(|b| b.sell_total).sum();
     let charge_total: i64 = group.charges.iter().map(|c| c.amount).sum();
-    // Balances the voucher: positive = payable to the broker (credit). This is
-    // ledger-agnostic, so splitting inventory across Shares/ETF keeps it zero.
+    // Balances the voucher: positive = payable to the broker (credit). Every
+    // charge is still owed to the broker (deductible ones just move into stock
+    // cost rather than an expense), so this is unchanged and ledger-agnostic.
     let broker_amount = buy_total + charge_total - sell_total;
 
     let mut entries = Vec::new();
@@ -196,9 +223,11 @@ fn build_entries(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Vec<Entry>> {
     });
     for b in buckets {
         if !b.buys.is_empty() {
+            // The Shares/ETF debit carries the base value plus the deductible
+            // charges folded into cost.
             entries.push(Entry {
                 ledger: b.ledger.clone(),
-                amount: -b.buy_total,
+                amount: -(b.buy_total + b.buy_addl),
                 is_party: false,
                 inventory: b.buys,
             });
@@ -212,10 +241,17 @@ fn build_entries(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Vec<Entry>> {
             });
         }
     }
-    for c in &group.charges {
+    // Charge ledger lines: a non-deductible charge (STT) is expensed whole; a
+    // deductible charge's buy portion is already folded into stock cost, so only
+    // its *sell* portion remains as an expense line.
+    for (i, c) in group.charges.iter().enumerate() {
+        let expense = if c.deductible { split.charge_sell_share(group, i) } else { c.amount };
+        if expense == 0 {
+            continue;
+        }
         entries.push(Entry {
             ledger: c.ledger_name.clone().unwrap_or_default(),
-            amount: -c.amount,
+            amount: -expense,
             is_party: false,
             inventory: Vec::new(),
         });
@@ -227,14 +263,24 @@ fn build_entries(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Vec<Entry>> {
 struct Bucket {
     ledger: String,
     buys: Vec<Inv>,
+    /// Σ base buy value (rate × qty), excluding folded-in charges.
     buy_total: i64,
+    /// Σ deductible charges folded into buy costs under this ledger.
+    buy_addl: i64,
     sells: Vec<Inv>,
     sell_total: i64,
 }
 
 impl Bucket {
     fn new(ledger: &str) -> Self {
-        Bucket { ledger: ledger.to_string(), buys: Vec::new(), buy_total: 0, sells: Vec::new(), sell_total: 0 }
+        Bucket {
+            ledger: ledger.to_string(),
+            buys: Vec::new(),
+            buy_total: 0,
+            buy_addl: 0,
+            sells: Vec::new(),
+            sell_total: 0,
+        }
     }
 }
 
@@ -315,6 +361,7 @@ pub fn preview(
         blocked: false,
         block_reason: None,
         lines: Vec::new(),
+        capital_gains: false,
     };
     if is_bonus_group(group) {
         return match build_bonus(group) {
@@ -952,6 +999,8 @@ fn build_right_issue(group: &TradeGroupRow) -> Result<Vec<Entry>> {
                 rate,
                 qty,
                 amount: -amount,
+                addl_amount: 0,
+                addl_details: Vec::new(),
                 batches: vec![Batch {
                     name: batch,
                     mfdon: Some(group.trade_date),
@@ -992,6 +1041,218 @@ fn render_right_issue_message(group: &TradeGroupRow) -> Result<String> {
     Ok(xml)
 }
 
+// --- Capital-gains voucher --------------------------------------------------
+
+/// Acquisition date for a consumed batch: the `YYYYMMDD` prefix of the batch
+/// name (our buy/split/demerger batches carry the *original* acquisition date
+/// there, so a demerged/split lot keeps its true holding period), falling back
+/// to the batch's `MFDON`.
+fn batch_acquired(batch: &str, mfdon: Option<NaiveDate>) -> Option<NaiveDate> {
+    batch
+        .get(..8)
+        .and_then(|s| NaiveDate::parse_from_str(s, "%Y%m%d").ok())
+        .or(mfdon)
+}
+
+/// The narration for a group's capital-gains voucher.
+fn cg_narration(group: &TradeGroupRow) -> String {
+    match &group.contract_no {
+        Some(no) => format!("Capital gains on Contract No.{no}"),
+        None => format!("Capital gains on trades of {}", group.trade_date),
+    }
+}
+
+/// Build the separate capital-gains voucher entries for a group's sells, or
+/// `None` when the group has no plain sells (a buy-only or corporate-action
+/// group). Errs (blocking the whole group) when it can't be rendered.
+///
+/// Per consumed batch: gain = sale value − stored cost − deductible charges
+/// (apportioned by quantity). Classified LTCG (held > 365 days) or STCG by the
+/// batch's acquisition date vs the trade date. The Shares/ETF ledger is debited
+/// for the gain-over-cost, the capital ledger credited for the deductible
+/// charges, and the STCG/LTCG income ledgers credited for the gains — balancing
+/// by construction.
+fn build_capital_gains(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Option<Vec<Entry>>> {
+    if group.trades.iter().any(|t| t.action == "corporateAction") {
+        return Ok(None);
+    }
+    if !group.trades.iter().any(|t| t.action == "sell") {
+        return Ok(None);
+    }
+    if fifo.is_short(group.id) {
+        // The trade voucher itself is already blocked (build_entries reports the
+        // shortfall); don't double-report it here.
+        return Ok(None);
+    }
+
+    let split = crate::trades::charge_split::ChargeSplit::compute(group)?;
+
+    // Dr side bucketed by the sale's inventory ledger (Shares/ETF), first-seen
+    // order; the gain + capital ledgers on the Cr side.
+    let mut dr_buckets: Vec<(String, i64)> = Vec::new(); // (ledger, gain over cost)
+    let mut stcg = 0i64;
+    let mut ltcg = 0i64;
+    let mut deductible_total = 0i64;
+
+    for t in &group.trades {
+        if t.action != "sell" {
+            continue;
+        }
+        let ledger =
+            inventory_ledger(group, t.isin.as_deref(), &t.symbol, t.security_name.as_deref())?;
+        let draws = fifo.line_draws(group.id, t.id);
+        // The line's deductible charges, apportioned across its draws by qty.
+        let line_ded = split.line_deductible_total(group, t.id);
+        let weights: Vec<i64> = draws.iter().map(|d| d.qty).collect();
+        let ded_alloc = crate::trades::charge_split::apportion(line_ded, &weights);
+        for (d, ded) in draws.iter().zip(ded_alloc) {
+            let sale = value_paise(d.qty, t.rate);
+            let gross = sale - d.cost; // gain before the deductible charges
+            let net = gross - ded; // the taxable capital gain
+            let acq = batch_acquired(&d.batch, d.mfdon).ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "batch \"{}\" carries no acquisition date — can't classify it as LTCG or STCG",
+                    d.batch
+                ))
+            })?;
+            let is_ltcg = (group.trade_date - acq).num_days() > 365;
+            match dr_buckets.iter_mut().find(|(l, _)| *l == ledger) {
+                Some((_, g)) => *g += gross,
+                None => dr_buckets.push((ledger.to_string(), gross)),
+            }
+            deductible_total += ded;
+            if is_ltcg {
+                ltcg += net;
+            } else {
+                stcg += net;
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    // Dr: the Shares/ETF ledger(s) absorb the gain over cost (sale − cost).
+    for (ledger, gross) in dr_buckets {
+        if gross != 0 {
+            entries.push(Entry { ledger, amount: -gross, is_party: false, inventory: Vec::new() });
+        }
+    }
+    // Cr: the deductible charges move to the investor's capital ledger.
+    if deductible_total != 0 {
+        let cap = non_blank(group.capital_ledger_name.as_deref()).ok_or_else(|| {
+            Error::InvalidInput(
+                "assign the capital ledger before pushing the capital-gains voucher".into(),
+            )
+        })?;
+        entries.push(Entry {
+            ledger: cap.to_string(),
+            amount: deductible_total,
+            is_party: false,
+            inventory: Vec::new(),
+        });
+    }
+    // Cr: the short-/long-term gains to their income ledgers.
+    if stcg != 0 {
+        let l = non_blank(group.stcg_ledger_name.as_deref())
+            .ok_or_else(|| Error::InvalidInput("assign the STCG ledger before pushing".into()))?;
+        entries.push(Entry { ledger: l.to_string(), amount: stcg, is_party: false, inventory: Vec::new() });
+    }
+    if ltcg != 0 {
+        let l = non_blank(group.ltcg_ledger_name.as_deref())
+            .ok_or_else(|| Error::InvalidInput("assign the LTCG ledger before pushing".into()))?;
+        entries.push(Entry { ledger: l.to_string(), amount: ltcg, is_party: false, inventory: Vec::new() });
+    }
+    if entries.is_empty() {
+        return Ok(None); // no gain and no deductible charges → nothing to book
+    }
+    Ok(Some(entries))
+}
+
+/// Render a group's capital-gains Journal voucher (no party ledger).
+fn render_cg_message(group: &TradeGroupRow, entries: &[Entry]) -> String {
+    let remote_id = format!("TALLYBRIDGE-TRADE-{}-CG", group.id);
+    let narration = cg_narration(group);
+
+    let mut xml = String::new();
+    xml.push_str("<TALLYMESSAGE xmlns:UDF=\"TallyUDF\">\n");
+    xml.push_str(&format!(
+        " <VOUCHER REMOTEID=\"{}\" VCHTYPE=\"Journal\" ACTION=\"Create\" OBJVIEW=\"Accounting Voucher View\">\n",
+        escape(&remote_id)
+    ));
+    xml.push_str(&format!("  <DATE>{}</DATE>\n", group.trade_date.format("%Y%m%d")));
+    xml.push_str(&format!("  <NARRATION>{}</NARRATION>\n", escape(&narration)));
+    xml.push_str("  <VOUCHERTYPENAME>Journal</VOUCHERTYPENAME>\n");
+    xml.push_str("  <PERSISTEDVIEW>Accounting Voucher View</PERSISTEDVIEW>\n");
+    xml.push_str("  <ISINVOICE>No</ISINVOICE>\n");
+    xml.push_str("  <ASPAYSLIP>No</ASPAYSLIP>\n");
+    xml.push_str("  <ISDELETED>No</ISDELETED>\n");
+    for e in entries {
+        write_entry(&mut xml, e);
+    }
+    xml.push_str(" </VOUCHER>\n</TALLYMESSAGE>\n");
+    xml
+}
+
+/// A rendered Tally voucher: its stable REMOTEID and the `<TALLYMESSAGE>` XML.
+#[derive(Debug)]
+pub struct RenderedVoucher {
+    pub remote_id: String,
+    pub xml: String,
+}
+
+/// Every Tally voucher a group produces: its trade voucher (always first), plus
+/// a separate capital-gains voucher when it has sells. Errs (blocking the whole
+/// group) if any of them can't render, so a sell voucher is never pushed without
+/// its CG voucher.
+pub fn render_messages(
+    group: &TradeGroupRow,
+    fifo: &FifoPlan,
+    tally: &[StockBatchBalance],
+) -> Result<Vec<RenderedVoucher>> {
+    let mut out = vec![RenderedVoucher {
+        remote_id: format!("TALLYBRIDGE-TRADE-{}", group.id),
+        xml: render_trade_message(group, fifo, tally)?,
+    }];
+    if let Some(entries) = build_capital_gains(group, fifo)? {
+        out.push(RenderedVoucher {
+            remote_id: format!("TALLYBRIDGE-TRADE-{}-CG", group.id),
+            xml: render_cg_message(group, &entries),
+        });
+    }
+    Ok(out)
+}
+
+/// Preview(s) for a group: its trade voucher, plus a capital-gains voucher
+/// preview when it has sells. If the CG voucher can't render, the trade preview
+/// is blocked with that reason (so the whole group won't push).
+pub fn previews(
+    group: &TradeGroupRow,
+    fifo: &FifoPlan,
+    tally: &[StockBatchBalance],
+) -> Vec<TradeVoucherPreview> {
+    let main = preview(group, fifo, tally);
+    if main.blocked {
+        return vec![main];
+    }
+    match build_capital_gains(group, fifo) {
+        Ok(Some(entries)) => {
+            let cg = TradeVoucherPreview {
+                group_id: group.id,
+                date: group.trade_date,
+                investor: group.investor.clone(),
+                contract_no: group.contract_no.clone(),
+                narration: cg_narration(group),
+                blocked: false,
+                block_reason: None,
+                lines: entries.iter().map(entry_to_line).collect(),
+                capital_gains: true,
+            };
+            vec![main, cg]
+        }
+        Ok(None) => vec![main],
+        Err(e) => vec![TradeVoucherPreview { blocked: true, block_reason: Some(e.to_string()), ..main }],
+    }
+}
+
 fn write_entry(xml: &mut String, e: &Entry) {
     let deemed = if e.amount < 0 { "Yes" } else { "No" };
     xml.push_str("<ALLLEDGERENTRIES.LIST>\n");
@@ -1015,6 +1276,9 @@ fn write_inventory(xml: &mut String, inv: &Inv) {
     let deemed = if inv.amount < 0 { "Yes" } else { "No" };
     xml.push_str(" <INVENTORYALLOCATIONS.LIST>\n");
     xml.push_str(&format!("  <STOCKITEMNAME>{}</STOCKITEMNAME>\n", escape(&inv.stock_item)));
+    if inv.addl_amount != 0 {
+        xml.push_str(&format!("  <ADDLAMOUNT>{}</ADDLAMOUNT>\n", rupees(inv.addl_amount)));
+    }
     xml.push_str(&format!("  <ISDEEMEDPOSITIVE>{deemed}</ISDEEMEDPOSITIVE>\n"));
     xml.push_str(&format!("  <ISLASTDEEMEDPOSITIVE>{deemed}</ISLASTDEEMEDPOSITIVE>\n"));
     xml.push_str(&format!("  <RATE>{}/Nos</RATE>\n", rate_str(inv.rate)));
@@ -1022,22 +1286,32 @@ fn write_inventory(xml: &mut String, inv: &Inv) {
     xml.push_str(&format!("  <ACTUALQTY> {} Nos</ACTUALQTY>\n", inv.qty));
     xml.push_str(&format!("  <BILLEDQTY> {} Nos</BILLEDQTY>\n", inv.qty));
     for b in &inv.batches {
-        write_batch(xml, b);
+        write_batch(xml, b, inv.addl_amount, &inv.addl_details);
     }
     xml.push_str(" </INVENTORYALLOCATIONS.LIST>\n");
 }
 
-fn write_batch(xml: &mut String, b: &Batch) {
+fn write_batch(xml: &mut String, b: &Batch, addl_amount: i64, addl_details: &[(String, i64)]) {
     xml.push_str("  <BATCHALLOCATIONS.LIST>\n");
     if let Some(d) = b.mfdon {
         xml.push_str(&format!("   <MFDON>{}</MFDON>\n", d.format("%Y%m%d")));
     }
     xml.push_str(&format!("   <GODOWNNAME>{}</GODOWNNAME>\n", escape(&b.godown)));
     xml.push_str(&format!("   <BATCHNAME>{}</BATCHNAME>\n", escape(&b.name)));
+    if addl_amount != 0 {
+        xml.push_str(&format!("   <ADDLAMOUNT>{}</ADDLAMOUNT>\n", rupees(addl_amount)));
+    }
     xml.push_str(&format!("   <AMOUNT>{}</AMOUNT>\n", rupees(b.amount)));
     xml.push_str(&format!("   <ACTUALQTY> {} Nos</ACTUALQTY>\n", b.qty));
     xml.push_str(&format!("   <BILLEDQTY> {} Nos</BILLEDQTY>\n", b.qty));
     xml.push_str(&format!("   <BATCHRATE>{}/Nos</BATCHRATE>\n", rate_str(b.rate)));
+    // The deductible charges folded into this scrip's cost of acquisition.
+    for (ledger, amount) in addl_details {
+        xml.push_str("   <ADDITIONALDETAILS.LIST>\n");
+        xml.push_str(&format!("    <NAME>{}</NAME>\n", escape(ledger)));
+        xml.push_str(&format!("    <AMOUNT>{}</AMOUNT>\n", rupees(*amount)));
+        xml.push_str("   </ADDITIONALDETAILS.LIST>\n");
+    }
     xml.push_str("  </BATCHALLOCATIONS.LIST>\n");
 }
 
@@ -1092,9 +1366,13 @@ mod tests {
     }
 
     fn charge(name: &str, amount: i64, ledger: Option<&str>) -> TradeCharge {
+        let kind = crate::trades::charges::charge_kind(name).to_string();
         TradeCharge {
+            deductible: crate::trades::charge_deductible_default(&kind),
+            split_method: crate::trades::charge_split_default(&kind).into(),
+            split_custom: None,
             id: 0,
-            kind: crate::trades::charges::charge_kind(name).into(),
+            kind,
             name: name.into(),
             amount,
             ledger_guid: ledger.map(|l| format!("guid-{l}")),
@@ -1127,6 +1405,10 @@ mod tests {
             right_issue_rate: None,
             suspense_ledger_guid: None,
             suspense_ledger_name: None,
+            stcg_ledger_guid: Some("stcg".into()),
+            stcg_ledger_name: Some("STCG on Sale of Shares / MF".into()),
+            ltcg_ledger_guid: Some("ltcg".into()),
+            ltcg_ledger_name: Some("LTCG on Sale of Shares / MF".into()),
             godown: Some("NJ India Invest Pvt Ltd".into()),
             net_obligation: None,
             narration: None,
@@ -1141,6 +1423,10 @@ mod tests {
     }
 
     fn bal(item: &str, godown: &str, batch: &str, acquired: &str, qty: i64) -> StockBatchBalance {
+        bal_v(item, godown, batch, acquired, qty, 0)
+    }
+
+    fn bal_v(item: &str, godown: &str, batch: &str, acquired: &str, qty: i64, value: i64) -> StockBatchBalance {
         StockBatchBalance {
             stock_item: item.into(),
             godown: Some(godown.into()),
@@ -1148,7 +1434,7 @@ mod tests {
             acquired: Some(NaiveDate::parse_from_str(acquired, "%Y-%m-%d").unwrap()),
             qty,
             rate: 0,
-            value: 0,
+            value,
         }
     }
 
@@ -1304,6 +1590,146 @@ mod tests {
         // Two batch amounts: 40*800=32000, 20*800=16000; inventory 48000 Cr.
         assert!(xml.contains("<AMOUNT>48000.00</AMOUNT>"));
         assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
+    }
+
+    #[test]
+    fn buy_folds_deductible_charges_into_cost() {
+        // Reproduces the sample buy voucher: S1 4 @3100.00; deductible charges
+        // (brokerage 20 + IGST 3.60 + SEBI 0.37 + stamp 2.00 = 25.97) fold into
+        // the stock cost (ADDLAMOUNT + ADDITIONALDETAILS), STT 12.40 stays a
+        // separate line, broker payable 12438.37.
+        let g = group(
+            vec![line(1, "S1", "buy", 4, 31_000_000)],
+            vec![
+                charge("Brokerage", 2_000, Some("Exps - (Trading) Brokerage")),
+                charge("IGST", 360, Some("Exps - (Trading) GST - IGST")),
+                charge("SEBI", 37, Some("Exps - (Trading) TOC SEBI")),
+                charge("Stamp Duty", 200, Some("Exps - Stamp Duty")),
+                charge("STT", 1_240, Some("Exps - (Trading) STT")),
+            ],
+        );
+        let fifo = fifo_allocate(&[], std::slice::from_ref(&g));
+        let xml = render_trade_message(&g, &fifo, &[]).unwrap();
+
+        // Shares debited with base + folded cost; the base and the add-on split.
+        assert!(xml.contains("<AMOUNT>-12425.97</AMOUNT>")); // Shares ledger Dr
+        assert!(xml.contains("<ADDLAMOUNT>-25.97</ADDLAMOUNT>"));
+        assert!(xml.contains("<RATE>3100.00/Nos</RATE>"));
+        // Each deductible charge appears as a cost breakdown line.
+        assert!(xml.contains("<NAME>Exps - (Trading) Brokerage</NAME>\n    <AMOUNT>-20.00</AMOUNT>"));
+        assert!(xml.contains("<NAME>Exps - Stamp Duty</NAME>\n    <AMOUNT>-2.00</AMOUNT>"));
+        // STT (non-deductible) is still its own ledger line, debited.
+        assert!(xml.contains("<LEDGERNAME>Exps - (Trading) STT</LEDGERNAME>\n <ISDEEMEDPOSITIVE>Yes"));
+        // No standalone brokerage ledger line — it went into cost instead.
+        assert!(!xml.contains("<LEDGERNAME>Exps - (Trading) Brokerage</LEDGERNAME>"));
+        // Broker payable and zero-sum.
+        assert!(xml.contains("<AMOUNT>12438.37</AMOUNT>"));
+        assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
+    }
+
+    #[test]
+    fn deductible_charges_split_evenly_and_proportionally_across_scrips() {
+        // Two buys A(10@100) and B(30@100). Brokerage 40 splits evenly (20/20);
+        // GST 8 splits proportionally by value 1000:3000 (2.00/6.00). STT 4 is
+        // non-deductible. Line A add-on = 22.00, line B = 26.00.
+        let g = group(
+            vec![line(1, "AAA", "buy", 10, 1_000_000), line(2, "BBB", "buy", 30, 1_000_000)],
+            vec![
+                charge("Brokerage", 4_000, Some("Exps - (Trading) Brokerage")),
+                charge("IGST", 800, Some("Exps - (Trading) GST - IGST")),
+                charge("STT", 400, Some("Exps - (Trading) STT")),
+            ],
+        );
+        let fifo = fifo_allocate(&[], std::slice::from_ref(&g));
+        let xml = render_trade_message(&g, &fifo, &[]).unwrap();
+        assert!(xml.contains("<ADDLAMOUNT>-22.00</ADDLAMOUNT>"));
+        assert!(xml.contains("<ADDLAMOUNT>-26.00</ADDLAMOUNT>"));
+        // Broker payable = 4000 base + 48 deductible + 4 STT = 4052.00.
+        assert!(xml.contains("<AMOUNT>4052.00</AMOUNT>"));
+        assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
+    }
+
+    #[test]
+    fn capital_gains_voucher_books_stcg_against_shares_and_capital() {
+        // Reproduces the sample CG voucher: sell S1 4 @6620.00 from a lot whose
+        // stored cost is 12425.97; deductible sale charges 36.00. Gain =
+        // 26480 − 12425.97 − 36 = 14018.03 (STCG, held < 1yr). Shares Dr
+        // 14054.03, Capital Cr 36.00, STCG Cr 14018.03.
+        let g = group(
+            vec![line(1, "S1", "sell", 4, 66_200_000)],
+            vec![
+                charge("Demat Charges", 1_000, Some("Exps - (Trading) Demat Charges")),
+                charge("TOC NSE", 79, Some("Exps - (Trading) TOC NSE")),
+                charge("TOC IPF", 3, Some("Exps - (Trading) TOC IPF")),
+                charge("Brokerage", 2_000, Some("Exps - (Trading) Brokerage")),
+                charge("Rounding", -40, Some("Exps - (Trading) Rounding")),
+                charge("SEBI", 3, Some("Exps - (Trading) TOC SEBI")),
+                charge("IGST", 555, Some("Exps - (Trading) GST - IGST")),
+                charge("STT", 2_600, Some("Exps - (Trading) STT")),
+            ],
+        );
+        // The consumed lot: cost 12425.97, acquired 25 days before the trade
+        // date (2025-05-26) → short-term.
+        let tally = vec![bal_v("S1", "NJ India Invest Pvt Ltd", "20250501", "2025-05-01", 4, 1_242_597)];
+        let fifo = fifo_allocate(&tally, std::slice::from_ref(&g));
+
+        let entries = build_capital_gains(&g, &fifo).unwrap().expect("a CG voucher");
+        let xml = render_cg_message(&g, &entries);
+
+        assert!(xml.contains("REMOTEID=\"TALLYBRIDGE-TRADE-1-CG\""));
+        assert!(!xml.contains("PARTYLEDGERNAME")); // no party ledger
+        // Shares Dr = gain over cost (14054.03).
+        assert!(xml.contains("<LEDGERNAME>Shares</LEDGERNAME>\n <ISDEEMEDPOSITIVE>Yes"));
+        assert!(xml.contains("<AMOUNT>-14054.03</AMOUNT>"));
+        // Capital ledger Cr = deductible charges (36.00).
+        assert!(xml.contains("<LEDGERNAME>Cap - Navin Hasmukhlal Desai</LEDGERNAME>\n <ISDEEMEDPOSITIVE>No"));
+        assert!(xml.contains("<AMOUNT>36.00</AMOUNT>"));
+        // STCG ledger Cr = the gain (14018.03); no LTCG line.
+        assert!(xml.contains("<LEDGERNAME>STCG on Sale of Shares / MF</LEDGERNAME>\n <ISDEEMEDPOSITIVE>No"));
+        assert!(xml.contains("<AMOUNT>14018.03</AMOUNT>"));
+        assert!(!xml.contains("LTCG on Sale"));
+        assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
+
+        // A sell group surfaces the CG voucher as a second preview, and
+        // render_messages yields both envelopes.
+        let previews = previews(&g, &fifo, &tally);
+        assert_eq!(previews.len(), 2);
+        assert!(previews.iter().any(|p| p.capital_gains));
+        assert_eq!(render_messages(&g, &fifo, &tally).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn long_held_lot_books_ltcg() {
+        // Same sale but the lot was acquired > 1 year before → LTCG.
+        let g = group(
+            vec![line(1, "S1", "sell", 4, 66_200_000)],
+            vec![charge("STT", 2_600, Some("Exps - (Trading) STT"))],
+        );
+        let tally = vec![bal_v("S1", "NJ India Invest Pvt Ltd", "20230101", "2023-01-01", 4, 1_242_597)];
+        let fifo = fifo_allocate(&tally, std::slice::from_ref(&g));
+        let entries = build_capital_gains(&g, &fifo).unwrap().expect("a CG voucher");
+        let xml = render_cg_message(&g, &entries);
+        // No deductible charges (only STT) → no capital-ledger line, gain to LTCG.
+        assert!(xml.contains("<LEDGERNAME>LTCG on Sale of Shares / MF</LEDGERNAME>"));
+        assert!(!xml.contains("STCG on Sale"));
+        assert!(!xml.contains("Cap - Navin")); // nothing deductible to move
+        assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
+    }
+
+    #[test]
+    fn a_sell_group_missing_its_cg_ledger_blocks() {
+        let mut g = group(
+            vec![line(1, "S1", "sell", 4, 66_200_000)],
+            vec![charge("Brokerage", 2_000, Some("Exps - (Trading) Brokerage"))],
+        );
+        g.stcg_ledger_name = None; // gain is short-term but no STCG ledger
+        let tally = vec![bal_v("S1", "NJ India Invest Pvt Ltd", "20250501", "2025-05-01", 4, 1_242_597)];
+        let fifo = fifo_allocate(&tally, std::slice::from_ref(&g));
+        let err = render_messages(&g, &fifo, &tally).unwrap_err().to_string();
+        assert!(err.contains("STCG ledger"), "{err}");
+        // The trade preview is blocked with the CG reason (so it won't push).
+        let previews = previews(&g, &fifo, &tally);
+        assert!(previews.iter().all(|p| p.blocked));
     }
 
     #[test]

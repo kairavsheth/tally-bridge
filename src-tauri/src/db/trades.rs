@@ -166,8 +166,9 @@ pub fn save_file(conn: &mut Connection, file: &ConfirmTradeFile) -> Result<FileS
                 (import_id, broker, investor, demat, trade_date, contract_no, source_kind,
                  company, broker_ledger_guid, broker_ledger_name,
                  shares_ledger_guid, shares_ledger_name, etf_ledger_guid, etf_ledger_name,
-                 capital_ledger_guid, capital_ledger_name, godown, net_obligation)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                 capital_ledger_guid, capital_ledger_name, godown, net_obligation,
+                 stcg_ledger_guid, stcg_ledger_name, ltcg_ledger_guid, ltcg_ledger_name)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
             params![
                 import_id,
                 file.broker,
@@ -187,6 +188,10 @@ pub fn save_file(conn: &mut Connection, file: &ConfirmTradeFile) -> Result<FileS
                 group.capital_ledger_name,
                 group.godown,
                 group.net_obligation,
+                group.stcg_ledger_guid,
+                group.stcg_ledger_name,
+                group.ltcg_ledger_guid,
+                group.ltcg_ledger_name,
             ],
         )?;
         let group_id = tx.last_insert_rowid();
@@ -222,12 +227,27 @@ pub fn save_file(conn: &mut Connection, file: &ConfirmTradeFile) -> Result<FileS
             out.saved_trades += 1;
         }
         for c in &group.charges {
+            // Deductibility and split method are derived from the kind at import
+            // (STT non-deductible, brokerage split evenly, else proportional) —
+            // never trusted from the frontend, which has no import-time UI for
+            // them; the review screen edits them afterwards.
             tx.execute(
-                "INSERT INTO trade_charges (group_id, kind, name, amount, ledger_guid, ledger_name)
-                 VALUES (?1,?2,?3,?4,?5,?6)",
+                "INSERT INTO trade_charges
+                    (group_id, kind, name, amount, ledger_guid, ledger_name,
+                     deductible, split_method, split_custom)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,NULL)",
                 // Sign preserved: a charge is usually a positive cost, but a
                 // rounding/rebate line can be a negative credit.
-                params![group_id, c.kind, c.name, c.amount, c.ledger_guid, c.ledger_name],
+                params![
+                    group_id,
+                    c.kind,
+                    c.name,
+                    c.amount,
+                    c.ledger_guid,
+                    c.ledger_name,
+                    crate::trades::charge_deductible_default(&c.kind) as i64,
+                    crate::trades::charge_split_default(&c.kind),
+                ],
             )?;
         }
         out.saved_groups += 1;
@@ -266,7 +286,9 @@ pub fn group_row(conn: &Connection, id: i64) -> Result<Option<TradeGroupRow>> {
                     g.capital_ledger_guid, g.capital_ledger_name,
                     g.parent_stock_item, g.demerger_cost_bps,
                     g.split_ratio_from, g.split_ratio_to,
-                    g.right_issue_rate, g.suspense_ledger_guid, g.suspense_ledger_name
+                    g.right_issue_rate, g.suspense_ledger_guid, g.suspense_ledger_name,
+                    g.stcg_ledger_guid, g.stcg_ledger_name,
+                    g.ltcg_ledger_guid, g.ltcg_ledger_name
              FROM trade_groups g JOIN trade_imports i ON i.id = g.import_id
              WHERE g.id = ?1",
             [id],
@@ -295,6 +317,10 @@ pub fn group_row(conn: &Connection, id: i64) -> Result<Option<TradeGroupRow>> {
                     right_issue_rate: r.get(28)?,
                     suspense_ledger_guid: r.get(29)?,
                     suspense_ledger_name: r.get(30)?,
+                    stcg_ledger_guid: r.get(31)?,
+                    stcg_ledger_name: r.get(32)?,
+                    ltcg_ledger_guid: r.get(33)?,
+                    ltcg_ledger_name: r.get(34)?,
                     godown: r.get(12)?,
                     net_obligation: r.get(13)?,
                     narration: r.get(14)?,
@@ -338,7 +364,8 @@ pub fn group_row(conn: &Connection, id: i64) -> Result<Option<TradeGroupRow>> {
         .collect::<std::result::Result<_, _>>()?;
 
     let mut stmt = conn.prepare(
-        "SELECT id, kind, name, amount, ledger_guid, ledger_name
+        "SELECT id, kind, name, amount, ledger_guid, ledger_name,
+                deductible, split_method, split_custom
          FROM trade_charges WHERE group_id = ?1 ORDER BY id",
     )?;
     head.charges = stmt
@@ -350,6 +377,9 @@ pub fn group_row(conn: &Connection, id: i64) -> Result<Option<TradeGroupRow>> {
                 amount: r.get(3)?,
                 ledger_guid: r.get(4)?,
                 ledger_name: r.get(5)?,
+                deductible: r.get::<_, i64>(6)? != 0,
+                split_method: r.get(7)?,
+                split_custom: r.get(8)?,
             })
         })?
         .collect::<std::result::Result<_, _>>()?;
@@ -384,7 +414,9 @@ pub fn apply_review_patch(conn: &mut Connection, patch: &TradeReviewPatch) -> Re
             capital_ledger_guid = ?11, capital_ledger_name = ?12,
             parent_stock_item = ?13, demerger_cost_bps = ?14,
             split_ratio_from = ?15, split_ratio_to = ?16,
-            right_issue_rate = ?17, suspense_ledger_guid = ?18, suspense_ledger_name = ?19
+            right_issue_rate = ?17, suspense_ledger_guid = ?18, suspense_ledger_name = ?19,
+            stcg_ledger_guid = ?20, stcg_ledger_name = ?21,
+            ltcg_ledger_guid = ?22, ltcg_ledger_name = ?23
          WHERE id = ?1",
         params![
             patch.group_id,
@@ -406,13 +438,39 @@ pub fn apply_review_patch(conn: &mut Connection, patch: &TradeReviewPatch) -> Re
             patch.right_issue_rate,
             patch.suspense_ledger_guid,
             patch.suspense_ledger_name,
+            patch.stcg_ledger_guid,
+            patch.stcg_ledger_name,
+            patch.ltcg_ledger_guid,
+            patch.ltcg_ledger_name,
         ],
     )?;
     for c in &patch.charges {
+        if !matches!(c.split_method.as_str(), "evenly" | "proportional" | "custom") {
+            return Err(Error::InvalidInput(format!(
+                "unknown charge split method {:?}",
+                c.split_method
+            )));
+        }
+        // Only keep a custom breakdown when the method is custom.
+        let custom = if c.split_method == "custom" {
+            c.split_custom.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        } else {
+            None
+        };
         let n = tx.execute(
-            "UPDATE trade_charges SET ledger_guid = ?2, ledger_name = ?3
-             WHERE id = ?1 AND group_id = ?4",
-            params![c.id, c.ledger_guid, c.ledger_name, patch.group_id],
+            "UPDATE trade_charges
+                SET ledger_guid = ?2, ledger_name = ?3,
+                    deductible = ?4, split_method = ?5, split_custom = ?6
+             WHERE id = ?1 AND group_id = ?7",
+            params![
+                c.id,
+                c.ledger_guid,
+                c.ledger_name,
+                c.deductible as i64,
+                c.split_method,
+                custom,
+                patch.group_id,
+            ],
         )?;
         if n == 0 {
             return Err(Error::InvalidInput(format!(
@@ -566,14 +624,7 @@ mod tests {
             contract_no: None,
             source_kind: "contractNote".into(),
             trades,
-            charges: vec![TradeCharge {
-                id: 0,
-                kind: "stt".into(),
-                name: "STT".into(),
-                amount: 3400,
-                ledger_guid: None,
-                ledger_name: None,
-            }],
+            charges: vec![charge("stt", "STT", 3400)],
             net_obligation: None,
             company: None,
             broker_ledger_guid: None,
@@ -584,8 +635,26 @@ mod tests {
             etf_ledger_name: None,
             capital_ledger_guid: None,
             capital_ledger_name: None,
+            stcg_ledger_guid: None,
+            stcg_ledger_name: None,
+            ltcg_ledger_guid: None,
+            ltcg_ledger_name: None,
             godown: None,
             resolution: None,
+        }
+    }
+
+    fn charge(kind: &str, name: &str, amount: i64) -> TradeCharge {
+        TradeCharge {
+            id: 0,
+            kind: kind.into(),
+            name: name.into(),
+            amount,
+            ledger_guid: None,
+            ledger_name: None,
+            deductible: crate::trades::charge_deductible_default(kind),
+            split_method: crate::trades::charge_split_default(kind).into(),
+            split_custom: None,
         }
     }
 
@@ -607,14 +676,7 @@ mod tests {
         let mut g = group("NAVIN", "2024-10-16", vec![
             line("ASIANPAINT", "INE021A01026", "sell", 5, 1_538_450),
         ]);
-        g.charges.push(TradeCharge {
-            id: 0,
-            kind: "other".into(),
-            name: "Rounding".into(),
-            amount: -24,
-            ledger_guid: None,
-            ledger_name: None,
-        });
+        g.charges.push(charge("other", "Rounding", -24));
         save_file(&mut conn, &file("a.xlsx", "hash-credit", vec![g])).unwrap();
 
         let saved = &list_groups(&conn, false).unwrap()[0];
@@ -760,6 +822,10 @@ mod tests {
                 right_issue_rate: None,
                 suspense_ledger_guid: None,
                 suspense_ledger_name: None,
+                stcg_ledger_guid: None,
+                stcg_ledger_name: None,
+                ltcg_ledger_guid: None,
+                ltcg_ledger_name: None,
                 godown: None,
                 narration: None,
                 charges: vec![],
@@ -820,12 +886,19 @@ mod tests {
                 right_issue_rate: None,
                 suspense_ledger_guid: None,
                 suspense_ledger_name: None,
+                stcg_ledger_guid: None,
+                stcg_ledger_name: None,
+                ltcg_ledger_guid: None,
+                ltcg_ledger_name: None,
                 godown: Some("Zerodha Broking".into()),
                 narration: Some("Contract booked".into()),
                 charges: vec![crate::models::ChargeLedgerPatch {
                     id: charge_id,
                     ledger_guid: Some("stt-guid".into()),
                     ledger_name: Some("Exps - (Trading) STT".into()),
+                    deductible: false,
+                    split_method: "proportional".into(),
+                    split_custom: None,
                 }],
                 lines: vec![crate::models::LineStockPatch {
                     id: line_id,
@@ -860,12 +933,19 @@ mod tests {
                 right_issue_rate: None,
                 suspense_ledger_guid: None,
                 suspense_ledger_name: None,
+                stcg_ledger_guid: None,
+                stcg_ledger_name: None,
+                ltcg_ledger_guid: None,
+                ltcg_ledger_name: None,
                 godown: None,
                 narration: None,
                 charges: vec![crate::models::ChargeLedgerPatch {
                     id: 999,
                     ledger_guid: None,
-                    ledger_name: None
+                    ledger_name: None,
+                    deductible: true,
+                    split_method: "proportional".into(),
+                    split_custom: None,
                 }],
                 lines: vec![],
             },
@@ -896,6 +976,10 @@ mod tests {
                 right_issue_rate: None,
                 suspense_ledger_guid: None,
                 suspense_ledger_name: None,
+                stcg_ledger_guid: None,
+                stcg_ledger_name: None,
+                ltcg_ledger_guid: None,
+                ltcg_ledger_name: None,
                 godown: None,
                 narration: None,
                 charges: vec![],

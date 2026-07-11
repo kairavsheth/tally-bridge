@@ -542,6 +542,15 @@ export interface TradeCharge {
   amount: number;
   ledgerGuid: string | null;
   ledgerName: string | null;
+  /** Deductible from capital gains (everything but STT by default). On a buy a
+   *  deductible charge folds into the stock's cost of acquisition; on a sell it
+   *  reduces the capital gain. */
+  deductible: boolean;
+  /** How the charge is split across the group's scrips: evenly | proportional
+   *  (by trade value) | custom. */
+  splitMethod: "evenly" | "proportional" | "custom";
+  /** For custom, JSON mapping a trade-line id (string) → its share in paise. */
+  splitCustom: string | null;
 }
 
 /**
@@ -587,6 +596,11 @@ export interface TradeGroupPreview {
    *  voucher's balancing 1-paise entry (required only for bonus groups). */
   capitalLedgerGuid: string | null;
   capitalLedgerName: string | null;
+  /** Capital-gains income ledgers (auto-suggested; required only when selling). */
+  stcgLedgerGuid: string | null;
+  stcgLedgerName: string | null;
+  ltcgLedgerGuid: string | null;
+  ltcgLedgerName: string | null;
   /** Tally godown the holdings sit in (godowns represent the broker/demat). */
   godown: string | null;
   conflict: TradeConflict | null;
@@ -646,6 +660,10 @@ export interface ConfirmTradeGroup {
   etfLedgerName: string | null;
   capitalLedgerGuid: string | null;
   capitalLedgerName: string | null;
+  stcgLedgerGuid: string | null;
+  stcgLedgerName: string | null;
+  ltcgLedgerGuid: string | null;
+  ltcgLedgerName: string | null;
   godown: string | null;
   /** keepNew | keepOld — required when the group conflicts. */
   resolution: string | null;
@@ -700,6 +718,11 @@ export interface TradeGroupRow {
   rightIssueRate: number | null;
   suspenseLedgerGuid: string | null;
   suspenseLedgerName: string | null;
+  /** Capital-gains income ledgers (sell groups): short-term and long-term. */
+  stcgLedgerGuid: string | null;
+  stcgLedgerName: string | null;
+  ltcgLedgerGuid: string | null;
+  ltcgLedgerName: string | null;
   godown: string | null;
   netObligation: number | null;
   narration: string | null;
@@ -731,6 +754,10 @@ export interface TradeReviewPatch {
   rightIssueRate: number | null;
   suspenseLedgerGuid: string | null;
   suspenseLedgerName: string | null;
+  stcgLedgerGuid: string | null;
+  stcgLedgerName: string | null;
+  ltcgLedgerGuid: string | null;
+  ltcgLedgerName: string | null;
   godown: string | null;
   narration: string | null;
   charges: ChargeLedgerPatch[];
@@ -741,6 +768,9 @@ export interface ChargeLedgerPatch {
   id: number;
   ledgerGuid: string | null;
   ledgerName: string | null;
+  deductible: boolean;
+  splitMethod: "evenly" | "proportional" | "custom";
+  splitCustom: string | null;
 }
 
 export interface LineStockPatch {
@@ -883,6 +913,8 @@ export interface TradeVoucherPreview {
   blocked: boolean;
   blockReason: string | null;
   lines: VoucherLine[];
+  /** True for the separate capital-gains voucher a sell group produces. */
+  capitalGains: boolean;
 }
 
 export interface TradeCompanyPush {

@@ -866,6 +866,28 @@ pub struct TradeCharge {
     /// Expense ledger this charge books to (suggested, user-editable).
     pub ledger_guid: Option<String>,
     pub ledger_name: Option<String>,
+    /// Whether this charge is deductible from capital gains. Everything but STT
+    /// defaults to `true`. On a buy a deductible charge folds into the stock
+    /// item's cost of acquisition; on a sell it reduces the capital gain.
+    #[serde(default = "default_true")]
+    pub deductible: bool,
+    /// How this charge is split across the group's scrips (trade lines):
+    /// `evenly` | `proportional` (by trade value) | `custom`. Brokerage
+    /// defaults to `evenly`, everything else to `proportional`.
+    #[serde(default = "default_split_method")]
+    pub split_method: String,
+    /// For `custom`, a JSON object mapping a trade_line id (as a string) to that
+    /// scrip's share of the charge in paise; null otherwise.
+    #[serde(default)]
+    pub split_custom: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_split_method() -> String {
+    "proportional".to_string()
 }
 
 /// A group of trades that share one set of charges (one voucher). A contract
@@ -906,6 +928,12 @@ pub struct TradeGroupPreview {
     /// Suggested from the investor name; required only for bonus groups.
     pub capital_ledger_guid: Option<String>,
     pub capital_ledger_name: Option<String>,
+    /// Capital-gains income ledgers (auto-suggested by name; required only when
+    /// the group sells): short-term and long-term.
+    pub stcg_ledger_guid: Option<String>,
+    pub stcg_ledger_name: Option<String>,
+    pub ltcg_ledger_guid: Option<String>,
+    pub ltcg_ledger_name: Option<String>,
     /// Tally godown the holdings sit in — godowns represent the broker/demat
     /// (suggested by broker name; editable).
     pub godown: Option<String>,
@@ -992,6 +1020,15 @@ pub struct ConfirmTradeGroup {
     pub capital_ledger_guid: Option<String>,
     #[serde(default)]
     pub capital_ledger_name: Option<String>,
+    /// Capital-gains income ledgers (short-term / long-term).
+    #[serde(default)]
+    pub stcg_ledger_guid: Option<String>,
+    #[serde(default)]
+    pub stcg_ledger_name: Option<String>,
+    #[serde(default)]
+    pub ltcg_ledger_guid: Option<String>,
+    #[serde(default)]
+    pub ltcg_ledger_name: Option<String>,
     #[serde(default)]
     pub godown: Option<String>,
     /// keepNew (supersede the old groups) | keepOld (skip this group).
@@ -1067,6 +1104,12 @@ pub struct TradeGroupRow {
     pub right_issue_rate: Option<i64>,
     pub suspense_ledger_guid: Option<String>,
     pub suspense_ledger_name: Option<String>,
+    /// Capital-gains income ledgers (sell groups): short-term and long-term.
+    /// Auto-suggested by name, editable on review, required only when selling.
+    pub stcg_ledger_guid: Option<String>,
+    pub stcg_ledger_name: Option<String>,
+    pub ltcg_ledger_guid: Option<String>,
+    pub ltcg_ledger_name: Option<String>,
     pub godown: Option<String>,
     pub net_obligation: Option<i64>,
     pub narration: Option<String>,
@@ -1117,10 +1160,19 @@ pub struct TradeReviewPatch {
     pub suspense_ledger_guid: Option<String>,
     #[serde(default)]
     pub suspense_ledger_name: Option<String>,
+    /// Capital-gains income ledgers (short-term / long-term) for a sell group.
+    #[serde(default)]
+    pub stcg_ledger_guid: Option<String>,
+    #[serde(default)]
+    pub stcg_ledger_name: Option<String>,
+    #[serde(default)]
+    pub ltcg_ledger_guid: Option<String>,
+    #[serde(default)]
+    pub ltcg_ledger_name: Option<String>,
     #[serde(default)]
     pub godown: Option<String>,
     pub narration: Option<String>,
-    /// Per-charge expense ledger assignments.
+    /// Per-charge expense ledger + deductibility + split-method assignments.
     #[serde(default)]
     pub charges: Vec<ChargeLedgerPatch>,
     /// Per-line stock item names.
@@ -1134,6 +1186,15 @@ pub struct ChargeLedgerPatch {
     pub id: i64,
     pub ledger_guid: Option<String>,
     pub ledger_name: Option<String>,
+    /// Deductible-from-capital-gains toggle for this charge.
+    #[serde(default = "default_true")]
+    pub deductible: bool,
+    /// Split method across scrips: evenly | proportional | custom.
+    #[serde(default = "default_split_method")]
+    pub split_method: String,
+    /// JSON map of trade_line id (string) -> paise, for the custom split.
+    #[serde(default)]
+    pub split_custom: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1447,6 +1508,10 @@ pub struct TradeVoucherPreview {
     pub blocked: bool,
     pub block_reason: Option<String>,
     pub lines: Vec<VoucherLine>,
+    /// True for the separate capital-gains voucher a sell group produces
+    /// alongside its trade voucher (shown as its own card on the push screen).
+    #[serde(default)]
+    pub capital_gains: bool,
 }
 
 /// One company's trade-push readiness: its projected holdings (Stock Summary

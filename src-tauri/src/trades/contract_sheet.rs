@@ -142,9 +142,13 @@ fn parse_sheet(sheet: &Sheet, out: &mut ParsedTradeFile) {
                     || lower.contains("supply")
                 {
                     if paise != 0 {
+                        let kind = charges::charge_kind(&label).to_string();
                         group_charges.push(TradeCharge {
+                            deductible: crate::trades::charge_deductible_default(&kind),
+                            split_method: crate::trades::charge_split_default(&kind).into(),
+                            split_custom: None,
                             id: 0,
-                            kind: charges::charge_kind(&label).into(),
+                            kind,
                             name: label.clone(),
                             // This sheet layout prints a cost as *negative*
                             // (subtracted from the proceeds) — the opposite of

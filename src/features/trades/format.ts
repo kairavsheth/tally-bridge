@@ -109,6 +109,12 @@ export function isRightIssueGroup(g: TradeGroupPreview | TradeGroupRow): boolean
   return g.trades.length > 0 && g.trades.every(isRightIssue);
 }
 
+/** Whether the group has a plain sell line — which produces a separate
+ *  capital-gains voucher and so needs the STCG/LTCG/capital ledgers. */
+export function hasSell(g: TradeGroupPreview | TradeGroupRow): boolean {
+  return g.trades.some((t) => t.action === "sell");
+}
+
 /** Whether the group carries a corporate action still pending its voucher
  *  review (any corporate action the app can't yet render: not bonus, not
  *  de-merge, not split, not rights issue). */
@@ -151,7 +157,18 @@ export function isReady(g: TradeGroupRow): boolean {
       !!g.company && invOk && !!g.godown && !!g.suspenseLedgerGuid && g.rightIssueRate != null
     );
   }
-  return !!g.company && !!g.brokerLedgerGuid && invOk && g.charges.every((c) => !!c.ledgerGuid);
+  // A plain sell books a separate capital-gains voucher, needing the investor's
+  // capital ledger plus the short- and long-term capital-gains income ledgers.
+  const cgOk =
+    !hasSell(g) ||
+    (!!g.capitalLedgerGuid && !!g.stcgLedgerGuid && !!g.ltcgLedgerGuid);
+  return (
+    !!g.company &&
+    !!g.brokerLedgerGuid &&
+    invOk &&
+    cgOk &&
+    g.charges.every((c) => !!c.ledgerGuid)
+  );
 }
 
 /** The lifecycle status of a group — the single source of truth behind the

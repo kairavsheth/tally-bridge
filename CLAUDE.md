@@ -51,7 +51,7 @@ Strict layering in the Rust backend (`src-tauri/src/lib.rs` documents it):
 | `commands/` | Tauri IPC handlers. Thin: validate, delegate, map errors. No business logic here. |
 | `csv_import/` | Bank-agnostic statement parsing, signal-based (no per-bank templates). Submodules: `delimiter` (single/multi-char detection), `fixed_width` (column-aligned + multipage statements), `table` (transaction-region isolation, date/amount predicates), `columns` (synonym→data column mapping incl. reference + running balance), `amount` (paise parsing, Cr/Dr), `entity` (account/card no), `balances` (summary opening/closing/totals/counts). `extract_table` isolates the raw table (headers + body + metadata lines) and is the shared layout/region foundation under both `parse` (→`ParsedStatement`) and the expense parser. |
 | `expense/` | Expense-report import. Reuses `csv_import::extract_table`, then `columns` maps the report's columns onto its own targets (date, **account** = "home account", amount, particulars, category, tags, comment; leftover columns → metadata), and `matching` greedily, one-to-one matches rows to imported statement entries by **account+date+amount** (particulars a weak tie-breaker). Pure; DB lookups (`suggest_ledger`, candidate entries) are wired in `commands/expense`. |
-| `trades/` | Trade import (a separate, independent module reusing only the Tally utilities): parses broker **contract notes** — the only source with a full charge breakdown — into **trade groups**. Formats: the Zerodha `<contract_note>` XML export (`zerodha_xml`), contract notes saved as workbooks (`contract_sheet`, via `sheet` = calamine→string grids), and **PDF** contract notes converted to Markdown by an external tool (docling) then parsed by `contract_md` (broker/format-agnostic — keys off two universal table archetypes: per-ISIN WAP summary, or order-level rows). PDF support: `convert` (shells out to the user's configured converter via `spawn_blocking`), `pdf_text` (recovers client metadata from the PDF's own text layer to complement docling's tables), `markdown` (GitHub-table/text block splitter). Shared: `value` (money/rate/qty/date + Cr/Dr parsing), `charges` (charge label → normalized kind), `matching` (investor→company incl. FY-suffix disambiguation, broker/shares/charge/godown/stock-item suggestions). Trade `amount` is always derived as `qty × WAP-before-brokerage` (never the printed after-brokerage total), reconciled against the printed pay-in/pay-out obligation. **Tabular transaction *reports*** (`report`) are accepted **only for corporate actions** — they omit the charge breakdown regular trades need, so a report carrying any normal buy/sell is rejected: **bonus** receipts render (zero-cost stock receipt), **demergers** render (cost-split across the parent's lots — see below), **splits** render (quantity reallocation at unchanged value), **rights issues** render (inventory receipt at a review-entered subscription rate against a suspense ledger), **other corporate actions import as blocked groups** (voucher review pending), dividends are skipped. Pure; DB context is wired in `commands/trades`; persistence in `db/trades.rs`. See *Trade module* below. |
+| `trades/` | Trade import (a separate, independent module reusing only the Tally utilities): parses broker **contract notes** — the only source with a full charge breakdown — into **trade groups**. Formats: the Zerodha `<contract_note>` XML export (`zerodha_xml`), contract notes saved as workbooks (`contract_sheet`, via `sheet` = calamine→string grids), and **PDF** contract notes converted to Markdown by an external tool (docling) then parsed by `contract_md` (broker/format-agnostic — keys off two universal table archetypes: per-ISIN WAP summary, or order-level rows). PDF support: `convert` (shells out to the user's configured converter via `spawn_blocking`), `pdf_text` (recovers client metadata from the PDF's own text layer to complement docling's tables), `markdown` (GitHub-table/text block splitter). Shared: `value` (money/rate/qty/date + Cr/Dr parsing), `charges` (charge label → normalized kind), `charge_split` (splitting a group's aggregated charges across its scrips — evenly / proportional-by-value / custom), `matching` (investor→company incl. FY-suffix disambiguation, broker/shares/charge/godown/stock-item/STCG/LTCG suggestions). Trade `amount` is always derived as `qty × WAP-before-brokerage` (never the printed after-brokerage total), reconciled against the printed pay-in/pay-out obligation. **Capital gains**: charges are per-charge **deductible** (all but STT); on a buy they fold into cost of acquisition, on a sell a separate capital-gains voucher books the LTCG/STCG gain (per-FIFO-batch holding period) against the Shares + capital + STCG/LTCG ledgers. **Tabular transaction *reports*** (`report`) are accepted **only for corporate actions** — they omit the charge breakdown regular trades need, so a report carrying any normal buy/sell is rejected: **bonus** receipts render (zero-cost stock receipt), **demergers** render (cost-split across the parent's lots — see below), **splits** render (quantity reallocation at unchanged value), **rights issues** render (inventory receipt at a review-entered subscription rate against a suspense ledger), **other corporate actions import as blocked groups** (voucher review pending), dividends are skipped. Pure; DB context is wired in `commands/trades`; persistence in `db/trades.rs`. See *Trade module* below. |
 | `ingest/` | Import reconciliation (pure logic, given DB/Tally context by the command layer): `entity` (mask-aware account matching), `dedupe` (idempotency keys), `balance` (continuity + per-row running-balance flags, kept-rows-only), `contra` (same-company inter-account transfer detection — narration mentions another account by masked last-4 or full account number, via `account_in_runs`), `fund_transfer` (cross-company transfer detection — same account-number narration signal as contra, counterpart in another company). |
 | `classify/` | Suggestion engine: rules first, then narration history. (history side still a stub.) **PARKED — inert no-op; see *Current status*.** |
 | `rules/` | Pure matching engine (contains/exact/regex), `CompiledRule`, `first_match`. No I/O. **PARKED — inert no-op; see *Current status*.** |
@@ -461,12 +461,16 @@ Book. Clicking a row expands an inline editor for **company**, **broker
 (pay-in/pay-out obligation) ledger** (hidden for a **bonus** group — it has no
 broker side, and for a **demerger**), **Shares ledger** + **ETF ledger** (each
 flagged "required" only when the group has that kind of trade), a **capital
-ledger** (bonus only — its balancing entry), a **parent stock item** + **cost %
+ledger** (bonus — its balancing entry; **or a sell group** — the capital-gains
+adjustment), **short-/long-term capital-gains ledgers** (sell groups only),
+a **parent stock item** + **cost %
 to the demerged company** (demerger only), a **split ratio** (old : new,
 split only), a **subscription rate** + **suspense ledger** (rights issue only —
 the report prints the market rate, not the price paid), **godown**,
-**narration**, per-trade **stock items** and per-charge
-**expense ledgers** — saved atomically via
+**narration**, per-trade **stock items**, and per-charge
+**expense ledgers** with a **deductible-from-capital-gains toggle** and a
+**split-across-scrips method** (evenly / by value / custom per-scrip amounts) —
+saved atomically via
 `save_trade_review` (rejected once pushed to Tally or while deleted).
 Required-but-empty slots are red-highlighted (`isReady`/the `pending` helper
 mirror the backend block reasons). Stock items and godowns are **name-keyed
@@ -506,9 +510,37 @@ voucher** (matches the verified template) from a single intermediate that also
 produces the preview (`trade::preview`), so XML and UI never diverge: the
 broker ledger is the party side (buys + charges − sells), inventory books
 under an **inventory ledger** (buys Dr / sells Cr, one `INVENTORYALLOCATIONS.LIST`
-per line), **each charge debits its own expense ledger**, and every inventory
-line carries a `BATCHALLOCATIONS.LIST`. A stable `REMOTEID =
-TALLYBRIDGE-TRADE-{groupId}` makes a re-push ALTER, not duplicate.
+per line), and every inventory line carries a `BATCHALLOCATIONS.LIST`. A stable
+`REMOTEID = TALLYBRIDGE-TRADE-{groupId}` makes a re-push ALTER, not duplicate.
+
+**Charges: deductibility + cost-of-acquisition.** A charge can be
+**deductible** from capital gains (all but STT, by default) — toggled per charge
+on Review — and each is split across the group's scrips by a per-charge method
+(`trades::charge_split`: brokerage **evenly**, everything else **proportional**
+by trade value, or **custom** per-scrip amounts). On a **buy**, a scrip's
+deductible charges fold into its **cost of acquisition** (`ADDLAMOUNT` on the
+inventory line + one `ADDITIONALDETAILS.LIST` per charge in the batch), raising
+the Shares/ETF debit; on a **sell** they stay expensed (and reduce the gain in
+the CG voucher below). **Non-deductible** charges (STT) always book to their own
+expense ledger as today. The party math is unchanged — every charge is still
+owed to the broker, deductible ones just move into stock cost rather than an
+expense line. A same-day-buy-fed sell's cost basis includes the buy's folded
+charges (`holdings` seeds the FIFO lot value with them).
+
+**Capital-gains voucher (sell groups).** A plain sell books a **second Journal
+voucher** (`render_cg_message`, `REMOTEID …-CG`, no party ledger) alongside its
+trade voucher. Per consumed FIFO batch: gain = sale value − the batch's stored
+cost (`BatchDraw.cost`) − the deductible sale charges (apportioned by qty),
+classified **LTCG** (held > 365 days) or **STCG** from the batch's acquisition
+date (the `YYYYMMDD` prefix of the batch name, else its `MFDON`) vs the trade
+date. The Shares/ETF ledger is **debited** for the gain-over-cost, the
+investor's **capital ledger credited** for the deductible charges, and the
+**STCG/LTCG income ledgers credited** for the gains — balancing by construction.
+`render_messages` returns both envelopes (trade + CG) and `previews` shows the CG
+as its own card; if the CG can't render (missing STCG/LTCG/capital ledger) the
+whole group blocks so a sell voucher never pushes without its CG voucher. Both
+are pushed together, the group marked pushed only once both land (durable,
+idempotent re-push via the stable REMOTEIDs).
 
 **Bonus** groups (every line a bonus receipt, `is_bonus_group`) render via a
 dedicated path (`render_bonus_message`, same intermediate → preview parity):
@@ -740,9 +772,13 @@ audit), `0013`'s `trade_charges.amount` sign fix (dropped the non-negative
 bonus voucher's balancing 1-paise entry), `0016`'s
 `trade_groups.parent_stock_item` + `demerger_cost_bps` (the demerger's parent
 stock and cost-split ratio), `0017`'s `trade_groups.split_ratio_from` +
-`split_ratio_to` (a split's old : new quantity ratio), and `0018`'s
+`split_ratio_to` (a split's old : new quantity ratio), `0018`'s
 `trade_groups.right_issue_rate` + `suspense_ledger_*` (a rights issue's
-subscription rate and the suspense ledger it credits).
+subscription rate and the suspense ledger it credits), and `0019`'s
+`trade_charges.deductible`/`split_method`/`split_custom` (capital-gains
+deductibility + how a charge splits across scrips) plus
+`trade_groups.stcg_ledger_*`/`ltcg_ledger_*` (the short-/long-term
+capital-gains income ledgers a sell group's CG voucher credits).
 
 - **`tally_companies`** `(name PK, guid, fetched_at)` — cached company list.
 - **`tally_ledgers`** `(guid PK, company, name, parent, is_bank,
@@ -801,7 +837,8 @@ subscription rate and the suspense ledger it credits).
   broker_ledger_name, shares_ledger_guid, shares_ledger_name, etf_ledger_guid,
   etf_ledger_name, capital_ledger_guid, capital_ledger_name, parent_stock_item,
   demerger_cost_bps, split_ratio_from, split_ratio_to, right_issue_rate,
-  suspense_ledger_guid, suspense_ledger_name, godown, net_obligation,
+  suspense_ledger_guid, suspense_ledger_name, stcg_ledger_guid, stcg_ledger_name,
+  ltcg_ledger_guid, ltcg_ledger_name, godown, net_obligation,
   narration, tally_voucher_id, deleted, deleted_comment, created_at)` — one
   voucher-to-be per group; the two
   inventory ledgers (`shares_*` equity, `etf_*` mutual-fund units, migration
@@ -812,7 +849,10 @@ subscription rate and the suspense ledger it credits).
   in basis points moving to the demerged company), `split_ratio_from/to`
   (migration `0017`) are a split's old : new quantity ratio, and
   `right_issue_rate` (1e-4 rupees) + `suspense_ledger_*` (migration `0018`) are a
-  rights issue's subscription rate and the suspense ledger it credits. Soft-deleted when
+  rights issue's subscription rate and the suspense ledger it credits, and
+  `stcg_ledger_*`/`ltcg_ledger_*` (migration `0019`) are the short-/long-term
+  capital-gains income ledgers a sell group's separate CG voucher credits.
+  Soft-deleted when
   superseded by a conflicting re-import or deleted on review (comment required).
 - **`trade_lines`** `(id PK, group_id→trade_groups, isin, symbol,
   security_name, action, corporate_action, quantity≥0, rate, amount≥0,
@@ -821,10 +861,14 @@ subscription rate and the suspense ledger it credits).
   trade-level idempotency identity (indexed, deliberately not unique — lots
   repeat within a file).
 - **`trade_charges`** `(id PK, group_id→trade_groups, kind, name, amount,
-  ledger_guid, ledger_name)` — one row per levy, each booked to its own
-  expense ledger. `amount` is signed (positive = cost, negative = a credit,
-  e.g. a rounding reversal) — migration `0013` dropped the original
-  non-negative `CHECK`.
+  ledger_guid, ledger_name, deductible, split_method, split_custom)` — one row
+  per levy, each booked to its own expense ledger. `amount` is signed (positive
+  = cost, negative = a credit, e.g. a rounding reversal) — migration `0013`
+  dropped the original non-negative `CHECK`. `deductible` (1/0, default STT-off)
+  marks a charge deductible from capital gains; `split_method`
+  (`evenly`/`proportional`/`custom`, brokerage defaults to `evenly` else
+  `proportional`) + `split_custom` (JSON `{lineId: paise}`) say how the charge
+  is attributed across the group's scrips (migration `0019`).
 - **`voucher_log`** `(id PK, entry_id→ledger_entries, request_xml,
   response_xml, ok, created_at)`.
 - **`trade_voucher_log`** `(id PK, group_id→trade_groups, request_xml,
@@ -1052,7 +1096,9 @@ Done — voucher generation & push (the **Push to Tally** screen, **Alt+P**):
 - **Trade-group push is done** (the **Push Trades to Tally** screen, **Alt+U** —
   see *Push Trades to Tally* under the trade module): per-company Stock Summary +
   Voucher Preview tabs, FIFO batch allocations fetched live from Tally,
-  per-company confirm posting one Journal voucher per group. **Bonus** receipts
+  per-company confirm posting one Journal voucher per group (a **sell** group
+  also posts a second **capital-gains** voucher — deductible charges folded into
+  buy cost, per-batch LTCG/STCG on sells). **Bonus** receipts
   push as their zero-cost stock-receipt voucher, **demergers** as their cost-split
   reallocation voucher, **splits** as their quantity reallocation, and **rights
   issues** as their subscription-rate inventory receipt against a suspense ledger
