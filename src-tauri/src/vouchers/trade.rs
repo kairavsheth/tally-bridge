@@ -1717,6 +1717,34 @@ mod tests {
     }
 
     #[test]
+    fn a_capital_loss_reverses_the_cg_posting() {
+        // Sell 4 @100.00 (proceeds 400) from a lot costing 1000.00, with 10.00
+        // deductible brokerage. Taxable loss = 400 − 1000 − 10 = −610. The
+        // posting flips: Shares is credited (to bring the sale back up to cost),
+        // the STCG ledger is debited (the loss), the capital ledger still
+        // credited with the deductible charge.
+        let g = group(
+            vec![line(1, "S1", "sell", 4, 1_000_000)],
+            vec![charge("Brokerage", 1_000, Some("Exps - (Trading) Brokerage"))],
+        );
+        let tally = vec![bal_v("S1", "NJ India Invest Pvt Ltd", "20250501", "2025-05-01", 4, 100_000)];
+        let fifo = fifo_allocate(&tally, std::slice::from_ref(&g));
+        let entries = build_capital_gains(&g, &fifo).unwrap().expect("a CG voucher");
+        let xml = render_cg_message(&g, &entries);
+
+        // Shares credited by cost − proceeds = 600.00 (No = credit).
+        assert!(xml.contains("<LEDGERNAME>Shares</LEDGERNAME>\n <ISDEEMEDPOSITIVE>No"));
+        assert!(xml.contains("<AMOUNT>600.00</AMOUNT>"));
+        // STCG ledger debited by the 610.00 loss (Yes = debit).
+        assert!(xml.contains("<LEDGERNAME>STCG on Sale of Shares / MF</LEDGERNAME>\n <ISDEEMEDPOSITIVE>Yes"));
+        assert!(xml.contains("<AMOUNT>-610.00</AMOUNT>"));
+        // Capital ledger still credited the deductible 10.00.
+        assert!(xml.contains("<LEDGERNAME>Cap - Navin Hasmukhlal Desai</LEDGERNAME>\n <ISDEEMEDPOSITIVE>No"));
+        assert!(xml.contains("<AMOUNT>10.00</AMOUNT>"));
+        assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
+    }
+
+    #[test]
     fn a_sell_group_missing_its_cg_ledger_blocks() {
         let mut g = group(
             vec![line(1, "S1", "sell", 4, 66_200_000)],

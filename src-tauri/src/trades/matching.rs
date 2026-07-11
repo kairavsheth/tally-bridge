@@ -117,8 +117,20 @@ pub fn suggest_ltcg_ledger(ledgers: &[TallyLedger]) -> Option<&TallyLedger> {
 }
 
 /// A capital-gains income ledger whose name contains the `stcg`/`ltcg` word.
+/// With exactly one such ledger, use it; when several match, prefer the one
+/// that also names "shares" (e.g. "STCG on Sale of Shares / MF" over a generic
+/// or property/other-asset STCG ledger), else the first.
 fn suggest_gain_ledger<'a>(ledgers: &'a [TallyLedger], needle: &str) -> Option<&'a TallyLedger> {
-    ledgers.iter().find(|l| contains_word(&norm(&l.name), needle))
+    let matches: Vec<&TallyLedger> =
+        ledgers.iter().filter(|l| contains_word(&norm(&l.name), needle)).collect();
+    if matches.len() <= 1 {
+        return matches.into_iter().next();
+    }
+    matches
+        .iter()
+        .find(|l| contains_word(&norm(&l.name), "shares"))
+        .copied()
+        .or_else(|| matches.into_iter().next())
 }
 
 /// The investor's capital ledger ("Cap - <investor>"), which carries a bonus
@@ -423,6 +435,25 @@ mod tests {
         // would beat it; with no better candidate it is still suggested.
         assert_eq!(suggest_charge_ledger(&ledgers, "stampDuty").unwrap().name, "Stamp Collection");
         assert!(suggest_charge_ledger(&ledgers, "other").is_none());
+    }
+
+    #[test]
+    fn capital_gains_ledgers_prefer_the_shares_one_when_several_match() {
+        // A single STCG/LTCG ledger is used as-is.
+        let one = vec![ledger("STCG on Sale of Shares / MF"), ledger("Shares")];
+        assert_eq!(suggest_stcg_ledger(&one).unwrap().name, "STCG on Sale of Shares / MF");
+        assert!(suggest_ltcg_ledger(&one).is_none());
+
+        // With several, the one that also names "shares" wins over an
+        // other-asset gains ledger (e.g. property).
+        let many = vec![
+            ledger("LTCG on Property"),
+            ledger("LTCG on Sale of Shares / MF"),
+            ledger("STCG on Sale of Shares / MF"),
+            ledger("STCG on Land"),
+        ];
+        assert_eq!(suggest_ltcg_ledger(&many).unwrap().name, "LTCG on Sale of Shares / MF");
+        assert_eq!(suggest_stcg_ledger(&many).unwrap().name, "STCG on Sale of Shares / MF");
     }
 
     #[test]
