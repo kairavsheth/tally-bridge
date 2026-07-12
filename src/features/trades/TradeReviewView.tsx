@@ -794,10 +794,10 @@ function GroupRow({
                     </div>
                   </>
                 )}
-                <div class={`field${pending(!draft.godown, bonus || rightIssue)}`}>
+                <div class={`field${pending(!draft.godown)}`}>
                   <label>
                     Godown (broker / demat)
-                    {(bonus || rightIssue) && <span class="req"> · required</span>}
+                    <span class="req"> · required</span>
                   </label>
                   <RefreshableCombobox
                     options={nameOptions(godowns, draft.godown)}

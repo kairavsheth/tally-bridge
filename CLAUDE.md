@@ -562,7 +562,10 @@ needs the **live Tally holdings** (the parent's lots), so `render_trade_message`
 and `preview` take a `&[StockBatchBalance]`. The user supplies, on Review, the
 **parent stock item** (whose lots are split) and the **cost %** moving to the
 demerged company (stored as `demerger_cost_bps`); the demerged company + total
-quantity come from the report line. For **each** of the parent's current Tally
+quantity come from the report line. Like every group, a demerger/split carries a
+**godown (demat)** and acts **only on that godown's lots** — a corporate action
+reported for one demat never touches another's holding of the same stock. For
+**each** of the parent's current Tally
 batch lots (cost = the batch's `OPENINGVALUE`): the whole lot is **consumed** at
 full cost (Cr), the **retained** parent portion (same qty, `cost − demerged`) is
 re-received (Dr), and the **demerged** company portion (qty = the report total
@@ -579,13 +582,16 @@ stock item, cost %, inventory ledger and matching Tally lots are all present.
 via `build_split(group, tally)` reusing the demerger's `render_reallocation`
 serializer. A split scales quantity by an **old : new ratio** (`split_ratio_from`
 / `split_ratio_to`, given on Review) while keeping each lot's **value unchanged**
-(per-unit rate scales by the inverse): for each Tally lot the whole lot is
-**consumed** at full cost (Cr) and **re-received** at `round(qty × to / from)`
-for the **same** cost (Dr) into a `"{original batch} Split {YYYYMMDD}"` batch
-(mfdon = the split date). It runs on the **group line's own stock item** (no
-parent), books under the group's Shares/ETF ledger, and nets to zero. Zero-cost
-lots stay zero-cost; a lot that rounds to zero shares, or a wholly zero-value
-holding, blocks the group. The demerger's **demerged** stock item
+(per-unit rate scales by the inverse). The **new total is `round(total × to /
+from)` over the whole godown holding**, then distributed across the lots
+(largest-remainder) — **never rounded per lot**, so 50 shares at 10 : 1 give 5,
+not 4. Each lot is **consumed** at full cost (Cr) and **re-received** with its
+distributed quantity (Dr) into a `"{original batch} Split {YYYYMMDD}"` batch
+(mfdon = the split date); a lot whose share rounds to zero is **absorbed into the
+largest lot** (its value carried, so the voucher still balances). It runs on the
+**group line's own stock item** (no parent), books under the group's Shares/ETF
+ledger, and nets to zero. Zero-cost lots stay zero-cost; a wholly zero-value
+holding blocks the group. The demerger's **demerged** stock item
 and the split's stock item are both the report line's own, editable on Review via
 the per-line stock-item dropdown (the report name often differs from Tally's).
 

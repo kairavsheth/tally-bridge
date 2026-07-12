@@ -162,24 +162,38 @@ fn demerge_lots(
     DemergeResult { retained, demerged }
 }
 
-/// The lots a split creates from a stock's `lots`: each lot's quantity scales by
-/// `to/from` (value unchanged) into a `"{orig} Split {YYYYMMDD}"` batch dated
-/// the split date — the projected analogue of `vouchers::trade::build_split`. A
-/// lot rounding to zero shares yields `None` (the renderer blocks that group).
-/// **Batch naming must stay in lockstep with the renderer.**
+/// The lots a split creates from a stock's `lots`: the **new total quantity is
+/// `round(total × to/from)` over the whole holding**, then distributed across
+/// the lots (largest-remainder), never rounded per lot — so 50 shares at 10:1
+/// give 5, not 4. A lot whose share rounds to zero is absorbed into the largest
+/// lot (its value carried). New lots go into a `"{orig} Split {YYYYMMDD}"` batch
+/// dated the split date. The projected analogue of `vouchers::trade::
+/// build_split`; **the total-based math and batch naming must stay in lockstep
+/// with the renderer.** `None` when the whole holding rounds to zero.
 fn split_lots(lots: &[Lot], from: i64, to: i64, date: NaiveDate) -> Option<Vec<Lot>> {
-    let mut out = Vec::with_capacity(lots.len());
-    for l in lots {
-        let new_qty = (l.qty * to + from / 2) / from;
-        if new_qty <= 0 {
-            return None;
+    let total_old: i64 = lots.iter().map(|l| l.qty).sum();
+    let total_new = (total_old * to + from / 2) / from;
+    if total_new <= 0 {
+        return None;
+    }
+    let weights: Vec<i64> = lots.iter().map(|l| l.qty).collect();
+    let new_qtys = largest_remainder(total_new, &weights);
+    let absorb = new_qtys.iter().enumerate().max_by_key(|(_, q)| **q).map(|(i, _)| i)?;
+    let carried: i64 =
+        lots.iter().zip(&new_qtys).filter(|(_, q)| **q == 0).map(|(l, _)| l.value).sum();
+
+    let mut out = Vec::new();
+    for (i, l) in lots.iter().enumerate() {
+        let nq = new_qtys[i];
+        if nq == 0 {
+            continue; // absorbed into the largest lot
         }
         out.push(Lot {
             batch: format!("{} Split {}", l.batch, date.format("%Y%m%d")),
             acquired: Some(date),
             godown: l.godown.clone(),
-            qty: new_qty,
-            value: l.value,
+            qty: nq,
+            value: l.value + if i == absorb { carried } else { 0 },
             from_tally: false,
         });
     }
@@ -202,42 +216,26 @@ fn slot<'a>(
     })
 }
 
-/// Sum a stock item's Tally quantity by godown (only positive lots), for the
-/// corporate-action projections that land in the parent/item's own godowns.
-fn tally_by_godown(tally: &[StockBatchBalance], item: &str) -> Vec<(String, i64)> {
+/// Sum a stock item's Tally quantity in one godown (only positive lots).
+fn tally_qty_in(tally: &[StockBatchBalance], item: &str, godown: &str) -> i64 {
     let want = norm_item(item);
-    let mut map: HashMap<String, i64> = HashMap::new();
-    for b in tally {
-        if b.qty > 0 && norm_item(&b.stock_item) == want {
-            if let Some(gd) = &b.godown {
-                *map.entry(gd.clone()).or_insert(0) += b.qty;
-            }
-        }
-    }
-    let mut v: Vec<(String, i64)> = map.into_iter().collect();
-    v.sort();
-    v
+    tally
+        .iter()
+        .filter(|b| b.qty > 0 && norm_item(&b.stock_item) == want && b.godown.as_deref() == Some(godown))
+        .map(|b| b.qty)
+        .sum()
 }
 
 /// Project current holdings per (stock item, godown): Tally closing qty + net
 /// buys − net sells, with corporate actions folded in the same way the push
-/// does. Bonus and **rights issue** receipts add quantity; a **demerger** adds
-/// the demerged company's shares (apportioned across the parent's godowns, the
-/// parent's own quantity unchanged); a **split** re-scales the quantity by its
-/// ratio. So the Stock Summary matches the batches the vouchers will create.
+/// does (each acts on its group's godown = demat). Bonus and **rights issue**
+/// receipts add quantity; a **demerger** adds the demerged company's shares (the
+/// parent unchanged); a **split** re-scales the quantity by its ratio, rounded
+/// on the **total** holding (so 50 shares at 10:1 give 5, not 4). So the Stock
+/// Summary matches the batches the vouchers will create.
 pub fn project_holdings(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> Vec<HoldingRow> {
-    // Show the godowns the groups' own trades touch, plus (for a demerger or
-    // split) the parent/item's godowns from Tally.
-    let mut godowns: HashSet<String> = groups.iter().filter_map(|g| g.godown.clone()).collect();
-    for g in groups {
-        if is_all(g, crate::trades::is_demerger_line) {
-            if let Some(parent) = g.parent_stock_item.as_deref() {
-                godowns.extend(tally_by_godown(tally, parent).into_iter().map(|(gd, _)| gd));
-            }
-        } else if is_all(g, crate::trades::is_split_line) {
-            godowns.extend(tally_by_godown(tally, &g.trades[0].stock_item).into_iter().map(|(gd, _)| gd));
-        }
-    }
+    // Every group carries a godown; show those godowns' holdings.
+    let godowns: HashSet<&str> = groups.iter().filter_map(|g| g.godown.as_deref()).collect();
 
     let mut rows: HashMap<(String, String), HoldingRow> = HashMap::new();
     for b in tally {
@@ -248,39 +246,33 @@ pub fn project_holdings(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -
     }
 
     for g in groups {
-        // A demerger creates the demerged company's shares in the parent's
-        // godowns; the parent's own quantity is unchanged (retained in full).
+        let Some(godown) = g.godown.as_deref() else { continue };
+        // A demerger creates the demerged company's shares in this godown; the
+        // parent's own quantity is unchanged (retained in full).
         if is_all(g, crate::trades::is_demerger_line) {
-            let Some(parent) = g.parent_stock_item.as_deref() else { continue };
             let demerged_item = &g.trades[0].stock_item;
             let demerged_qty: i64 = g.trades.iter().map(|t| t.quantity).sum();
-            let by_gd = tally_by_godown(tally, parent);
-            let weights: Vec<i64> = by_gd.iter().map(|(_, q)| *q).collect();
-            for ((gd, _), q) in by_gd.iter().zip(largest_remainder(demerged_qty, &weights)) {
-                slot(&mut rows, demerged_item, gd).net_buy += q;
-            }
+            slot(&mut rows, demerged_item, godown).net_buy += demerged_qty;
             continue;
         }
-        // A split re-scales each godown's quantity by old : new.
+        // A split re-scales this godown's holding by old : new (total-based).
         if is_all(g, crate::trades::is_split_line) {
             let (Some(from), Some(to)) = (g.split_ratio_from, g.split_ratio_to) else { continue };
             if from <= 0 || to <= 0 {
                 continue;
             }
             let item = &g.trades[0].stock_item;
-            for (gd, q) in tally_by_godown(tally, item) {
-                let new = (q * to + from / 2) / from;
-                let row = slot(&mut rows, item, &gd);
-                if new >= q {
-                    row.net_buy += new - q;
-                } else {
-                    row.net_sell += q - new;
-                }
+            let old = tally_qty_in(tally, item, godown);
+            let new = (old * to + from / 2) / from;
+            let row = slot(&mut rows, item, godown);
+            if new >= old {
+                row.net_buy += new - old;
+            } else {
+                row.net_sell += old - new;
             }
             continue;
         }
 
-        let Some(godown) = g.godown.as_deref() else { continue };
         for t in &g.trades {
             let row = slot(&mut rows, &t.stock_item, godown);
             match t.action.as_str() {
@@ -357,6 +349,7 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
         Demerge {
             date: NaiveDate,
             group_id: i64,
+            godown: &'a str,
             parent_item: &'a str,
             demerged_item: &'a str,
             demerged_qty: i64,
@@ -365,6 +358,7 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
         Split {
             date: NaiveDate,
             group_id: i64,
+            godown: &'a str,
             item: &'a str,
             from: i64,
             to: i64,
@@ -384,10 +378,12 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
 
     let mut units: Vec<Unit> = Vec::new();
     for g in groups {
-        // A demerger / split transforms the whole opening pool (across godowns);
-        // it doesn't need the group's own godown and emits no per-line lot.
+        // A demerger / split transforms the opening pool for its godown (demat)
+        // and emits no per-line lot. Skip if the godown or its inputs are unset
+        // (the group blocks at render).
         if is_all(g, crate::trades::is_demerger_line) {
-            if let (Some(parent), Some(bps)) = (
+            if let (Some(godown), Some(parent), Some(bps)) = (
+                g.godown.as_deref(),
                 g.parent_stock_item.as_deref().map(str::trim).filter(|s| !s.is_empty()),
                 g.demerger_cost_bps,
             ) {
@@ -395,6 +391,7 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
                 units.push(Unit::Demerge {
                     date: g.trade_date,
                     group_id: g.id,
+                    godown,
                     parent_item: parent,
                     demerged_item: &g.trades[0].stock_item,
                     demerged_qty,
@@ -404,11 +401,14 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
             continue;
         }
         if is_all(g, crate::trades::is_split_line) {
-            if let (Some(from), Some(to)) = (g.split_ratio_from, g.split_ratio_to) {
+            if let (Some(godown), Some(from), Some(to)) =
+                (g.godown.as_deref(), g.split_ratio_from, g.split_ratio_to)
+            {
                 if from > 0 && to > 0 {
                     units.push(Unit::Split {
                         date: g.trade_date,
                         group_id: g.id,
+                        godown,
                         item: &g.trades[0].stock_item,
                         from,
                         to,
@@ -481,8 +481,8 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
                     from_tally: false,
                 });
             }
-            Unit::Demerge { date, parent_item, demerged_item, demerged_qty, bps, .. } => {
-                let parent_lots = take_opening_lots(&mut pool, parent_item);
+            Unit::Demerge { date, godown, parent_item, demerged_item, demerged_qty, bps, .. } => {
+                let parent_lots = take_opening_lots(&mut pool, parent_item, godown);
                 if parent_lots.is_empty() {
                     continue;
                 }
@@ -494,8 +494,8 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
                     pool.entry((demerged_item.to_string(), l.godown.clone())).or_default().push(l);
                 }
             }
-            Unit::Split { date, item, from, to, .. } => {
-                let lots = take_opening_lots(&mut pool, item);
+            Unit::Split { date, godown, item, from, to, .. } => {
+                let lots = take_opening_lots(&mut pool, item, godown);
                 if lots.is_empty() {
                     continue;
                 }
@@ -560,13 +560,14 @@ fn is_all(g: &TradeGroupRow, pred: fn(&str, Option<&str>) -> bool) -> bool {
         && g.trades.iter().all(|t| pred(&t.action, t.corporate_action.as_deref()))
 }
 
-/// Drain a stock's **opening** (Tally) lots from the pool (across all godowns),
-/// leaving this push's own created lots in place. Returns the drained lots; a
-/// demerger/split consumes only these, matching the renderer.
-fn take_opening_lots(pool: &mut HashMap<(String, String), Vec<Lot>>, item: &str) -> Vec<Lot> {
+/// Drain a stock's **opening** (Tally) lots from the pool for one godown (the
+/// demat the corporate action is reported for), leaving this push's own created
+/// lots in place. Returns the drained lots; a demerger/split consumes only
+/// these, matching the renderer.
+fn take_opening_lots(pool: &mut HashMap<(String, String), Vec<Lot>>, item: &str, godown: &str) -> Vec<Lot> {
     let want = norm_item(item);
     let keys: Vec<(String, String)> =
-        pool.keys().filter(|(it, _)| norm_item(it) == want).cloned().collect();
+        pool.keys().filter(|(it, gd)| norm_item(it) == want && gd == godown).cloned().collect();
     let mut taken = Vec::new();
     for k in keys {
         if let Some(v) = pool.get_mut(&k) {
@@ -704,10 +705,10 @@ mod tests {
             bal("ITC", "NJ", "b1", Some("2020-01-01"), 100),
             bal("XYZ", "NJ", "b2", Some("2021-01-01"), 20),
         ];
-        let mut dem = group(1, "2025-01-13", None, vec![ca_line(1, "Demerged Co", 50, "DE-MERGE")]);
+        let mut dem = group(1, "2025-01-13", Some("NJ"), vec![ca_line(1, "Demerged Co", 50, "DE-MERGE")]);
         dem.parent_stock_item = Some("ITC".into());
         dem.demerger_cost_bps = Some(1000);
-        let mut spl = group(2, "2025-02-01", None, vec![ca_line(2, "XYZ", 20, "SPLIT")]);
+        let mut spl = group(2, "2025-02-01", Some("NJ"), vec![ca_line(2, "XYZ", 20, "SPLIT")]);
         spl.split_ratio_from = Some(1);
         spl.split_ratio_to = Some(5);
         let rights = group(3, "2025-03-01", Some("NJ"), vec![ca_line(3, "RCOM", 30, "RIGHT ISSUE")]);
@@ -832,6 +833,36 @@ mod tests {
         let draws = plan.line_draws(2, 2);
         assert_eq!(draws[0].batch, "20210101 Pur Split 20250201");
         assert_eq!(draws.iter().map(|d| d.qty).sum::<i64>(), 60);
+    }
+
+    #[test]
+    fn a_split_rounds_on_the_total_not_per_lot() {
+        // Three lots 15 + 15 + 20 = 50 held via one demat; a 10:1 consolidation
+        // yields 5 shares on the total — not 6, which per-lot rounding of each
+        // 1.5 → 2 would give. So a sell of 5 is covered and 6 is short.
+        let tally = vec![
+            bal("ABC", "NJ", "20200101 Pur", Some("2020-01-01"), 15),
+            bal("ABC", "NJ", "20200601 Pur", Some("2020-06-01"), 15),
+            bal("ABC", "NJ", "20210101 Pur", Some("2021-01-01"), 20),
+        ];
+        let mut spl = group(1, "2025-02-01", Some("NJ"), vec![ca_line(1, "ABC", 50, "SPLIT")]);
+        spl.split_ratio_from = Some(10);
+        spl.split_ratio_to = Some(1);
+
+        let sell5 = group(2, "2025-06-01", Some("NJ"), vec![line(2, "ABC", "sell", 5)]);
+        let plan = fifo_allocate(&tally, &[spl.clone(), sell5]);
+        assert!(!plan.is_short(2));
+        assert_eq!(plan.line_draws(2, 2).iter().map(|d| d.qty).sum::<i64>(), 5);
+
+        let sell6 = group(3, "2025-06-01", Some("NJ"), vec![line(3, "ABC", "sell", 6)]);
+        assert!(fifo_allocate(&tally, &[spl, sell6]).is_short(3));
+
+        // The Stock Summary agrees: 50 → 5.
+        let mut spl2 = group(4, "2025-02-01", Some("NJ"), vec![ca_line(4, "ABC", 50, "SPLIT")]);
+        spl2.split_ratio_from = Some(10);
+        spl2.split_ratio_to = Some(1);
+        let rows = project_holdings(&tally, &[spl2]);
+        assert_eq!(rows.iter().find(|r| r.stock_item == "ABC").unwrap().projected, 5);
     }
 
     #[test]

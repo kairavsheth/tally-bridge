@@ -614,6 +614,8 @@ fn build_demerger(group: &TradeGroupRow, tally: &[StockBatchBalance]) -> Result<
     if !(0..=10_000).contains(&bps) {
         return Err(Error::InvalidInput("the demerger cost % must be between 0 and 100".into()));
     }
+    let godown = non_blank(group.godown.as_deref())
+        .ok_or_else(|| Error::InvalidInput("assign the godown (demat) before pushing".into()))?;
 
     // The demerged company (its stock item / ISIN / total quantity) comes from
     // the report line(s); grouping guarantees one scrip per group.
@@ -631,13 +633,16 @@ fn build_demerger(group: &TradeGroupRow, tally: &[StockBatchBalance]) -> Result<
     let demerged_ledger =
         inventory_ledger(group, head.isin.as_deref(), &head.symbol, head.security_name.as_deref())?;
 
-    // The parent's current Tally lots (name match, ignoring case/spacing).
+    // The parent's current Tally lots in this godown (demat), name match
+    // ignoring case/spacing — a demerger only affects the demat it's reported for.
     let want = norm_item(parent_item);
-    let lots: Vec<&StockBatchBalance> =
-        tally.iter().filter(|b| norm_item(&b.stock_item) == want && b.qty > 0).collect();
+    let lots: Vec<&StockBatchBalance> = tally
+        .iter()
+        .filter(|b| norm_item(&b.stock_item) == want && b.qty > 0 && b.godown.as_deref() == Some(godown))
+        .collect();
     if lots.is_empty() {
         return Err(Error::InvalidInput(format!(
-            "no Tally lots found for the parent stock \"{parent_item}\" — check the stock-item name and that Tally is reachable"
+            "no Tally lots found for the parent stock \"{parent_item}\" in godown \"{godown}\" — check the stock item, godown, and that Tally is reachable"
         )));
     }
     let total_parent_cost: i64 = lots.iter().map(|l| l.value).sum();
@@ -865,9 +870,13 @@ fn is_split_group(group: &TradeGroupRow) -> bool {
 }
 
 /// Build a split as a batch reallocation: consume each Tally lot of the stock
-/// and re-receive it with the quantity scaled by `to/from`, keeping the lot's
-/// cost (so the per-unit rate scales by the inverse and total value is
-/// unchanged). The stock item is the group line's own (editable on Review).
+/// (in this godown) and re-receive it, keeping the lot's cost (so the per-unit
+/// rate scales by the inverse and total value is unchanged). The **new total
+/// quantity is `round(total × to/from)` over the whole godown holding**, then
+/// distributed across the lots (largest-remainder) — never rounded per lot, so
+/// 50 shares at 10:1 give 5, not 4. A lot whose share rounds to zero is
+/// absorbed into the largest lot (its value carried, so the voucher still
+/// balances). The stock item is the group line's own (editable on Review).
 fn build_split(group: &TradeGroupRow, tally: &[StockBatchBalance]) -> Result<Demerger> {
     let from = group.split_ratio_from.filter(|&f| f > 0);
     let to = group.split_ratio_to.filter(|&t| t > 0);
@@ -881,13 +890,17 @@ fn build_split(group: &TradeGroupRow, tally: &[StockBatchBalance]) -> Result<Dem
     let item = non_blank(Some(head.stock_item.as_str()))
         .ok_or_else(|| Error::InvalidInput("assign the stock item being split before pushing".into()))?;
     let ledger = inventory_ledger(group, head.isin.as_deref(), &head.symbol, head.security_name.as_deref())?;
+    let godown = non_blank(group.godown.as_deref())
+        .ok_or_else(|| Error::InvalidInput("assign the godown (demat) before pushing".into()))?;
 
     let want = norm_item(item);
-    let lots: Vec<&StockBatchBalance> =
-        tally.iter().filter(|b| norm_item(&b.stock_item) == want && b.qty > 0).collect();
+    let lots: Vec<&StockBatchBalance> = tally
+        .iter()
+        .filter(|b| norm_item(&b.stock_item) == want && b.qty > 0 && b.godown.as_deref() == Some(godown))
+        .collect();
     if lots.is_empty() {
         return Err(Error::InvalidInput(format!(
-            "no Tally lots found for \"{item}\" — check the stock-item name and that Tally is reachable"
+            "no Tally lots found for \"{item}\" in godown \"{godown}\" — check the stock item, godown, and that Tally is reachable"
         )));
     }
     let total_cost: i64 = lots.iter().map(|l| l.value).sum();
@@ -897,29 +910,26 @@ fn build_split(group: &TradeGroupRow, tally: &[StockBatchBalance]) -> Result<Dem
         ));
     }
 
+    // The new total over the whole godown holding, distributed across the lots.
+    let total_old: i64 = lots.iter().map(|l| l.qty).sum();
+    let total_new = (total_old * to + from / 2) / from;
+    if total_new <= 0 {
+        return Err(Error::InvalidInput(format!(
+            "the {from}:{to} split of {total_old} units rounds to zero shares"
+        )));
+    }
+    let weights: Vec<i64> = lots.iter().map(|l| l.qty).collect();
+    let new_qtys = largest_remainder(total_new, &weights);
+    // The largest new lot absorbs the value of any lot that rounds to zero.
+    let absorb = new_qtys.iter().enumerate().max_by_key(|(_, q)| **q).map(|(i, _)| i).unwrap();
+    let carried: i64 =
+        lots.iter().zip(&new_qtys).filter(|(_, q)| **q == 0).map(|(l, _)| l.value).sum();
+
     let date = group.trade_date;
     let new_batch = |orig: &str| format!("{orig} Split {}", date.format("%Y%m%d"));
 
     let mut invs = Vec::new();
-    for l in &lots {
-        let new_qty = (l.qty * to + from / 2) / from; // round(old × to / from)
-        if new_qty <= 0 {
-            return Err(Error::InvalidInput(format!(
-                "lot \"{}\" ({} units) rounds to zero shares under the {from}:{to} ratio",
-                l.batch, l.qty
-            )));
-        }
-        // Re-receive the scaled quantity at the same cost (Dr, new dated batch).
-        invs.push(DemInv {
-            ledger: ledger.to_string(),
-            is_debit: true,
-            stock_item: item.to_string(),
-            qty: new_qty,
-            cost: l.value,
-            batch: new_batch(&l.batch),
-            mfdon: date,
-            godown: l.godown.clone().unwrap_or_default(),
-        });
+    for (i, l) in lots.iter().enumerate() {
         // Consume the original lot at its full cost (Cr).
         invs.push(DemInv {
             ledger: ledger.to_string(),
@@ -929,6 +939,21 @@ fn build_split(group: &TradeGroupRow, tally: &[StockBatchBalance]) -> Result<Dem
             cost: l.value,
             batch: l.batch.clone(),
             mfdon: l.acquired.unwrap_or(date),
+            godown: l.godown.clone().unwrap_or_default(),
+        });
+        let nq = new_qtys[i];
+        if nq == 0 {
+            continue; // rounds to zero — its value is carried into the largest lot
+        }
+        // Re-receive the distributed quantity at the lot's cost (+ any carried).
+        invs.push(DemInv {
+            ledger: ledger.to_string(),
+            is_debit: true,
+            stock_item: item.to_string(),
+            qty: nq,
+            cost: l.value + if i == absorb { carried } else { 0 },
+            batch: new_batch(&l.batch),
+            mfdon: date,
             godown: l.godown.clone().unwrap_or_default(),
         });
     }
@@ -1900,7 +1925,9 @@ mod tests {
     fn bal_val(item: &str, batch: &str, acquired: &str, qty: i64, value: i64) -> StockBatchBalance {
         StockBatchBalance {
             stock_item: item.into(),
-            godown: Some("Main Location".into()),
+            // Match the `group()` helper's godown — a corporate action only
+            // affects lots in its own godown (demat).
+            godown: Some("NJ India Invest Pvt Ltd".into()),
             batch: batch.into(),
             acquired: Some(NaiveDate::parse_from_str(acquired, "%Y-%m-%d").unwrap()),
             qty,

@@ -129,32 +129,34 @@ export function hasPendingCorporateAction(g: TradeGroupPreview | TradeGroupRow):
   );
 }
 
-/** Everything a group needs before it can become a voucher. The Shares/ETF
- *  ledger is required only when the group has that kind of trade (a mixed note
- *  needs both). A **bonus** group is a zero-cost receipt (no broker/charges, but
- *  a godown + capital ledger); a **demerger** needs its parent stock + cost %; a
- *  **split** its ratio; a **rights issue** its rate + suspense ledger + godown. */
+/** Everything a group needs before it can become a voucher. Every group needs a
+ *  **godown** (it identifies the demat + broker holding the stock) and its
+ *  inventory ledger(s). A **bonus** group is a zero-cost receipt (+ capital
+ *  ledger); a **demerger** needs its parent stock + cost %; a **split** its
+ *  ratio; a **rights issue** its rate + suspense ledger. */
 export function isReady(g: TradeGroupRow): boolean {
   const need = neededInventoryLedgers(g);
   const invOk = (!need.shares || !!g.sharesLedgerGuid) && (!need.etf || !!g.etfLedgerGuid);
+  const godownOk = !!g.godown;
   if (isBonusGroup(g)) {
-    return !!g.company && invOk && !!g.godown && !!g.capitalLedgerGuid;
+    return !!g.company && invOk && godownOk && !!g.capitalLedgerGuid;
   }
   if (isDemergerGroup(g)) {
     return (
       !!g.company &&
       !!g.sharesLedgerGuid &&
       (!need.etf || !!g.etfLedgerGuid) &&
+      godownOk &&
       !!g.parentStockItem &&
       g.demergerCostBps != null
     );
   }
   if (isSplitGroup(g)) {
-    return !!g.company && invOk && g.splitRatioFrom != null && g.splitRatioTo != null;
+    return !!g.company && invOk && godownOk && g.splitRatioFrom != null && g.splitRatioTo != null;
   }
   if (isRightIssueGroup(g)) {
     return (
-      !!g.company && invOk && !!g.godown && !!g.suspenseLedgerGuid && g.rightIssueRate != null
+      !!g.company && invOk && godownOk && !!g.suspenseLedgerGuid && g.rightIssueRate != null
     );
   }
   // A plain sell books a separate capital-gains voucher, needing the investor's
