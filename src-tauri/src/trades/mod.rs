@@ -204,6 +204,12 @@ pub fn is_split_line(action: &str, corporate_action: Option<&str>) -> bool {
     n.starts_with("split") || n.starts_with("consolidat") || n.starts_with("subdiv")
 }
 
+/// Whether a line is a rights issue. Mirrors the renderer's
+/// `is_right_issue_kind`.
+pub fn is_right_issue_line(action: &str, corporate_action: Option<&str>) -> bool {
+    action == "corporateAction" && ca_norm(corporate_action).starts_with("right")
+}
+
 /// A corporate-action label reduced to lowercase alphanumerics for prefix tests.
 fn ca_norm(ca: Option<&str>) -> String {
     ca.map(|k| k.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase())

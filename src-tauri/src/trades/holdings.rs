@@ -202,10 +202,42 @@ fn slot<'a>(
     })
 }
 
-/// Project current holdings per (stock item, godown) for the godowns that the
-/// pending `groups` touch: Tally closing qty + net buys − net sells.
+/// Sum a stock item's Tally quantity by godown (only positive lots), for the
+/// corporate-action projections that land in the parent/item's own godowns.
+fn tally_by_godown(tally: &[StockBatchBalance], item: &str) -> Vec<(String, i64)> {
+    let want = norm_item(item);
+    let mut map: HashMap<String, i64> = HashMap::new();
+    for b in tally {
+        if b.qty > 0 && norm_item(&b.stock_item) == want {
+            if let Some(gd) = &b.godown {
+                *map.entry(gd.clone()).or_insert(0) += b.qty;
+            }
+        }
+    }
+    let mut v: Vec<(String, i64)> = map.into_iter().collect();
+    v.sort();
+    v
+}
+
+/// Project current holdings per (stock item, godown): Tally closing qty + net
+/// buys − net sells, with corporate actions folded in the same way the push
+/// does. Bonus and **rights issue** receipts add quantity; a **demerger** adds
+/// the demerged company's shares (apportioned across the parent's godowns, the
+/// parent's own quantity unchanged); a **split** re-scales the quantity by its
+/// ratio. So the Stock Summary matches the batches the vouchers will create.
 pub fn project_holdings(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> Vec<HoldingRow> {
-    let godowns: HashSet<&str> = groups.iter().filter_map(|g| g.godown.as_deref()).collect();
+    // Show the godowns the groups' own trades touch, plus (for a demerger or
+    // split) the parent/item's godowns from Tally.
+    let mut godowns: HashSet<String> = groups.iter().filter_map(|g| g.godown.clone()).collect();
+    for g in groups {
+        if is_all(g, crate::trades::is_demerger_line) {
+            if let Some(parent) = g.parent_stock_item.as_deref() {
+                godowns.extend(tally_by_godown(tally, parent).into_iter().map(|(gd, _)| gd));
+            }
+        } else if is_all(g, crate::trades::is_split_line) {
+            godowns.extend(tally_by_godown(tally, &g.trades[0].stock_item).into_iter().map(|(gd, _)| gd));
+        }
+    }
 
     let mut rows: HashMap<(String, String), HoldingRow> = HashMap::new();
     for b in tally {
@@ -214,16 +246,54 @@ pub fn project_holdings(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -
             slot(&mut rows, &b.stock_item, godown).tally_qty += b.qty;
         }
     }
+
     for g in groups {
+        // A demerger creates the demerged company's shares in the parent's
+        // godowns; the parent's own quantity is unchanged (retained in full).
+        if is_all(g, crate::trades::is_demerger_line) {
+            let Some(parent) = g.parent_stock_item.as_deref() else { continue };
+            let demerged_item = &g.trades[0].stock_item;
+            let demerged_qty: i64 = g.trades.iter().map(|t| t.quantity).sum();
+            let by_gd = tally_by_godown(tally, parent);
+            let weights: Vec<i64> = by_gd.iter().map(|(_, q)| *q).collect();
+            for ((gd, _), q) in by_gd.iter().zip(largest_remainder(demerged_qty, &weights)) {
+                slot(&mut rows, demerged_item, gd).net_buy += q;
+            }
+            continue;
+        }
+        // A split re-scales each godown's quantity by old : new.
+        if is_all(g, crate::trades::is_split_line) {
+            let (Some(from), Some(to)) = (g.split_ratio_from, g.split_ratio_to) else { continue };
+            if from <= 0 || to <= 0 {
+                continue;
+            }
+            let item = &g.trades[0].stock_item;
+            for (gd, q) in tally_by_godown(tally, item) {
+                let new = (q * to + from / 2) / from;
+                let row = slot(&mut rows, item, &gd);
+                if new >= q {
+                    row.net_buy += new - q;
+                } else {
+                    row.net_sell += q - new;
+                }
+            }
+            continue;
+        }
+
         let Some(godown) = g.godown.as_deref() else { continue };
         for t in &g.trades {
             let row = slot(&mut rows, &t.stock_item, godown);
             match t.action.as_str() {
                 "buy" => row.net_buy += t.quantity,
                 "sell" => row.net_sell += t.quantity,
-                // A bonus receipt adds to the holding (counted like a buy); other
-                // corporate actions never render, so they don't project.
-                "corporateAction" if crate::trades::is_bonus_line(&t.action, t.corporate_action.as_deref()) => {
+                // Bonus and rights-issue receipts add quantity like a buy.
+                "corporateAction"
+                    if crate::trades::is_bonus_line(&t.action, t.corporate_action.as_deref())
+                        || crate::trades::is_right_issue_line(
+                            &t.action,
+                            t.corporate_action.as_deref(),
+                        ) =>
+                {
                     row.net_buy += t.quantity
                 }
                 _ => {}
@@ -623,6 +693,31 @@ mod tests {
         let sbin = rows.iter().find(|r| r.stock_item == "SBIN").unwrap();
         assert_eq!((sbin.tally_qty, sbin.net_buy, sbin.net_sell, sbin.projected), (100, 0, 40, 60));
         assert!(rows.iter().all(|r| r.stock_item != "TCS"));
+    }
+
+    #[test]
+    fn projects_corporate_action_quantities() {
+        // The Stock Summary must fold in every corporate action, not just bonus:
+        // a rights issue adds shares, a demerger creates the demerged company's
+        // shares (parent unchanged), a split re-scales the quantity.
+        let tally = vec![
+            bal("ITC", "NJ", "b1", Some("2020-01-01"), 100),
+            bal("XYZ", "NJ", "b2", Some("2021-01-01"), 20),
+        ];
+        let mut dem = group(1, "2025-01-13", None, vec![ca_line(1, "Demerged Co", 50, "DE-MERGE")]);
+        dem.parent_stock_item = Some("ITC".into());
+        dem.demerger_cost_bps = Some(1000);
+        let mut spl = group(2, "2025-02-01", None, vec![ca_line(2, "XYZ", 20, "SPLIT")]);
+        spl.split_ratio_from = Some(1);
+        spl.split_ratio_to = Some(5);
+        let rights = group(3, "2025-03-01", Some("NJ"), vec![ca_line(3, "RCOM", 30, "RIGHT ISSUE")]);
+
+        let rows = project_holdings(&tally, &[dem, spl, rights]);
+        let proj = |item: &str| rows.iter().find(|r| r.stock_item == item).map(|r| r.projected);
+        assert_eq!(proj("ITC"), Some(100)); // parent retained in full
+        assert_eq!(proj("Demerged Co"), Some(50)); // demerged company received
+        assert_eq!(proj("XYZ"), Some(100)); // 20 × 5 (1:5 split)
+        assert_eq!(proj("RCOM"), Some(30)); // rights issue receipt
     }
 
     #[test]

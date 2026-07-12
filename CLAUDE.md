@@ -500,7 +500,10 @@ Grouped **by company**, with **two tabs** and a **per-company confirm**:
 - **Stock Summary** tab: per (stock item, godown) the projected holding —
   Tally's closing qty **+ pending net buys − net sells** (`trades::holdings::
   project_holdings`) — for the user to eyeball against the broker's holding
-  report before confirming.
+  report before confirming. **All corporate actions are folded in** the same way
+  the push does: bonus/rights-issue receipts add quantity, a demerger creates
+  the demerged company's shares (apportioned across the parent's godowns, parent
+  unchanged), and a split re-scales the quantity by its ratio.
 - **Voucher Preview** tab: each pending group rendered to a structured
   `TradeVoucherPreview` (party/shares/charge lines + batch allocations);
   blocked groups show their reason.
@@ -619,8 +622,10 @@ added `trade_groups.etf_ledger_guid/name`.
 date, `MFDON` = trade date); a **sell** depletes batches **FIFO** by acquisition
 date **then batch name** (undated lots last), drawing from Tally's opening lots
 **and** the batches this push's own earlier buys/bonuses create (same-day buy
-feeds same-day sell; bonus receipts also add to `project_holdings`' projected
-quantity, counted like a buy). **A pending demerger/split in the same push
+feeds same-day sell; `project_holdings` folds in every corporate action —
+bonus/rights receipts add quantity, a demerger adds the demerged company's
+shares, a split re-scales — so the Stock Summary matches this projection). **A
+pending demerger/split in the same push
 transforms the pool** (`fifo_allocate` processes units by date, then phase
 receipt→corporate-action→sell): a demerger **consumes the parent's opening
 (Tally) lots and re-creates** the retained parent lot (full qty, reduced cost)
