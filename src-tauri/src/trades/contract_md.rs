@@ -377,6 +377,13 @@ fn norm_cell(s: &str) -> String {
     s.trim().to_lowercase()
 }
 
+/// Remove all whitespace from a candidate ISIN cell. docling occasionally
+/// splits an ISIN across a space ("INE040A0103 4"); an ISIN is a solid
+/// 12-char token, so collapsing whitespace is always safe.
+fn clean_isin(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
 fn is_isin(s: &str) -> bool {
     let t = s.trim();
     t.len() == 12
@@ -441,15 +448,18 @@ fn parse_summary_table(rows: &[Vec<String>]) -> Vec<TradeLine> {
     let mut out = Vec::new();
     for row in rows.iter().skip(sub_idx + 1) {
         let Some(isin_col) = isin_col else { break };
-        let isin_cell = row.get(isin_col).map(String::as_str).unwrap_or("");
-        if !is_isin(isin_cell) {
+        // docling sometimes injects a stray space inside the ISIN cell
+        // ("INE040A0103 4"); an ISIN never contains whitespace, so collapse it
+        // out before validating (and store the cleaned form).
+        let isin_cell = clean_isin(row.get(isin_col).map(String::as_str).unwrap_or(""));
+        if !is_isin(&isin_cell) {
             continue;
         }
         let symbol = name_col
             .and_then(|i| row.get(i))
             .map(|s| strip_scrip_code(s))
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| isin_cell.to_string());
+            .unwrap_or_else(|| isin_cell.clone());
 
         for (action, qc, rc) in
             [("buy", buy_qty, buy_rate), ("sell", sell_qty, sell_rate)]
@@ -462,7 +472,7 @@ fn parse_summary_table(rows: &[Vec<String>]) -> Vec<TradeLine> {
             }
             out.push(make_line(
                 action,
-                Some(isin_cell.to_string()),
+                Some(isin_cell.clone()),
                 &symbol,
                 qty.abs(),
                 rate,
@@ -1274,5 +1284,45 @@ Trade Date :
     fn looks_like_contract_note_detection() {
         assert!(looks_like_contract_note("CONTRACT NOTE CUM TAX INVOICE"));
         assert!(!looks_like_contract_note("Transaction Report"));
+    }
+
+    // --- docling split an ISIN across a stray space in the per-ISIN summary
+    //     table's ISIN cell ("INE040A0103 4"), so the whole row was rejected
+    //     (no trades). Whitespace is collapsed out before validating. ---
+    #[test]
+    fn summary_table_isin_with_stray_space_is_recovered() {
+        let md = r#"CONTRACT NOTE CUM TAX INVOICE
+
+NJ INDIA INVEST PRIVATE LIMITED
+
+Name of the Client :
+
+SPACE ISIN NAME
+
+Trade Date :
+
+26/06/2025
+
+| Security Description | Security Description | BUY | BUY | BUY | BUY | BUY | SELL | SELL | SELL | SELL | SELL | Net Obligation for ISIN (Before Levies) (Rs)* | Net Obligation for ISIN (Before Levies) (Rs)* |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| ISIN | Security Name/Symbol | Quantity Total BUY | WAP (across exchanges) buy | Broker age per Share | WAP after brokerage | Total BUY Value after brokerage | Quantity Total SELL | WAP (across exchanges) sell | Broker age per Share | WAP after brokerage | Total SELL Value after brokerage | Net Quantity | Net Obligation for ISIN |
+| INE040A0103 4 | HDFC BANK LTD./500180 |  |  |  |  |  | 26 | 2000.0000 | 0.7692 | 1999.2308 | 51980.00 | -26 | 51980.00 |
+"#;
+        let f = parse(md).unwrap();
+        let g = &f.groups[0];
+        assert_eq!(g.trades.len(), 1, "{:?}", g.trades);
+        let t = &g.trades[0];
+        assert_eq!(t.action, "sell");
+        assert_eq!(t.quantity, 26);
+        assert_eq!(t.rate, 20_000_000);
+        assert_eq!(t.isin.as_deref(), Some("INE040A01034")); // space collapsed
+        assert_eq!(t.symbol, "HDFC BANK LTD.");
+    }
+
+    #[test]
+    fn clean_isin_collapses_internal_whitespace() {
+        assert_eq!(clean_isin("INE040A0103 4"), "INE040A01034");
+        assert_eq!(clean_isin("  INE002A01018 "), "INE002A01018");
+        assert!(is_isin(&clean_isin("INE040A0103 4")));
     }
 }
