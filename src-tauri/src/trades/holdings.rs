@@ -460,6 +460,26 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
                         suffix: "Bonus",
                     });
                 }
+                // A rights-issue receipt creates a "{date} Right Issue" batch at
+                // the subscription rate a later sell can draw from.
+                "corporateAction"
+                    if crate::trades::is_right_issue_line(
+                        &t.action,
+                        t.corporate_action.as_deref(),
+                    ) =>
+                {
+                    let rate = g.right_issue_rate.unwrap_or(0);
+                    units.push(Unit::Receipt {
+                        date: g.trade_date,
+                        group_id: g.id,
+                        line_id: t.id,
+                        godown,
+                        stock_item: &t.stock_item,
+                        qty: t.quantity,
+                        value: (t.quantity * rate + 50) / 100, // qty × rate → paise
+                        suffix: "Right Issue",
+                    });
+                }
                 _ => {}
             }
         }
@@ -833,6 +853,24 @@ mod tests {
         let draws = plan.line_draws(2, 2);
         assert_eq!(draws[0].batch, "20210101 Pur Split 20250201");
         assert_eq!(draws.iter().map(|d| d.qty).sum::<i64>(), 60);
+    }
+
+    #[test]
+    fn a_sell_after_a_rights_issue_draws_its_batch() {
+        // A rights issue of 40 SBIN @ ₹150, then a sell of 30 in the same push —
+        // the sale must draw from the "{date} Right Issue" batch it creates, at
+        // the subscription cost basis.
+        let mut ri = group(1, "2025-05-26", Some("NJ"), vec![ca_line(1, "SBIN", 40, "RIGHT ISSUE")]);
+        ri.right_issue_rate = Some(1_500_000); // ₹150.0000 (1e-4 rupees)
+        let sell = group(2, "2025-06-01", Some("NJ"), vec![line(2, "SBIN", "sell", 30)]);
+
+        let plan = fifo_allocate(&[], &[ri, sell]);
+        assert!(!plan.is_short(2));
+        let draws = plan.line_draws(2, 2);
+        assert_eq!(draws[0].batch, "20250526 Right Issue");
+        assert_eq!(draws.iter().map(|d| d.qty).sum::<i64>(), 30);
+        // Cost basis = 30 × ₹150 = ₹4500 = 450000 paise (the subscription rate).
+        assert_eq!(draws.iter().map(|d| d.cost).sum::<i64>(), 450_000);
     }
 
     #[test]

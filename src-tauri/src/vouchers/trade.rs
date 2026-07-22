@@ -645,12 +645,9 @@ fn build_demerger(group: &TradeGroupRow, tally: &[StockBatchBalance]) -> Result<
             "no Tally lots found for the parent stock \"{parent_item}\" in godown \"{godown}\" — check the stock item, godown, and that Tally is reachable"
         )));
     }
-    let total_parent_cost: i64 = lots.iter().map(|l| l.value).sum();
-    if total_parent_cost <= 0 {
-        return Err(Error::InvalidInput(
-            "the parent holding has no acquisition cost to apportion (all lots are zero-cost)".into(),
-        ));
-    }
+    // A wholly zero-cost parent (e.g. bonus shares) is fine: it demerges into
+    // zero-cost retained + zero-cost demerged lots, and the renderer adds a
+    // self-cancelling ±1-paise pair so the otherwise-valueless voucher persists.
 
     // Split the demerged quantity across lots proportionally by lot quantity.
     let weights: Vec<i64> = lots.iter().map(|l| l.qty).collect();
@@ -787,6 +784,16 @@ fn render_reallocation(group_id: i64, d: &Demerger) -> String {
         }
         xml.push_str("</ALLLEDGERENTRIES.LIST>\n");
     }
+    // A wholly zero-value reallocation (every lot zero-cost, e.g. a bonus-share
+    // demerger) carries no monetary amount anywhere — Tally would discard it.
+    // Add a self-cancelling ±1-paise pair on the inventory ledger (Dr 0.01 /
+    // Cr 0.01) so the voucher persists, with zero net effect on the ledger.
+    if let Some(first) = d.invs.first() {
+        if d.invs.iter().all(|i| i.cost == 0) {
+            write_entry(&mut xml, &Entry { ledger: first.ledger.clone(), amount: -1, is_party: false, inventory: Vec::new() });
+            write_entry(&mut xml, &Entry { ledger: first.ledger.clone(), amount: 1, is_party: false, inventory: Vec::new() });
+        }
+    }
     xml.push_str(" </VOUCHER>\n</TALLYMESSAGE>\n");
     xml
 }
@@ -821,9 +828,11 @@ fn write_demerger_inventory(xml: &mut String, inv: &DemInv) {
     xml.push_str(" </INVENTORYALLOCATIONS.LIST>\n");
 }
 
-/// Preview lines mirroring the demerger XML: one per inventory movement.
+/// Preview lines mirroring the demerger XML: one per inventory movement, plus
+/// the self-cancelling ±1-paise pair when the whole voucher is zero-value.
 fn demerger_lines(d: &Demerger) -> Vec<VoucherLine> {
-    d.invs
+    let mut lines: Vec<VoucherLine> = d
+        .invs
         .iter()
         .map(|inv| {
             let signed = if inv.is_debit { -inv.cost } else { inv.cost };
@@ -845,7 +854,14 @@ fn demerger_lines(d: &Demerger) -> Vec<VoucherLine> {
                 }),
             }
         })
-        .collect()
+        .collect();
+    if let Some(first) = d.invs.first() {
+        if d.invs.iter().all(|i| i.cost == 0) {
+            lines.push(VoucherLine { ledger: first.ledger.clone(), amount: -1, is_party: false, inventory: None });
+            lines.push(VoucherLine { ledger: first.ledger.clone(), amount: 1, is_party: false, inventory: None });
+        }
+    }
+    lines
 }
 
 // --- Split (corporate-action) voucher ---------------------------------------
@@ -903,12 +919,8 @@ fn build_split(group: &TradeGroupRow, tally: &[StockBatchBalance]) -> Result<Dem
             "no Tally lots found for \"{item}\" in godown \"{godown}\" — check the stock item, godown, and that Tally is reachable"
         )));
     }
-    let total_cost: i64 = lots.iter().map(|l| l.value).sum();
-    if total_cost <= 0 {
-        return Err(Error::InvalidInput(
-            "the holding has no acquisition cost — a zero-value split can't be booked".into(),
-        ));
-    }
+    // A wholly zero-cost holding (bonus shares) is fine: it re-scales into
+    // zero-cost lots and the renderer's ±1-paise pair keeps the voucher valid.
 
     // The new total over the whole godown holding, distributed across the lots.
     let total_old: i64 = lots.iter().map(|l| l.qty).sum();
@@ -1975,6 +1987,34 @@ mod tests {
         let p = preview(&g, &FifoPlan::default(), &tally);
         assert!(!p.blocked, "{:?}", p.block_reason);
         assert!(p.lines.iter().any(|l| l.ledger == "Shares" && l.inventory.is_some()));
+    }
+
+    #[test]
+    fn a_zero_cost_demerger_renders_with_a_balancing_paise() {
+        // The parent holding is entirely bonus shares (zero cost): it demerges
+        // into zero-cost retained + zero-cost demerged lots. With no monetary
+        // amount anywhere, a self-cancelling ±1-paise pair on the Shares ledger
+        // keeps the voucher from being discarded by Tally.
+        let mut g = group(vec![ca_line(1, "ITC Hotels Ltd", "INE379A01028", "DE-MERGE", 29)], vec![]);
+        g.parent_stock_item = Some("ITC Ltd".into());
+        g.demerger_cost_bps = Some(1351);
+        g.trade_date = NaiveDate::from_ymd_opt(2025, 1, 13).unwrap();
+        let tally = vec![
+            bal_val("ITC Ltd", "20200710 Bonus", "2020-07-10", 10, 0),
+            bal_val("ITC Ltd", "20100812 Bonus", "2010-08-12", 280, 0),
+        ];
+        let xml = render_trade_message(&g, &FifoPlan::default(), &tally).unwrap();
+
+        // The demerged shares still move (quantity), but no cost anywhere.
+        assert!(xml.contains("<STOCKITEMNAME>ITC Hotels Ltd</STOCKITEMNAME>"));
+        assert!(xml.contains("<ACTUALQTY> 28 Nos</ACTUALQTY>"));
+        // The balancing ±1-paise pair persists the otherwise-zero voucher.
+        assert!(xml.contains("<AMOUNT>-0.01</AMOUNT>"));
+        assert!(xml.contains("<AMOUNT>0.01</AMOUNT>"));
+        assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
+
+        let p = preview(&g, &FifoPlan::default(), &tally);
+        assert!(!p.blocked, "{:?}", p.block_reason);
     }
 
     #[test]

@@ -575,7 +575,12 @@ batch with **mfdon = the demerge date** (so the original-date prefix keeps FIFO
 order — see *Batches*). Zero-cost (bonus/gift) lots split to zero-cost lots (no
 RATE/AMOUNT). Both stocks book under the group's **Shares/ETF** ledger (routed by
 ISIN), so a single-Shares book collapses to one Shares-Dr / one Shares-Cr line
-that nets to zero; the voucher balances by construction. Blocked until the parent
+that nets to zero; the voucher balances by construction. When the **whole**
+holding is zero-cost (every parent lot a bonus lot), the reallocation carries no
+monetary amount anywhere, so `render_reallocation` appends a **self-cancelling
+±1-paise pair** on the inventory ledger (Dr 0.01 / Cr 0.01) — otherwise Tally
+discards the valueless voucher — with zero net ledger effect (the same trick as
+the bonus voucher, and shared by split). Blocked until the parent
 stock item, cost %, inventory ledger and matching Tally lots are all present.
 
 **Split** groups (every line a SPLIT / consolidation, `is_split_group`) render
@@ -624,8 +629,10 @@ ledger) and editable per group on the Review Trades screen; migration `0014`
 added `trade_groups.etf_ledger_guid/name`.
 
 **Batches** (`trades::holdings`): a **buy** creates a new batch
-`"{YYYYMMDD} Pur"` and a **bonus** receipt a `"{YYYYMMDD} Bonus"` batch (trade
-date, `MFDON` = trade date); a **sell** depletes batches **FIFO** by acquisition
+`"{YYYYMMDD} Pur"`, a **bonus** receipt a `"{YYYYMMDD} Bonus"` batch, and a
+**rights issue** a `"{YYYYMMDD} Right Issue"` batch at the subscription rate — so
+shares acquired via a corporate action in the same push can be **sold** in that
+push (trade date, `MFDON` = trade date); a **sell** depletes batches **FIFO** by acquisition
 date **then batch name** (undated lots last), drawing from Tally's opening lots
 **and** the batches this push's own earlier buys/bonuses create (same-day buy
 feeds same-day sell; `project_holdings` folds in every corporate action —
