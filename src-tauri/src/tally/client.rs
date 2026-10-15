@@ -154,6 +154,40 @@ impl TallyClient {
         super::xml::parse_stock_holdings(&response)
     }
 
+    /// Every stock item of a company with its NSE/BSE ticker fields (the Tally
+    /// Bridge TDL's `TBNSE`/`TBBSE`). Always fetched live.
+    pub async fn fetch_stock_tickers(&self, company: &str) -> Result<Vec<super::xml::StockTickers>> {
+        let response = self.post_xml(super::xml::stock_tickers_request(company)).await?;
+        super::xml::parse_stock_tickers(&response)
+    }
+
+    /// Stock groups of a company (the new-stock-item group picker).
+    pub async fn fetch_stock_groups(&self, company: &str) -> Result<Vec<TallyMasterRef>> {
+        let response = self.post_xml(super::xml::stock_groups_request(company)).await?;
+        super::xml::parse_masters(&response, "STOCKGROUP")
+    }
+
+    /// Account groups of a company with their parents (group roles cover
+    /// subgroups through this tree).
+    pub async fn fetch_account_groups(&self, company: &str) -> Result<Vec<TallyMasterRef>> {
+        let response = self.post_xml(super::xml::account_groups_request(company)).await?;
+        super::xml::parse_masters(&response, "GROUP")
+    }
+
+    /// Create a stock item (the user's investment-item shape + tickers).
+    pub async fn create_stock_item(&self, company: &str, name: &str, group: &str, nse: &str, bse: &str) -> Result<()> {
+        let envelope = super::xml::create_stock_item_envelope(company, name, group, nse, bse);
+        let response = self.post_xml(envelope).await?;
+        super::xml::parse_import_response(&response)
+    }
+
+    /// Write a stock item's NSE/BSE ticker fields (blank clears one).
+    pub async fn set_stock_tickers(&self, company: &str, stock_item: &str, nse: &str, bse: &str) -> Result<()> {
+        let envelope = super::xml::alter_stock_tickers_envelope(company, stock_item, nse, bse);
+        let response = self.post_xml(envelope).await?;
+        super::xml::parse_import_response(&response)
+    }
+
     /// Post one voucher `<TALLYMESSAGE>` to a company and return the **raw**
     /// response body, so the caller can both log it and parse it for errors.
     /// One voucher per envelope keeps per-entry acknowledgment isolated.

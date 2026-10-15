@@ -6,11 +6,14 @@
 //!   ------------------------------------------------------------------
 //!   csv_import/  bank statement parsing
 //!   trades/      broker contract-note / trade-report parsing + matching
+//!   corporate_actions/  market-data corporate actions (BharatStock API) → trade groups
+//!   learn/       human-in-the-loop kNN assignment learner (pure, reusable)
 //!   classify/    suggestion engine (rules + history)
 //!   rules/       narration matching rule engine (pure, no I/O)
 //!   vouchers/    voucher XML generation from classified transactions
 //!   tally/       HTTP client + XML envelopes for Tally's local XML API
 //!   auth/        passkey login and DB key derivation
+//!   group_roles  which Tally groups play which role (bank, OD, cash, shares, ETF …)
 //!   ------------------------------------------------------------------
 //!   db/          encrypted SQLite (SQLCipher) connection + migrations
 //!   models       serde domain types shared with the frontend
@@ -19,11 +22,14 @@
 mod auth;
 mod classify;
 mod commands;
+mod corporate_actions;
 mod csv_import;
 mod db;
 mod error;
 mod expense;
+mod group_roles;
 mod ingest;
+mod learn;
 mod models;
 mod rules;
 mod state;
@@ -96,9 +102,22 @@ pub fn run() {
             commands::trades::import_trade_files,
             commands::trades::confirm_trade_import,
             commands::trades::list_trade_groups,
-            commands::trades::save_trade_review,
             commands::trades::delete_trade_group,
             commands::trades::restore_trade_group,
+            commands::trade_classify::classify_trade_groups,
+            commands::trade_classify::trade_review_items,
+            commands::trade_classify::record_trade_decisions,
+            commands::trade_classify::unreview_trade_slots,
+            commands::trade_classify::trade_routine_ledgers,
+            commands::trade_classify::set_trade_routine_ledger,
+            commands::trade_classify::set_trade_narration,
+            commands::trade_classify::set_trade_charge_deductible,
+            commands::trade_classify::trade_deductible_defaults,
+            commands::trade_classify::set_trade_deductible_default,
+            commands::trade_classify::save_trade_advanced_edit,
+            commands::trade_classify::trade_source_info,
+            commands::trade_classify::trade_source,
+            commands::trade_classify::attach_trade_source,
             commands::tally::tally_ping,
             commands::tally::get_tally_connection,
             commands::tally::set_tally_connection,
@@ -106,10 +125,29 @@ pub fn run() {
             commands::tally::fetch_ledgers,
             commands::tally::fetch_stock_items,
             commands::tally::fetch_godowns,
+            commands::group_roles::get_group_roles,
+            commands::group_roles::set_group_roles,
             commands::vouchers::push_summary,
             commands::vouchers::push_vouchers,
             commands::trade_vouchers::trade_push_overview,
             commands::trade_vouchers::push_trade_vouchers,
+            commands::corporate_actions::fetch_corporate_actions,
+            commands::corporate_actions::ca_overview,
+            commands::corporate_actions::add_ca_api_key,
+            commands::corporate_actions::remove_ca_api_key,
+            commands::corporate_actions::set_ca_initial_from,
+            commands::corporate_actions::ca_stock_mappings,
+            commands::corporate_actions::set_ca_stock_tickers,
+            commands::stock_items::stock_item_draft,
+            commands::stock_items::create_stock_item,
+            commands::corporate_actions::confirm_ca_stock,
+            commands::corporate_actions::refetch_ca_stock,
+            commands::corporate_actions::list_corporate_actions,
+            commands::corporate_actions::set_ca_action,
+            commands::corporate_actions::set_ca_holding,
+            commands::corporate_actions::ignore_corporate_action,
+            commands::corporate_actions::unignore_corporate_action,
+            commands::corporate_actions::create_ca_vouchers,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

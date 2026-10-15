@@ -1,11 +1,13 @@
 import { useEffect, useState } from "preact/hooks";
+import type { QueryItem } from "./features/trades/tradeFilter";
 import { authStatus, lockDatabase } from "./lib/ipc";
 import type { AuthStatus } from "./lib/types";
 import { UnlockView } from "./features/auth/UnlockView";
 import { ImportView } from "./features/import/ImportView";
 import { ExpenseImportView } from "./features/expense/ExpenseImportView";
 import { TradeImportView } from "./features/trades/TradeImportView";
-import { TradeReviewView } from "./features/trades/TradeReviewView";
+import { TradeClassifyView } from "./features/trades/TradeClassifyView";
+import { CorporateActionsView } from "./features/corporateActions/CorporateActionsView";
 import { ClassifyView } from "./features/classify/ClassifyView";
 // PARKED: the Classification Rules screen is hidden until the rules engine is
 // finished (rule persistence is unimplemented, so it would be a no-op). Keep
@@ -19,7 +21,8 @@ type Screen =
   | "import"
   | "expense"
   | "trades"
-  | "tradeReview"
+  | "tradeClassify"
+  | "corporateActions"
   | "classify"
   | "rules"
   | "vouchers"
@@ -55,7 +58,8 @@ const MENU: MenuGroup[] = [
     heading: "Trades",
     items: [
       { id: "trades", label: "Import Trades", access: "t" },
-      { id: "tradeReview", label: "Review Trades", access: "w" },
+      { id: "tradeClassify", label: "Classify Trades", access: "c" },
+      { id: "corporateActions", label: "Corporate Actions", access: "a" },
       { id: "tradeVouchers", label: "Push Trades to Tally", access: "u" },
     ],
   },
@@ -86,6 +90,25 @@ function withAccessKey(label: string, access: string) {
 
 export function App() {
   const [screen, setScreen] = useState<Screen>("import");
+  // Bumped with each hand-off so Classify Trades remounts on the new filter.
+  const [tradeClassifyOpen, setTradeClassifyOpen] = useState<{ items: QueryItem[]; n: number } | null>(
+    null
+  );
+
+  /** Import Trades → Classify Trades, filtered to the just-imported files. */
+  const openImportedTrades = (importIds: number[]) => {
+    setTradeClassifyOpen((o) => ({
+      n: (o?.n ?? 0) + 1,
+      items: importIds.map((id) => ({ field: "import", op: "eq", key: null, value: String(id), negate: false })),
+    }));
+    setScreen("tradeClassify");
+  };
+
+  const go = (s: Screen) => {
+    // A screen switch from the menu opens Classify Trades on its default query.
+    setTradeClassifyOpen(null);
+    setScreen(s);
+  };
   const [auth, setAuth] = useState<AuthStatus | null>(null);
 
   useEffect(() => {
@@ -123,7 +146,7 @@ export function App() {
     const target = MENU_ITEMS.find((m) => m.access === k);
     if (target) {
       e.preventDefault();
-      setScreen(target.id);
+      go(target.id);
     }
   };
 
@@ -151,7 +174,7 @@ export function App() {
                 <button
                   key={m.id}
                   class={screen === m.id ? "gateway-item active" : "gateway-item"}
-                  onClick={() => setScreen(m.id)}
+                  onClick={() => go(m.id)}
                 >
                   {withAccessKey(m.label, m.access)}
                 </button>
@@ -169,8 +192,13 @@ export function App() {
         <main class="content">
           {screen === "import" && <ImportView />}
           {screen === "expense" && <ExpenseImportView />}
-          {screen === "trades" && <TradeImportView />}
-          {screen === "tradeReview" && <TradeReviewView />}
+          {screen === "trades" && (
+            <TradeImportView onImported={openImportedTrades} onOpenCorporateActions={() => go("corporateActions")} />
+          )}
+          {screen === "corporateActions" && <CorporateActionsView onOpenPush={() => go("tradeVouchers")} />}
+          {screen === "tradeClassify" && (
+            <TradeClassifyView key={tradeClassifyOpen?.n ?? 0} initialItems={tradeClassifyOpen?.items} />
+          )}
           {screen === "classify" && <ClassifyView />}
           {/* PARKED (see import above): {screen === "rules" && <RulesView />} */}
           {screen === "vouchers" && <VouchersView />}

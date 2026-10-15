@@ -52,7 +52,7 @@ pub async fn import_statement(
     // closing so they are in the same convention as the transactions
     // (deposits/payments +, withdrawals/purchases −). Negating only the
     // opening left the closing comparing against a sign-flipped computed value.
-    if ledger.parent.as_deref().is_some_and(crate::tally::xml::is_od_group) {
+    if ledger.is_od {
         let mut adjusted = false;
         if let Some(o) = parsed.balances.opening {
             parsed.balances.opening = Some(-o);

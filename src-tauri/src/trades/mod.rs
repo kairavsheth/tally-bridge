@@ -15,17 +15,22 @@
 //! group (net charges over all its trades). Each group later becomes one Tally
 //! voucher.
 //!
-//! **Tabular transaction *reports*** (`report`) are accepted only for
-//! **corporate actions** — they omit the charge breakdown regular trades need,
-//! so a report carrying any normal buy/sell is rejected. Bonus-share receipts
-//! render (zero-cost stock receipt); other corporate actions import as blocked
-//! groups pending their voucher review; dividends are skipped.
+//! **Only contract notes are imported** — in any of the formats above, plus
+//! CSV and Markdown. Transaction *reports* (and with them corporate actions,
+//! IPO allotments and off-market transfers) are **parked**: a file that isn't
+//! a contract note is rejected, and a contract-note line that isn't a plain
+//! buy/sell is a reconciliation issue.
 //!
-//! Pure parsing lives here — DB lookups (idempotency conflicts, ledger
-//! matching) are wired in `commands::trades`.
+//! Every parse is checked by `reconcile` (figures + completeness); a file
+//! with issues is handed to the Claude Code fallback (`ai_fix`) for a
+//! corrected extraction, which is then re-reconciled.
+//!
+//! Pure parsing lives here — DB lookups (duplicates) are wired in
+//! `commands::trades`.
 
 pub mod charge_split;
 pub mod charges;
+pub mod classify;
 pub mod contract_md;
 mod contract_sheet;
 pub mod convert;
@@ -33,7 +38,8 @@ pub mod holdings;
 mod markdown;
 pub mod matching;
 pub mod pdf_text;
-mod report;
+pub mod reconcile;
+pub mod ai_fix;
 mod sheet;
 mod value;
 mod zerodha_xml;
@@ -46,19 +52,20 @@ use chrono::NaiveDate;
 
 pub use sheet::Sheet;
 
-/// A parsed trade group before DB context (matching, conflicts) is applied.
+/// One parsed contract note (a trade group) before it is saved.
 #[derive(Debug, Clone)]
 pub struct ParsedTradeGroup {
     pub investor: String,
     pub demat: Option<String>,
     pub trade_date: NaiveDate,
     pub contract_no: Option<String>,
-    /// contractNote | report
-    pub source_kind: String,
     pub trades: Vec<TradeLine>,
     pub charges: Vec<TradeCharge>,
     /// Net receivable/(payable) as printed, signed paise.
     pub net_obligation: Option<i64>,
+    /// Pay-in/pay-out obligation (net trade value before levies, sells −
+    /// buys) as printed, signed paise — kept for reconciliation only.
+    pub obligation: Option<i64>,
 }
 
 /// A parsed file: the broker it names (slug, "" when it doesn't) and its
@@ -67,49 +74,77 @@ pub struct ParsedTradeGroup {
 pub struct ParsedTradeFile {
     pub broker: String,
     pub groups: Vec<ParsedTradeGroup>,
-    pub skipped_dividends: usize,
     pub warnings: Vec<String>,
 }
 
-/// Parse one file by shape: `.xml` must be a `<contract_note>` export; `.md`
-/// is a PDF converted to Markdown; workbooks/CSVs must carry a contract-note
-/// banner. A workbook/CSV that is a plain transaction *report* is rejected —
-/// reports omit charges, so they can't be imported (see the module docs).
+/// File extensions accepted as contract notes.
+pub const CONTRACT_NOTE_EXTENSIONS: &[&str] = &["pdf", "xml", "xlsx", "xls", "csv", "md"];
+
+/// Parse one non-PDF contract note by shape: `.xml` must be a
+/// `<contract_note>` export; `.md` is a contract note already converted to
+/// Markdown; workbooks/CSVs must carry a contract-note banner. Anything else
+/// (notably a transaction *report*) is rejected — reports omit charges, and
+/// the corporate actions they carry are parked.
 pub fn parse_file(path: &Path, bytes: &[u8]) -> Result<ParsedTradeFile> {
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    if ext == "xml" {
-        let text = String::from_utf8_lossy(bytes);
-        return zerodha_xml::parse(&text);
-    }
-    if ext == "md" {
-        let text = String::from_utf8_lossy(bytes);
-        if !contract_md::looks_like_contract_note(&text) {
-            return Err(Error::InvalidInput(format!(
-                "{}: not a contract note",
-                path.display()
-            )));
+    match ext.as_str() {
+        "xml" => zerodha_xml::parse(&String::from_utf8_lossy(bytes)),
+        "md" => {
+            let text = String::from_utf8_lossy(bytes);
+            if !contract_md::looks_like_contract_note(&text) {
+                return Err(Error::InvalidInput("not a contract note (no \"contract note\" heading)".into()));
+            }
+            contract_md::parse(&text)
         }
-        return contract_md::parse(&text);
+        "xlsx" | "xls" | "csv" => {
+            let sheets = sheet::read_sheets(path, bytes)?;
+            if sheets.is_empty() {
+                return Err(Error::InvalidInput("no readable sheets found".into()));
+            }
+            if !sheets.iter().any(contract_sheet::looks_like_contract_note) {
+                return Err(Error::InvalidInput(
+                    "not a contract note (no \"CONTRACT NOTE\" banner) — transaction reports \
+                     are not imported"
+                        .into(),
+                ));
+            }
+            contract_sheet::parse(&sheets)
+        }
+        other => Err(Error::InvalidInput(format!(
+            "unsupported file type '.{other}' — contract notes are imported from {}",
+            CONTRACT_NOTE_EXTENSIONS.join(", ")
+        ))),
     }
-    let sheets = sheet::read_sheets(path, bytes)?;
-    if sheets.is_empty() {
-        return Err(Error::InvalidInput(format!(
-            "{}: no readable sheets found",
-            path.display()
-        )));
+}
+
+/// The workbook/CSV grid as plain tab-separated text, one block per sheet —
+/// a readable rendering of a spreadsheet for the Claude Code fallback (which
+/// can't open `.xlsx` itself).
+pub fn sheets_as_text(path: &Path, bytes: &[u8]) -> Option<String> {
+    let sheets = sheet::read_sheets(path, bytes).ok()?;
+    let mut out = String::new();
+    for s in &sheets {
+        out.push_str(&format!("=== sheet: {} ===\n", s.name));
+        for row in &s.rows {
+            out.push_str(&row.join("\t"));
+            out.push('\n');
+        }
+        out.push('\n');
     }
-    if sheets.iter().any(contract_sheet::looks_like_contract_note) {
-        contract_sheet::parse(&sheets)
-    } else {
-        // A tabular transaction report: accepted only for **corporate actions**
-        // (bonus renders; other CAs import as blocked groups). A report that
-        // carries any normal buy/sell is rejected — reports omit the charge
-        // breakdown regular trades need, so those come from contract notes.
-        report::parse(&sheets)
-    }
+    Some(out)
+}
+
+/// Intermediate artifacts of the PDF pipeline, kept so the Claude Code
+/// fallback can see what the deterministic parse saw.
+#[derive(Debug, Default, Clone)]
+pub struct PdfArtifacts {
+    /// The converter's Markdown (None when conversion failed).
+    pub markdown: Option<String>,
+    /// The PDF's own text layer (None when it has none).
+    pub text_layer: Option<String>,
 }
 
 /// Parse a contract-note PDF: convert it to Markdown with the user's
@@ -118,25 +153,37 @@ pub fn parse_file(path: &Path, bytes: &[u8]) -> Result<ParsedTradeFile> {
 /// the PDF's own text layer (docling preserves the tables; the text layer
 /// keeps `Label : value` lines docling may scramble). Async because the
 /// converter is an external process; runs before any DB lock is taken.
+/// The artifacts come back even when the parse fails.
 pub async fn parse_pdf(
     command: &str,
     args_template: &str,
     pdf_bytes: &[u8],
     tag: &str,
-) -> Result<ParsedTradeFile> {
-    let md = convert::pdf_to_markdown(command, args_template, pdf_bytes, tag).await?;
+) -> (Result<ParsedTradeFile>, PdfArtifacts) {
+    let mut art = PdfArtifacts {
+        markdown: None,
+        text_layer: pdf_text::extract_text(pdf_bytes).ok().filter(|t| !t.trim().is_empty()),
+    };
+    let md = match convert::pdf_to_markdown(command, args_template, pdf_bytes, tag).await {
+        Ok(md) => md,
+        Err(e) => return (Err(e), art),
+    };
+    art.markdown = Some(md.clone());
     if !contract_md::looks_like_contract_note(&md) {
-        return Err(Error::InvalidInput(
-            "the converted PDF is not a contract note (no \"contract note\" heading)".into(),
-        ));
+        return (
+            Err(Error::InvalidInput(
+                "the converted PDF is not a contract note (no \"contract note\" heading)".into(),
+            )),
+            art,
+        );
     }
     // Merge metadata: markdown first (authoritative for table-borne fields),
     // then fill any gaps from the PDF text layer.
     let mut meta = contract_md::extract_meta(&md);
-    if let Ok(text) = pdf_text::extract_text(pdf_bytes) {
-        meta.fill_from(pdf_text::meta_from_text_layer(&text));
+    if let Some(text) = &art.text_layer {
+        meta.fill_from(pdf_text::meta_from_text_layer(text));
     }
-    contract_md::parse_with_meta(&md, meta)
+    (contract_md::parse_with_meta(&md, meta), art)
 }
 
 /// Normalize a free-text broker name to a stable slug used in idempotency
@@ -208,6 +255,23 @@ pub fn is_split_line(action: &str, corporate_action: Option<&str>) -> bool {
 /// `is_right_issue_kind`.
 pub fn is_right_issue_line(action: &str, corporate_action: Option<&str>) -> bool {
     action == "corporateAction" && ca_norm(corporate_action).starts_with("right")
+}
+
+/// Whether a line is a merger / amalgamation (the holding is replaced by the
+/// merged-into company's shares). Mirrors the renderer's `is_merger_kind`.
+pub fn is_merger_line(action: &str, corporate_action: Option<&str>) -> bool {
+    if action != "corporateAction" {
+        return false;
+    }
+    let n = ca_norm(corporate_action);
+    n.starts_with("merg") || n.starts_with("amalgam")
+}
+
+/// Whether a line is a share **buyback** — a `sell` line (FIFO draws the
+/// shares out) labelled BUYBACK by the corporate-actions module. It renders as
+/// dividend income + a capital loss, not as a sale.
+pub fn is_buyback_line(action: &str, corporate_action: Option<&str>) -> bool {
+    action == "sell" && ca_norm(corporate_action).starts_with("buyback")
 }
 
 /// A corporate-action label reduced to lowercase alphanumerics for prefix tests.
@@ -291,7 +355,7 @@ mod tests {
             let bytes = std::fs::read(&path).unwrap();
             let parsed = match parse_file(&path, &bytes) {
                 Ok(p) => p,
-                // Transaction reports are parked and now rejected — that's expected.
+                // Transaction reports are parked and rejected — that's expected.
                 Err(e) if e.to_string().contains("contract note") => {
                     println!("{}: parked/rejected ({e})", path.file_name().unwrap().to_string_lossy());
                     continue;
@@ -300,13 +364,13 @@ mod tests {
             };
             let trades: usize = parsed.groups.iter().map(|g| g.trades.len()).sum();
             println!(
-                "{}: broker={} groups={} trades={} dividends_skipped={} warnings={:?}",
+                "{}: broker={} groups={} trades={} warnings={:?} issues={:?}",
                 path.file_name().unwrap().to_string_lossy(),
                 parsed.broker,
                 parsed.groups.len(),
                 trades,
-                parsed.skipped_dividends,
                 parsed.warnings,
+                reconcile::check(&parsed),
             );
             for g in parsed.groups.iter().take(3) {
                 println!(
@@ -348,6 +412,7 @@ mod tests {
             let tag = path.file_stem().unwrap().to_string_lossy();
             let parsed = rt
                 .block_on(parse_pdf(&command, &args, &bytes, &tag))
+                .0
                 .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             let g = &parsed.groups[0];
             println!(

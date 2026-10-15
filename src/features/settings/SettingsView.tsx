@@ -1,4 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
+import { CaSettingsSection } from "../corporateActions/CaSettingsSection";
+import { GroupRolesSection } from "./GroupRolesSection";
 import { Combobox, type ComboOption } from "../../components/Combobox";
 import {
   authStatus,
@@ -163,9 +165,14 @@ export function SettingsView() {
 
       <TallyConnectionSection />
 
+      <GroupRolesSection />
+
       <IntercompanyLinksSection />
 
       <TradeConverterSection />
+
+      <TradeAiFixSection />
+      <CaSettingsSection />
     </section>
   );
 }
@@ -356,6 +363,80 @@ function TradeConverterSection() {
             value={args}
             disabled={!loaded}
             onInput={(e) => setArgs((e.target as HTMLInputElement).value)}
+          />
+        </div>
+      </div>
+      <div class="btn-row">
+        <button class="primary" disabled={busy || !loaded} onClick={save}>
+          {busy ? "Saving…" : "Save"}
+        </button>
+      </div>
+      {note && <p class="cache-note">{note}</p>}
+      {error && <p class="error">{error}</p>}
+    </>
+  );
+}
+
+/** Settings key + default of the Claude Code fallback command (mirrors the
+ *  Rust `trades::ai_fix::AI_COMMAND_KEY` / `DEFAULT_AI_COMMAND`). */
+const AI_FIX_COMMAND_KEY = "trades.aiFixCommand";
+const DEFAULT_AI_FIX_COMMAND = "claude";
+
+/** The Claude Code CLI used to correct contract notes that don't reconcile. */
+function TradeAiFixSection() {
+  const [command, setCommand] = useState("");
+  const [loaded, setLoaded] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    getSetting(AI_FIX_COMMAND_KEY)
+      .then((c) => setCommand(c ?? DEFAULT_AI_FIX_COMMAND))
+      .catch((e) => setError(String(e)))
+      .finally(() => setLoaded(true));
+  }, []);
+
+  const save = async () => {
+    setBusy(true);
+    setError(null);
+    setNote(null);
+    try {
+      await setSetting(AI_FIX_COMMAND_KEY, command.trim());
+      setNote("Saved.");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <h3>Trade import — Claude Code fallback</h3>
+      <p class="placeholder small">
+        Every contract note is reconciled after parsing. One that doesn't reconcile (or can't be
+        parsed) is handed to the{" "}
+        <a href="https://docs.claude.com/en/docs/claude-code/overview" target="_blank" rel="noreferrer">
+          Claude Code
+        </a>{" "}
+        CLI (<code>claude -p --output-format json</code>, read-only tools) in an isolated temporary
+        folder holding only that file, the extracted data and the reconciliation errors; its
+        corrected extraction is reconciled again before it can be imported. Install Claude Code and
+        sign in once in a terminal. Leave the command blank to disable the fallback (such files then
+        can't be imported). Use a full path if the app can't find <code>claude</code> on its PATH.
+      </p>
+      <div class="import-inputs">
+        <div class="field">
+          <label for="ai-fix-cmd">Command</label>
+          <input
+            id="ai-fix-cmd"
+            class="text-input mono"
+            type="text"
+            placeholder="claude  (or a full path)"
+            value={command}
+            disabled={!loaded}
+            onInput={(e) => setCommand((e.target as HTMLInputElement).value)}
           />
         </div>
       </div>

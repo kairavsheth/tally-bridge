@@ -30,14 +30,14 @@ pub fn remote_id(entry_id: i64) -> String {
     format!("TALLYBRIDGE-{entry_id}")
 }
 
-/// Render the `<TALLYMESSAGE>` block for one classified entry. `debit_parent`
-/// and `credit_parent` are the account groups of the entry's debit and credit
-/// ledgers (from the ledger cache); they decide the voucher type via the
-/// Cash/Bank/OD/Loan/External matrix.
+/// Render the `<TALLYMESSAGE>` block for one classified entry. `debit_money`
+/// / `credit_money` say whether each side is a *money* ledger (cash, or a bank
+/// that is not an OD — `group_roles::is_money`, from the ledger cache); they
+/// decide the voucher type via the Cash/Bank/OD/Loan/External matrix.
 pub fn render_tally_message(
     entry: &LedgerEntryRow,
-    debit_parent: Option<&str>,
-    credit_parent: Option<&str>,
+    debit_money: bool,
+    credit_money: bool,
 ) -> Result<RenderedVoucher> {
     let debit = entry.debit_ledger_name.as_deref().filter(|s| !s.is_empty());
     let credit = entry.credit_ledger_name.as_deref().filter(|s| !s.is_empty());
@@ -48,7 +48,7 @@ pub fn render_tally_message(
         )));
     };
 
-    let vtype = xml::voucher_type(debit_parent, credit_parent);
+    let vtype = xml::voucher_type(debit_money, credit_money);
     let remote_id = remote_id(entry.id);
     let message = xml::voucher_message(
         &remote_id,
@@ -103,8 +103,16 @@ mod tests {
         }
     }
 
+    /// Money-ness of a ledger in `group` under the built-in (unset) roles.
+    fn money(group: Option<&str>) -> bool {
+        use crate::group_roles as gr;
+        let roles = gr::roles_of(&gr::GroupRoles::default(), &gr::GroupTree::default(), gr::RoleKind::Ledger, group);
+        let f = gr::ledger_flags(&roles);
+        gr::is_money(f.is_bank, f.is_od, f.is_cash)
+    }
+
     fn voucher_type_of(e: &LedgerEntryRow, dp: Option<&str>, cp: Option<&str>) -> String {
-        let msg = render_tally_message(e, dp, cp).unwrap().message;
+        let msg = render_tally_message(e, money(dp), money(cp)).unwrap().message;
         let open = "<VOUCHERTYPENAME>";
         let start = msg.find(open).unwrap() + open.len();
         let end = msg[start..].find("</VOUCHERTYPENAME>").unwrap();
@@ -114,7 +122,7 @@ mod tests {
     #[test]
     fn deposit_into_bank_is_receipt() {
         let e = base_entry(); // debit = bank, credit = external head
-        let v = render_tally_message(&e, Some("Bank Accounts"), Some("Indirect Incomes")).unwrap();
+        let v = render_tally_message(&e, true, false).unwrap();
         assert_eq!(v.remote_id, "TALLYBRIDGE-7");
         assert_eq!(
             voucher_type_of(&e, Some("Bank Accounts"), Some("Indirect Incomes")),
@@ -154,6 +162,6 @@ mod tests {
     fn unclassified_entry_errors() {
         let mut e = base_entry();
         e.credit_ledger_name = None;
-        assert!(render_tally_message(&e, Some("Bank Accounts"), None).is_err());
+        assert!(render_tally_message(&e, true, false).is_err());
     }
 }

@@ -1,23 +1,48 @@
 //! Persistence for trade imports (groups, lines, charges).
 //!
-//! Idempotency is trade-level: `trade_lines.dedupe_key` =
-//! broker|demat|share|date|investor. A key can legitimately repeat *within*
-//! one file (partial lots of a corporate action, several orders of the same
-//! share in a day), so a clash only counts as a conflict against groups from
-//! **other** imports. The user resolves a conflict by keeping one side whole:
-//! keepNew soft-deletes the old group(s); keepOld skips the incoming group.
+//! **Duplicates** are detected against still-active groups only (a
+//! soft-deleted group never blocks a re-import) on three identities: the
+//! file's SHA-256, the contract-note number (per broker), and each trade's
+//! `dedupe_key` = broker|demat|share|date|investor. A key can legitimately
+//! repeat *within* one file (several orders of the same share in a day), so a
+//! clash only counts against groups from **other** imports. A duplicate file
+//! is refused unless the user **overwrites** it with a reason — the earlier
+//! groups are then soft-deleted with that reason (never a group already pushed
+//! to Tally).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::error::{Error, Result};
 use crate::models::{
-    ConfirmTradeFile, ConflictGroup, TradeCharge, TradeConflict, TradeGroupRow, TradeLine,
-    TradeReviewPatch,
+    ConflictGroup, TradeAdvancedEdit, TradeCharge, TradeDuplicate, TradeGroupRow, TradeLine,
+    TradeSourceInfo,
 };
+use crate::trades::ParsedTradeGroup;
+
+/// Settings key: per-kind deductible-from-capital-gains defaults, JSON
+/// `{kind: bool}`. Kinds absent fall back to the built-in rule
+/// (`trades::charge_deductible_default`: everything but STT).
+pub const DEDUCTIBLE_SETTING_KEY: &str = "trades.deductibleDefaults";
+
+/// The user's per-kind deductible overrides.
+pub fn deductible_overrides(conn: &Connection) -> Result<std::collections::HashMap<String, bool>> {
+    Ok(crate::db::store::get_setting(conn, DEDUCTIBLE_SETTING_KEY)?
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default())
+}
+
+/// The deductible default for a charge kind (override, else built-in).
+pub fn deductible_default(conn: &Connection, kind: &str) -> Result<bool> {
+    Ok(deductible_overrides(conn)?
+        .get(kind)
+        .copied()
+        .unwrap_or_else(|| crate::trades::charge_deductible_default(kind)))
+}
 
 /// The import id for a file already saved (whole-file idempotency).
+#[cfg(test)]
 pub fn find_import_by_hash(conn: &Connection, file_hash: &str) -> Result<Option<i64>> {
     Ok(conn
         .query_row("SELECT id FROM trade_imports WHERE file_hash = ?1", [file_hash], |r| r.get(0))
@@ -25,195 +50,247 @@ pub fn find_import_by_hash(conn: &Connection, file_hash: &str) -> Result<Option<
 }
 
 /// Active groups from other imports that share any of the given trade keys.
-/// `exclude_import` skips a just-created import (the file being saved).
-pub fn find_conflicts(
+/// `exclude_import` skips one import (the group's own, on an edit).
+pub fn clashing_groups(
     conn: &Connection,
     keys: &[String],
     exclude_import: Option<i64>,
-) -> Result<Option<TradeConflict>> {
+) -> Result<Vec<(i64, String)>> {
     if keys.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    let key_set: HashSet<&str> = keys.iter().map(String::as_str).collect();
     let placeholders = vec!["?"; keys.len()].join(",");
     let sql = format!(
-        "SELECT DISTINCT g.id FROM trade_groups g
+        "SELECT DISTINCT g.id, l.dedupe_key FROM trade_groups g
          JOIN trade_lines l ON l.group_id = g.id
          WHERE g.deleted = 0 AND l.dedupe_key IN ({placeholders})
-           AND (?{} IS NULL OR g.import_id <> ?{})
+           AND (?{n} IS NULL OR g.import_id <> ?{n})
          ORDER BY g.id",
-        keys.len() + 1,
-        keys.len() + 1,
+        n = keys.len() + 1,
     );
     let mut stmt = conn.prepare(&sql)?;
     let mut bound: Vec<&dyn rusqlite::ToSql> = keys.iter().map(|k| k as &dyn rusqlite::ToSql).collect();
     bound.push(&exclude_import);
-    let ids: Vec<i64> = stmt
-        .query_map(bound.as_slice(), |r| r.get(0))?
+    let rows = stmt
+        .query_map(bound.as_slice(), |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;
+    Ok(rows)
+}
+
+/// Whitespace-free lowercase contract number (the duplicate identity).
+pub fn norm_contract_no(s: &str) -> String {
+    s.split_whitespace().collect::<String>().to_lowercase()
+}
+
+/// The identity keys of a parsed group's trades under a broker slug.
+pub fn group_keys(broker: &str, g: &ParsedTradeGroup) -> Vec<String> {
+    g.trades
+        .iter()
+        .map(|t| {
+            crate::trades::dedupe_key(broker, g.demat.as_deref(), &g.investor, t.isin.as_deref(), &t.symbol, g.trade_date)
+        })
+        .collect()
+}
+
+/// How a file to import duplicates still-active earlier imports (None =
+/// not a duplicate). Soft-deleted groups are ignored throughout.
+pub fn find_duplicates(
+    conn: &Connection,
+    broker: &str,
+    file_hash: &str,
+    groups: &[ParsedTradeGroup],
+) -> Result<Option<TradeDuplicate>> {
+    let mut ids: BTreeSet<i64> = BTreeSet::new();
+    let mut dup = TradeDuplicate::default();
+
+    let mut stmt = conn.prepare(
+        "SELECT g.id FROM trade_groups g JOIN trade_imports i ON i.id = g.import_id
+         WHERE i.file_hash = ?1 AND g.deleted = 0",
+    )?;
+    let same: Vec<i64> = stmt.query_map([file_hash], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+    dup.same_file = !same.is_empty();
+    ids.extend(same);
+
+    let mut stmt = conn.prepare(
+        "SELECT id FROM trade_groups
+         WHERE deleted = 0 AND broker = ?1 AND contract_no IS NOT NULL
+           AND lower(replace(replace(contract_no, ' ', ''), char(9), '')) = ?2",
+    )?;
+    for g in groups {
+        let Some(no) = g.contract_no.as_deref().map(norm_contract_no).filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        let hits: Vec<i64> = stmt.query_map(params![broker, no], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        if !hits.is_empty() && !dup.contract_nos.contains(g.contract_no.as_ref().unwrap()) {
+            dup.contract_nos.push(g.contract_no.clone().unwrap_or_default());
+        }
+        ids.extend(hits);
+    }
+
+    let keys: Vec<String> = groups.iter().flat_map(|g| group_keys(broker, g)).collect();
+    let clashes = clashing_groups(conn, &keys, None)?;
+    let clashing_keys: HashSet<&str> = clashes.iter().map(|(_, k)| k.as_str()).collect();
+    dup.common_trades = keys.iter().filter(|k| clashing_keys.contains(k.as_str())).count();
+    ids.extend(clashes.iter().map(|(id, _)| *id));
+
     if ids.is_empty() {
         return Ok(None);
     }
-
-    let mut existing_groups = Vec::with_capacity(ids.len());
-    let mut common_keys: Vec<String> = Vec::new();
     for id in ids {
-        let g = group_row(conn, id)?
-            .ok_or_else(|| Error::InvalidInput(format!("trade group {id} vanished")))?;
-        for t in &g.trades {
-            if key_set.contains(t.dedupe_key.as_str()) && !common_keys.contains(&t.dedupe_key) {
-                common_keys.push(t.dedupe_key.clone());
-            }
-        }
-        existing_groups.push(ConflictGroup {
+        let g = group_row(conn, id)?.ok_or_else(|| Error::InvalidInput(format!("trade group {id} vanished")))?;
+        dup.pushed |= g.tally_voucher_id.is_some();
+        dup.existing_groups.push(ConflictGroup {
             group_id: g.id,
             file_name: g.file_name,
             imported_at: g.imported_at,
             contract_no: g.contract_no,
             trade_date: g.trade_date,
+            investor: g.investor,
+            pushed: g.tally_voucher_id.is_some(),
             trades: g.trades,
         });
     }
-    Ok(Some(TradeConflict { common_keys, existing_groups }))
+    Ok(Some(dup))
 }
 
-/// Outcome counts of saving one file.
+/// A parsed, reconciled contract-note file to persist.
+#[derive(Debug, Clone)]
+pub struct NewTradeFile {
+    pub file_name: String,
+    pub file_hash: String,
+    /// Broker slug (part of every trade's identity).
+    pub broker: String,
+    pub groups: Vec<ParsedTradeGroup>,
+    /// The figures came from the Claude Code fallback (re-reconciled).
+    pub ai_corrected: bool,
+    /// Required when the file duplicates active earlier imports.
+    pub overwrite_reason: Option<String>,
+    /// The original document (extension, bytes), kept for the review screen.
+    pub source: Option<(String, Vec<u8>)>,
+}
+
+/// Outcome of saving one file.
 #[derive(Debug, Default)]
 pub struct FileSaveOutcome {
+    pub import_id: i64,
     pub saved_groups: usize,
     pub saved_trades: usize,
-    pub skipped_groups: usize,
     pub superseded_groups: usize,
 }
 
-/// Persist one reviewed file in a transaction. Conflicts are re-detected
-/// server-side; an unresolved one aborts the whole file with a clear error
-/// (nothing partial is kept).
-pub fn save_file(conn: &mut Connection, file: &ConfirmTradeFile) -> Result<FileSaveOutcome> {
-    if find_import_by_hash(conn, &file.file_hash)?.is_some() {
-        return Err(Error::InvalidInput(format!(
-            "{} was already imported (identical file)",
-            file.file_name
-        )));
+/// Persist one file in a transaction. Duplicates are re-detected here (the
+/// preview is never trusted): a duplicate needs an overwrite reason, and a
+/// duplicate of a group already pushed to Tally is refused outright. Only
+/// plain buy/sell lines are accepted — corporate actions, IPO and off-market
+/// transfers are parked. Nothing is assigned (company, ledgers, …) — that is
+/// Classify Trades' job.
+pub fn save_file(conn: &mut Connection, file: &NewTradeFile) -> Result<FileSaveOutcome> {
+    if file.broker.trim().is_empty() {
+        return Err(Error::InvalidInput(format!("{}: the broker is not identified", file.file_name)));
     }
-
-    let tx = conn.transaction()?;
-    tx.execute(
-        "INSERT INTO trade_imports (file_name, file_hash, broker, group_count)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![file.file_name, file.file_hash, file.broker, file.groups.len() as i64],
-    )?;
-    let import_id = tx.last_insert_rowid();
-
-    let mut out = FileSaveOutcome::default();
-    for group in &file.groups {
-        // Recompute the identity keys — never trust the frontend's.
-        let keys: Vec<String> = group
-            .trades
-            .iter()
-            .map(|t| {
-                crate::trades::dedupe_key(
-                    &file.broker,
-                    group.demat.as_deref(),
-                    &group.investor,
-                    t.isin.as_deref(),
-                    &t.symbol,
-                    group.trade_date,
-                )
-            })
-            .collect();
-
-        let conflict = find_conflicts(&tx, &keys, Some(import_id))?;
-        if let Some(conflict) = conflict {
-            match group.resolution.as_deref() {
-                Some("keepOld") => {
-                    out.skipped_groups += 1;
-                    continue;
-                }
-                Some("keepNew") => {
-                    for old in &conflict.existing_groups {
-                        tx.execute(
-                            "UPDATE trade_groups SET deleted = 1, deleted_comment = ?2
-                             WHERE id = ?1 AND deleted = 0",
-                            params![
-                                old.group_id,
-                                format!(
-                                    "Superseded by re-import of {} on {}",
-                                    file.file_name, group.trade_date
-                                ),
-                            ],
-                        )?;
-                        out.superseded_groups += 1;
-                    }
-                }
-                _ => {
-                    return Err(Error::InvalidInput(format!(
-                        "{}: trades on {} ({}) clash with an earlier import — choose which import to keep",
-                        file.file_name,
-                        group.trade_date,
-                        group
-                            .trades
-                            .first()
-                            .map(|t| t.symbol.as_str())
-                            .unwrap_or("?"),
-                    )));
-                }
+    if file.groups.is_empty() {
+        return Err(Error::InvalidInput(format!("{}: no contract notes to import", file.file_name)));
+    }
+    for g in &file.groups {
+        if g.investor.trim().is_empty() {
+            return Err(Error::InvalidInput(format!("{}: a contract note has no investor", file.file_name)));
+        }
+        if g.trades.is_empty() {
+            return Err(Error::InvalidInput(format!("{}: a contract note has no trades", file.file_name)));
+        }
+        for t in &g.trades {
+            if t.action != "buy" && t.action != "sell" {
+                return Err(Error::InvalidInput(format!(
+                    "{}: {} is not a plain buy/sell — corporate actions, IPO and off-market \
+                     transfers are not imported",
+                    file.file_name, t.symbol
+                )));
+            }
+            if t.quantity <= 0 || t.amount <= 0 {
+                return Err(Error::InvalidInput(
+                    "trade quantity/amount must be positive (direction is the action)".into(),
+                ));
             }
         }
+    }
+    let reason = file.overwrite_reason.as_deref().map(str::trim).filter(|r| !r.is_empty());
 
+    let tx = conn.transaction()?;
+    let mut out = FileSaveOutcome::default();
+
+    if let Some(dup) = find_duplicates(&tx, &file.broker, &file.file_hash, &file.groups)? {
+        if dup.pushed {
+            return Err(Error::InvalidInput(format!(
+                "{}: it duplicates trades already pushed to Tally — it can't be overwritten",
+                file.file_name
+            )));
+        }
+        let Some(reason) = reason else {
+            return Err(Error::InvalidInput(format!(
+                "{}: already imported — remove it, or overwrite the earlier import with a reason",
+                file.file_name
+            )));
+        };
+        for old in &dup.existing_groups {
+            out.superseded_groups += tx.execute(
+                "UPDATE trade_groups SET deleted = 1, deleted_comment = ?2
+                 WHERE id = ?1 AND deleted = 0 AND tally_voucher_id IS NULL",
+                params![old.group_id, format!("Overwritten by re-import of {}: {reason}", file.file_name)],
+            )?;
+        }
+    }
+
+    // An earlier import of the identical file (its groups all deleted or just
+    // overwritten) keeps its row for the audit trail, but releases the hash.
+    tx.execute(
+        "UPDATE trade_imports SET file_hash = file_hash || '~superseded~' || id WHERE file_hash = ?1",
+        [&file.file_hash],
+    )?;
+    tx.execute(
+        "INSERT INTO trade_imports (file_name, file_hash, broker, group_count, override_comment, ai_corrected)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            file.file_name,
+            file.file_hash,
+            file.broker,
+            file.groups.len() as i64,
+            reason,
+            file.ai_corrected as i64
+        ],
+    )?;
+    let import_id = tx.last_insert_rowid();
+    out.import_id = import_id;
+
+    for group in &file.groups {
+        let keys = group_keys(&file.broker, group);
         tx.execute(
             "INSERT INTO trade_groups
-                (import_id, broker, investor, demat, trade_date, contract_no, source_kind,
-                 company, broker_ledger_guid, broker_ledger_name,
-                 shares_ledger_guid, shares_ledger_name, etf_ledger_guid, etf_ledger_name,
-                 capital_ledger_guid, capital_ledger_name, godown, net_obligation,
-                 stcg_ledger_guid, stcg_ledger_name, ltcg_ledger_guid, ltcg_ledger_name)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+                (import_id, broker, investor, demat, trade_date, contract_no, source_kind, net_obligation)
+             VALUES (?1,?2,?3,?4,?5,?6,'contractNote',?7)",
             params![
                 import_id,
                 file.broker,
-                group.investor,
-                group.demat,
+                group.investor.trim(),
+                group.demat.as_deref().map(str::trim).filter(|d| !d.is_empty()),
                 group.trade_date,
-                group.contract_no,
-                group.source_kind,
-                group.company,
-                group.broker_ledger_guid,
-                group.broker_ledger_name,
-                group.shares_ledger_guid,
-                group.shares_ledger_name,
-                group.etf_ledger_guid,
-                group.etf_ledger_name,
-                group.capital_ledger_guid,
-                group.capital_ledger_name,
-                group.godown,
+                group.contract_no.as_deref().map(str::trim).filter(|c| !c.is_empty()),
                 group.net_obligation,
-                group.stcg_ledger_guid,
-                group.stcg_ledger_name,
-                group.ltcg_ledger_guid,
-                group.ltcg_ledger_name,
             ],
         )?;
         let group_id = tx.last_insert_rowid();
 
         for (t, key) in group.trades.iter().zip(&keys) {
-            if t.quantity < 0 || t.amount < 0 {
-                return Err(Error::InvalidInput(
-                    "trade quantity/amount must be non-negative (direction is the action)".into(),
-                ));
-            }
             tx.execute(
                 "INSERT INTO trade_lines
                     (group_id, isin, symbol, security_name, action, corporate_action,
                      quantity, rate, amount, exchange, order_no, trade_ref, stock_item, dedupe_key)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                 VALUES (?1,?2,?3,?4,?5,NULL,?6,?7,?8,?9,?10,?11,?12,?13)",
                 params![
                     group_id,
                     t.isin,
                     t.symbol,
                     t.security_name,
                     t.action,
-                    t.corporate_action,
                     t.quantity,
                     t.rate,
                     t.amount,
@@ -227,25 +304,22 @@ pub fn save_file(conn: &mut Connection, file: &ConfirmTradeFile) -> Result<FileS
             out.saved_trades += 1;
         }
         for c in &group.charges {
-            // Deductibility and split method are derived from the kind at import
-            // (STT non-deductible, brokerage split evenly, else proportional) —
-            // never trusted from the frontend, which has no import-time UI for
-            // them; the review screen edits them afterwards.
+            // Deductibility and split method are derived from the kind (STT
+            // non-deductible, brokerage split evenly, else proportional); the
+            // review screen edits them afterwards. Sign preserved: a charge is
+            // usually a positive cost, but a rounding/rebate line can be a
+            // negative credit.
             tx.execute(
                 "INSERT INTO trade_charges
                     (group_id, kind, name, amount, ledger_guid, ledger_name,
                      deductible, split_method, split_custom)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,NULL)",
-                // Sign preserved: a charge is usually a positive cost, but a
-                // rounding/rebate line can be a negative credit.
+                 VALUES (?1,?2,?3,?4,NULL,NULL,?5,?6,NULL)",
                 params![
                     group_id,
                     c.kind,
                     c.name,
                     c.amount,
-                    c.ledger_guid,
-                    c.ledger_name,
-                    crate::trades::charge_deductible_default(&c.kind) as i64,
+                    deductible_default(&tx, &c.kind)? as i64,
                     crate::trades::charge_split_default(&c.kind),
                 ],
             )?;
@@ -253,6 +327,9 @@ pub fn save_file(conn: &mut Connection, file: &ConfirmTradeFile) -> Result<FileS
         out.saved_groups += 1;
     }
 
+    if let Some((ext, bytes)) = &file.source {
+        store_source(&tx, import_id, ext, bytes)?;
+    }
     tx.commit()?;
     Ok(out)
 }
@@ -288,13 +365,15 @@ pub fn group_row(conn: &Connection, id: i64) -> Result<Option<TradeGroupRow>> {
                     g.split_ratio_from, g.split_ratio_to,
                     g.right_issue_rate, g.suspense_ledger_guid, g.suspense_ledger_name,
                     g.stcg_ledger_guid, g.stcg_ledger_name,
-                    g.ltcg_ledger_guid, g.ltcg_ledger_name
+                    g.ltcg_ledger_guid, g.ltcg_ledger_name, g.import_id,
+                    g.dividend_ledger_guid, g.dividend_ledger_name
              FROM trade_groups g JOIN trade_imports i ON i.id = g.import_id
              WHERE g.id = ?1",
             [id],
             |r| {
                 Ok(TradeGroupRow {
                     id: r.get(0)?,
+                    import_id: r.get(35)?,
                     broker: r.get(1)?,
                     investor: r.get(2)?,
                     demat: r.get(3)?,
@@ -321,6 +400,8 @@ pub fn group_row(conn: &Connection, id: i64) -> Result<Option<TradeGroupRow>> {
                     stcg_ledger_name: r.get(32)?,
                     ltcg_ledger_guid: r.get(33)?,
                     ltcg_ledger_name: r.get(34)?,
+                    dividend_ledger_guid: r.get(36)?,
+                    dividend_ledger_name: r.get(37)?,
                     godown: r.get(12)?,
                     net_obligation: r.get(13)?,
                     narration: r.get(14)?,
@@ -387,117 +468,6 @@ pub fn group_row(conn: &Connection, id: i64) -> Result<Option<TradeGroupRow>> {
     Ok(Some(head))
 }
 
-/// Apply review-screen edits (company/ledgers/narration + per-charge ledgers
-/// + per-line stock items) atomically. Pushed or deleted groups are read-only.
-pub fn apply_review_patch(conn: &mut Connection, patch: &TradeReviewPatch) -> Result<()> {
-    let tx = conn.transaction()?;
-    let (deleted, pushed): (i64, Option<String>) = tx
-        .query_row(
-            "SELECT deleted, tally_voucher_id FROM trade_groups WHERE id = ?1",
-            [patch.group_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?
-        .ok_or_else(|| Error::InvalidInput("trade group not found".into()))?;
-    if deleted != 0 {
-        return Err(Error::InvalidInput("this trade group is deleted; restore it first".into()));
-    }
-    if pushed.is_some() {
-        return Err(Error::InvalidInput("this trade group was pushed to Tally and is read-only".into()));
-    }
-
-    tx.execute(
-        "UPDATE trade_groups SET
-            company = ?2, broker_ledger_guid = ?3, broker_ledger_name = ?4,
-            shares_ledger_guid = ?5, shares_ledger_name = ?6, godown = ?7, narration = ?8,
-            etf_ledger_guid = ?9, etf_ledger_name = ?10,
-            capital_ledger_guid = ?11, capital_ledger_name = ?12,
-            parent_stock_item = ?13, demerger_cost_bps = ?14,
-            split_ratio_from = ?15, split_ratio_to = ?16,
-            right_issue_rate = ?17, suspense_ledger_guid = ?18, suspense_ledger_name = ?19,
-            stcg_ledger_guid = ?20, stcg_ledger_name = ?21,
-            ltcg_ledger_guid = ?22, ltcg_ledger_name = ?23
-         WHERE id = ?1",
-        params![
-            patch.group_id,
-            patch.company,
-            patch.broker_ledger_guid,
-            patch.broker_ledger_name,
-            patch.shares_ledger_guid,
-            patch.shares_ledger_name,
-            patch.godown,
-            patch.narration,
-            patch.etf_ledger_guid,
-            patch.etf_ledger_name,
-            patch.capital_ledger_guid,
-            patch.capital_ledger_name,
-            patch.parent_stock_item.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-            patch.demerger_cost_bps,
-            patch.split_ratio_from,
-            patch.split_ratio_to,
-            patch.right_issue_rate,
-            patch.suspense_ledger_guid,
-            patch.suspense_ledger_name,
-            patch.stcg_ledger_guid,
-            patch.stcg_ledger_name,
-            patch.ltcg_ledger_guid,
-            patch.ltcg_ledger_name,
-        ],
-    )?;
-    for c in &patch.charges {
-        if !matches!(c.split_method.as_str(), "evenly" | "proportional" | "custom") {
-            return Err(Error::InvalidInput(format!(
-                "unknown charge split method {:?}",
-                c.split_method
-            )));
-        }
-        // Only keep a custom breakdown when the method is custom.
-        let custom = if c.split_method == "custom" {
-            c.split_custom.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        } else {
-            None
-        };
-        let n = tx.execute(
-            "UPDATE trade_charges
-                SET ledger_guid = ?2, ledger_name = ?3,
-                    deductible = ?4, split_method = ?5, split_custom = ?6
-             WHERE id = ?1 AND group_id = ?7",
-            params![
-                c.id,
-                c.ledger_guid,
-                c.ledger_name,
-                c.deductible as i64,
-                c.split_method,
-                custom,
-                patch.group_id,
-            ],
-        )?;
-        if n == 0 {
-            return Err(Error::InvalidInput(format!(
-                "charge {} does not belong to this trade group",
-                c.id
-            )));
-        }
-    }
-    for l in &patch.lines {
-        if l.stock_item.trim().is_empty() {
-            return Err(Error::InvalidInput("stock item cannot be blank".into()));
-        }
-        let n = tx.execute(
-            "UPDATE trade_lines SET stock_item = ?2 WHERE id = ?1 AND group_id = ?3",
-            params![l.id, l.stock_item.trim(), patch.group_id],
-        )?;
-        if n == 0 {
-            return Err(Error::InvalidInput(format!(
-                "trade line {} does not belong to this trade group",
-                l.id
-            )));
-        }
-    }
-    tx.commit()?;
-    Ok(())
-}
-
 /// Soft-delete a group (comment required, matching the app-wide rule).
 pub fn delete_group(conn: &Connection, id: i64, comment: &str) -> Result<()> {
     if comment.trim().is_empty() {
@@ -525,6 +495,458 @@ pub fn restore_group(conn: &Connection, id: i64) -> Result<()> {
         return Err(Error::InvalidInput("trade group not found or not deleted".into()));
     }
     Ok(())
+}
+
+// --- Auto-classify review ---------------------------------------------------
+
+/// Fail unless the group is active and not yet pushed (editable).
+fn ensure_editable(conn: &Connection, group_id: i64) -> Result<()> {
+    let (deleted, pushed): (i64, Option<String>) = conn
+        .query_row(
+            "SELECT deleted, tally_voucher_id FROM trade_groups WHERE id = ?1",
+            [group_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| Error::InvalidInput("trade group not found".into()))?;
+    if deleted != 0 {
+        return Err(Error::InvalidInput("this trade group is deleted; restore it first".into()));
+    }
+    if pushed.is_some() {
+        return Err(Error::InvalidInput("this trade group was pushed to Tally and is read-only".into()));
+    }
+    Ok(())
+}
+
+/// Write one assignment slot's value (see `trades::classify::slots` for the
+/// slot names). Ledger slots store GUID + name; company, godown and stock
+/// items are referenced by name in this schema (the learner remembers their
+/// GUIDs separately). `None` clears the slot (a stock item falls back to the
+/// line's symbol, since it can't be blank).
+pub fn set_slot_value(
+    conn: &Connection,
+    group_id: i64,
+    slot: &str,
+    value: Option<(&str, &str)>,
+) -> Result<()> {
+    ensure_editable(conn, group_id)?;
+    let (guid, name) = match value {
+        Some((g, n)) => (Some(g), Some(n)),
+        None => (None, None),
+    };
+    let ledger_cols = match slot {
+        "brokerLedger" => Some(("broker_ledger_guid", "broker_ledger_name")),
+        "sharesLedger" => Some(("shares_ledger_guid", "shares_ledger_name")),
+        "etfLedger" => Some(("etf_ledger_guid", "etf_ledger_name")),
+        "capitalLedger" => Some(("capital_ledger_guid", "capital_ledger_name")),
+        "stcgLedger" => Some(("stcg_ledger_guid", "stcg_ledger_name")),
+        "ltcgLedger" => Some(("ltcg_ledger_guid", "ltcg_ledger_name")),
+        "dividendLedger" => Some(("dividend_ledger_guid", "dividend_ledger_name")),
+        "suspenseLedger" => Some(("suspense_ledger_guid", "suspense_ledger_name")),
+        _ => None,
+    };
+    if let Some((gc, nc)) = ledger_cols {
+        conn.execute(
+            &format!("UPDATE trade_groups SET {gc} = ?2, {nc} = ?3 WHERE id = ?1"),
+            params![group_id, guid, name],
+        )?;
+        return Ok(());
+    }
+    match slot {
+        "company" => {
+            conn.execute("UPDATE trade_groups SET company = ?2 WHERE id = ?1", params![group_id, name])?;
+        }
+        "godown" => {
+            conn.execute("UPDATE trade_groups SET godown = ?2 WHERE id = ?1", params![group_id, name])?;
+        }
+        _ => {
+            if let Some(id) = slot.strip_prefix("chargeLedger:").and_then(|s| s.parse::<i64>().ok()) {
+                let n = conn.execute(
+                    "UPDATE trade_charges SET ledger_guid = ?2, ledger_name = ?3
+                     WHERE id = ?1 AND group_id = ?4",
+                    params![id, guid, name, group_id],
+                )?;
+                if n == 0 {
+                    return Err(Error::InvalidInput(format!("charge {id} is not in this group")));
+                }
+            } else if let Some(id) = slot.strip_prefix("stockItem:").and_then(|s| s.parse::<i64>().ok()) {
+                let n = conn.execute(
+                    "UPDATE trade_lines SET stock_item = COALESCE(NULLIF(TRIM(?2), ''), symbol)
+                     WHERE id = ?1 AND group_id = ?3",
+                    params![id, name, group_id],
+                )?;
+                if n == 0 {
+                    return Err(Error::InvalidInput(format!("trade line {id} is not in this group")));
+                }
+            } else {
+                return Err(Error::InvalidInput(format!("unknown assignment slot {slot:?}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Clear everything that belongs to a specific company's masters (ledgers +
+/// godown) — after the group's company changes, those GUIDs point into the
+/// wrong books.
+pub fn clear_company_bound(conn: &Connection, group_id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE trade_groups SET
+            broker_ledger_guid = NULL, broker_ledger_name = NULL,
+            shares_ledger_guid = NULL, shares_ledger_name = NULL,
+            etf_ledger_guid = NULL, etf_ledger_name = NULL,
+            capital_ledger_guid = NULL, capital_ledger_name = NULL,
+            stcg_ledger_guid = NULL, stcg_ledger_name = NULL,
+            ltcg_ledger_guid = NULL, ltcg_ledger_name = NULL,
+            dividend_ledger_guid = NULL, dividend_ledger_name = NULL,
+            suspense_ledger_guid = NULL, suspense_ledger_name = NULL,
+            godown = NULL
+         WHERE id = ?1",
+        [group_id],
+    )?;
+    conn.execute(
+        "UPDATE trade_charges SET ledger_guid = NULL, ledger_name = NULL WHERE group_id = ?1",
+        [group_id],
+    )?;
+    Ok(())
+}
+
+/// Keep the original imported document (first copy wins).
+pub fn store_source(conn: &Connection, import_id: i64, file_ext: &str, content: &[u8]) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO trade_import_sources (import_id, file_ext, content) VALUES (?1, ?2, ?3)",
+        params![import_id, file_ext.to_ascii_lowercase(), content],
+    )?;
+    Ok(())
+}
+
+/// The import a group came from: (import id, file name, file hash).
+pub fn group_import(conn: &Connection, group_id: i64) -> Result<(i64, String, String)> {
+    conn.query_row(
+        "SELECT i.id, i.file_name, i.file_hash FROM trade_groups g
+         JOIN trade_imports i ON i.id = g.import_id WHERE g.id = ?1",
+        [group_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()?
+    .ok_or_else(|| Error::InvalidInput("trade group not found".into()))
+}
+
+pub fn source_info(conn: &Connection, group_id: i64) -> Result<TradeSourceInfo> {
+    let (import_id, file_name, _) = group_import(conn, group_id)?;
+    let stored: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT file_ext, length(content) FROM trade_import_sources WHERE import_id = ?1",
+            [import_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let ext_of_name = std::path::Path::new(&file_name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    Ok(match stored {
+        Some((file_ext, size)) => TradeSourceInfo { import_id, file_name, file_ext, available: true, size },
+        None => TradeSourceInfo { import_id, file_name, file_ext: ext_of_name, available: false, size: 0 },
+    })
+}
+
+pub fn source_bytes(conn: &Connection, group_id: i64) -> Result<Vec<u8>> {
+    let (import_id, _, _) = group_import(conn, group_id)?;
+    conn.query_row(
+        "SELECT content FROM trade_import_sources WHERE import_id = ?1",
+        [import_id],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| Error::InvalidInput("the original document was not kept for this import".into()))
+}
+
+fn opt_trim(s: &Option<String>) -> Option<String> {
+    s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+}
+
+/// Apply an advanced edit (values + lines + charges) atomically, re-deriving
+/// every identity key and refusing a clash with another import. The before/
+/// after state is written to `trade_edit_log` with the user's reason.
+pub fn apply_advanced_edit(conn: &mut Connection, edit: &TradeAdvancedEdit) -> Result<()> {
+    if edit.comment.trim().is_empty() {
+        return Err(Error::InvalidInput("a reason is required for an advanced edit".into()));
+    }
+    if edit.investor.trim().is_empty() {
+        return Err(Error::InvalidInput("investor cannot be blank".into()));
+    }
+    if edit.lines.is_empty() {
+        return Err(Error::InvalidInput("a trade group needs at least one trade line".into()));
+    }
+    for l in &edit.lines {
+        if !matches!(l.action.as_str(), "buy" | "sell" | "corporateAction") {
+            return Err(Error::InvalidInput(format!("unknown trade action {:?}", l.action)));
+        }
+        if l.symbol.trim().is_empty() {
+            return Err(Error::InvalidInput("every trade line needs a symbol".into()));
+        }
+        if l.quantity < 0 || l.amount < 0 || l.rate < 0 {
+            return Err(Error::InvalidInput(
+                "quantity, rate and amount must be non-negative (direction is the action)".into(),
+            ));
+        }
+    }
+    for c in &edit.charges {
+        if c.name.trim().is_empty() || c.kind.trim().is_empty() {
+            return Err(Error::InvalidInput("every charge needs a kind and a label".into()));
+        }
+    }
+
+    let before = group_row(conn, edit.group_id)?
+        .ok_or_else(|| Error::InvalidInput("trade group not found".into()))?;
+    let tx = conn.transaction()?;
+    ensure_editable(&tx, edit.group_id)?;
+    let (import_id, _, _) = group_import(&tx, edit.group_id)?;
+
+    let keys: Vec<String> = edit
+        .lines
+        .iter()
+        .map(|l| {
+            crate::trades::dedupe_key(
+                &before.broker,
+                edit.demat.as_deref(),
+                edit.investor.trim(),
+                l.isin.as_deref(),
+                l.symbol.trim(),
+                edit.trade_date,
+            )
+        })
+        .collect();
+    let clashes = clashing_groups(&tx, &keys, Some(import_id))?;
+    if !clashes.is_empty() {
+        let ids: Vec<String> = clashes
+            .iter()
+            .map(|(id, _)| format!("#{id}"))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        return Err(Error::InvalidInput(format!(
+            "the edited trades would clash with another import (group {}) — resolve that first",
+            ids.join(", ")
+        )));
+    }
+
+    tx.execute(
+        "UPDATE trade_groups SET trade_date = ?2, investor = ?3, demat = ?4, contract_no = ?5,
+                net_obligation = ?6 WHERE id = ?1",
+        params![
+            edit.group_id,
+            edit.trade_date,
+            edit.investor.trim(),
+            opt_trim(&edit.demat),
+            opt_trim(&edit.contract_no),
+            edit.net_obligation,
+        ],
+    )?;
+
+    // Lines: delete the dropped ones, update kept, insert new.
+    let kept: HashSet<i64> = edit.lines.iter().filter_map(|l| l.id).collect();
+    for t in &before.trades {
+        if !kept.contains(&t.id) {
+            tx.execute(
+                "DELETE FROM trade_lines WHERE id = ?1 AND group_id = ?2",
+                params![t.id, edit.group_id],
+            )?;
+        }
+    }
+    for (l, key) in edit.lines.iter().zip(&keys) {
+        let stock = if l.stock_item.trim().is_empty() { l.symbol.trim() } else { l.stock_item.trim() };
+        match l.id {
+            Some(id) => {
+                let n = tx.execute(
+                    "UPDATE trade_lines SET isin = ?3, symbol = ?4, security_name = ?5, action = ?6,
+                            corporate_action = ?7, quantity = ?8, rate = ?9, amount = ?10,
+                            exchange = ?11, stock_item = ?12, dedupe_key = ?13
+                     WHERE id = ?1 AND group_id = ?2",
+                    params![
+                        id,
+                        edit.group_id,
+                        opt_trim(&l.isin),
+                        l.symbol.trim(),
+                        opt_trim(&l.security_name),
+                        l.action,
+                        opt_trim(&l.corporate_action),
+                        l.quantity,
+                        l.rate,
+                        l.amount,
+                        opt_trim(&l.exchange),
+                        stock,
+                        key,
+                    ],
+                )?;
+                if n == 0 {
+                    return Err(Error::InvalidInput(format!("trade line {id} is not in this group")));
+                }
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO trade_lines
+                        (group_id, isin, symbol, security_name, action, corporate_action,
+                         quantity, rate, amount, exchange, stock_item, dedupe_key)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                    params![
+                        edit.group_id,
+                        opt_trim(&l.isin),
+                        l.symbol.trim(),
+                        opt_trim(&l.security_name),
+                        l.action,
+                        opt_trim(&l.corporate_action),
+                        l.quantity,
+                        l.rate,
+                        l.amount,
+                        opt_trim(&l.exchange),
+                        stock,
+                        key,
+                    ],
+                )?;
+            }
+        }
+    }
+
+    // Charges: same treatment; a new charge gets the kind's defaults.
+    let kept: HashSet<i64> = edit.charges.iter().filter_map(|c| c.id).collect();
+    for c in &before.charges {
+        if !kept.contains(&c.id) {
+            tx.execute(
+                "DELETE FROM trade_charges WHERE id = ?1 AND group_id = ?2",
+                params![c.id, edit.group_id],
+            )?;
+        }
+    }
+    for c in &edit.charges {
+        match c.id {
+            Some(id) => {
+                let n = tx.execute(
+                    "UPDATE trade_charges SET kind = ?3, name = ?4, amount = ?5
+                     WHERE id = ?1 AND group_id = ?2",
+                    params![id, edit.group_id, c.kind.trim(), c.name.trim(), c.amount],
+                )?;
+                if n == 0 {
+                    return Err(Error::InvalidInput(format!("charge {id} is not in this group")));
+                }
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO trade_charges (group_id, kind, name, amount, deductible, split_method)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        edit.group_id,
+                        c.kind.trim(),
+                        c.name.trim(),
+                        c.amount,
+                        deductible_default(&tx, c.kind.trim())? as i64,
+                        crate::trades::charge_split_default(c.kind.trim()),
+                    ],
+                )?;
+            }
+        }
+    }
+    // A custom split may reference lines that no longer exist — fall back.
+    tx.execute(
+        "UPDATE trade_charges SET split_method = 'proportional', split_custom = NULL
+         WHERE group_id = ?1 AND split_method = 'custom'",
+        [edit.group_id],
+    )?;
+
+    // An auto-filled narration follows the edited trades.
+    let was_auto = before.narration.as_deref().map(str::trim).unwrap_or("").is_empty()
+        || before.narration.as_deref() == Some(crate::trades::classify::default_narration(&before).as_str());
+    if was_auto {
+        let edited = group_row(&tx, edit.group_id)?
+            .ok_or_else(|| Error::InvalidInput("trade group vanished".into()))?;
+        tx.execute(
+            "UPDATE trade_groups SET narration = ?2 WHERE id = ?1",
+            params![edit.group_id, crate::trades::classify::default_narration(&edited)],
+        )?;
+    }
+
+    let after = group_row(&tx, edit.group_id)?
+        .ok_or_else(|| Error::InvalidInput("trade group vanished".into()))?;
+    tx.execute(
+        "INSERT INTO trade_edit_log (group_id, comment, before_json, after_json)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            edit.group_id,
+            edit.comment.trim(),
+            serde_json::to_string(&before).unwrap_or_default(),
+            serde_json::to_string(&after).unwrap_or_default(),
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Set a group's narration; blank restores the auto-filled one (contract no +
+/// trade summary).
+pub fn set_narration(conn: &Connection, group_id: i64, narration: Option<&str>) -> Result<()> {
+    ensure_editable(conn, group_id)?;
+    let text = match narration.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => t.to_string(),
+        None => {
+            let g = group_row(conn, group_id)?
+                .ok_or_else(|| Error::InvalidInput("trade group not found".into()))?;
+            crate::trades::classify::default_narration(&g)
+        }
+    };
+    conn.execute("UPDATE trade_groups SET narration = ?2 WHERE id = ?1", params![group_id, text])?;
+    Ok(())
+}
+
+/// Fill the auto narration where a group has none yet.
+pub fn fill_default_narration(conn: &Connection, g: &TradeGroupRow) -> Result<()> {
+    if g.narration.as_deref().map(str::trim).unwrap_or("").is_empty()
+        && !g.deleted
+        && g.tally_voucher_id.is_none()
+    {
+        conn.execute(
+            "UPDATE trade_groups SET narration = ?2 WHERE id = ?1",
+            params![g.id, crate::trades::classify::default_narration(g)],
+        )?;
+    }
+    Ok(())
+}
+
+/// Set one charge's deductible flag explicitly (it then ignores later changes
+/// to the kind's default).
+pub fn set_charge_deductible(conn: &Connection, group_id: i64, charge_id: i64, deductible: bool) -> Result<()> {
+    ensure_editable(conn, group_id)?;
+    let n = conn.execute(
+        "UPDATE trade_charges SET deductible = ?3, deductible_by_user = 1 WHERE id = ?1 AND group_id = ?2",
+        params![charge_id, group_id, deductible as i64],
+    )?;
+    if n == 0 {
+        return Err(Error::InvalidInput(format!("charge {charge_id} is not in this group")));
+    }
+    Ok(())
+}
+
+/// Set (or reset to built-in, with `None`) a kind's deductible default and
+/// apply it to every unpushed, active charge of that kind the user hasn't set
+/// explicitly. Returns the number of charges changed.
+pub fn set_deductible_default(conn: &Connection, kind: &str, deductible: Option<bool>) -> Result<usize> {
+    let mut map = deductible_overrides(conn)?;
+    match deductible {
+        Some(d) => {
+            map.insert(kind.to_string(), d);
+        }
+        None => {
+            map.remove(kind);
+        }
+    }
+    crate::db::store::set_setting(conn, DEDUCTIBLE_SETTING_KEY, &serde_json::to_string(&map).unwrap_or_default())?;
+    let value = deductible_default(conn, kind)?;
+    Ok(conn.execute(
+        "UPDATE trade_charges SET deductible = ?2
+         WHERE kind = ?1 AND deductible_by_user = 0 AND deductible <> ?2
+           AND group_id IN (SELECT id FROM trade_groups WHERE deleted = 0 AND tally_voucher_id IS NULL)",
+        params![kind, value as i64],
+    )?)
 }
 
 // --- Push to Tally ---------------------------------------------------------
@@ -593,7 +1015,6 @@ pub fn log_trade_voucher(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::ConfirmTradeGroup;
     use chrono::NaiveDate;
 
     fn line(symbol: &str, isin: &str, action: &str, qty: i64, amount: i64) -> TradeLine {
@@ -615,32 +1036,16 @@ mod tests {
         }
     }
 
-    fn group(investor: &str, date: &str, trades: Vec<TradeLine>) -> ConfirmTradeGroup {
-        ConfirmTradeGroup {
-            broker: "zerodha".into(),
+    fn group(investor: &str, date: &str, trades: Vec<TradeLine>) -> ParsedTradeGroup {
+        ParsedTradeGroup {
             investor: investor.into(),
             demat: Some("GX6889".into()),
             trade_date: NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap(),
             contract_no: None,
-            source_kind: "contractNote".into(),
             trades,
             charges: vec![charge("stt", "STT", 3400)],
             net_obligation: None,
-            company: None,
-            broker_ledger_guid: None,
-            broker_ledger_name: None,
-            shares_ledger_guid: None,
-            shares_ledger_name: None,
-            etf_ledger_guid: None,
-            etf_ledger_name: None,
-            capital_ledger_guid: None,
-            capital_ledger_name: None,
-            stcg_ledger_guid: None,
-            stcg_ledger_name: None,
-            ltcg_ledger_guid: None,
-            ltcg_ledger_name: None,
-            godown: None,
-            resolution: None,
+            obligation: None,
         }
     }
 
@@ -658,12 +1063,15 @@ mod tests {
         }
     }
 
-    fn file(name: &str, hash: &str, groups: Vec<ConfirmTradeGroup>) -> ConfirmTradeFile {
-        ConfirmTradeFile {
+    fn file(name: &str, hash: &str, groups: Vec<ParsedTradeGroup>) -> NewTradeFile {
+        NewTradeFile {
             file_name: name.into(),
             file_hash: hash.into(),
             broker: "zerodha".into(),
             groups,
+            ai_corrected: false,
+            overwrite_reason: None,
+            source: None,
         }
     }
 
@@ -687,7 +1095,7 @@ mod tests {
     #[test]
     fn save_list_roundtrip_and_file_idempotency() {
         let mut conn = crate::db::open_in_memory().unwrap();
-        let f = file(
+        let mut f = file(
             "a.xlsx",
             "hash-a",
             vec![group("NAVIN", "2024-10-16", vec![
@@ -695,6 +1103,7 @@ mod tests {
                 line("JSWINFRA", "INE880J01026", "buy", 50, 1_618_750),
             ])],
         );
+        f.source = Some(("xlsx".into(), b"doc".to_vec()));
         let out = save_file(&mut conn, &f).unwrap();
         assert_eq!(out.saved_groups, 1);
         assert_eq!(out.saved_trades, 2);
@@ -703,87 +1112,106 @@ mod tests {
         assert_eq!(groups.len(), 1);
         let g = &groups[0];
         assert_eq!(g.file_name, "a.xlsx");
+        assert_eq!(g.import_id, out.import_id);
         assert_eq!(g.trades.len(), 2);
         assert_eq!(g.charges.len(), 1);
         assert!(g.trades[0].dedupe_key.starts_with("zerodha|gx6889|ine021a01026|2024-10-16|"));
+        assert_eq!(source_bytes(&conn, g.id).unwrap(), b"doc", "source kept at save");
 
-        // Same file again: rejected on the hash.
+        // Same file again: a duplicate (same file + same trades).
+        let dup = find_duplicates(&conn, "zerodha", "hash-a", &f.groups).unwrap().unwrap();
+        assert!(dup.same_file);
+        assert_eq!(dup.common_trades, 2);
         assert!(save_file(&mut conn, &f).is_err());
+
+        // Once the earlier group is deleted, it no longer blocks a re-import —
+        // even of the byte-identical file.
+        delete_group(&conn, g.id, "wrong investor").unwrap();
+        assert!(find_duplicates(&conn, "zerodha", "hash-a", &f.groups).unwrap().is_none());
+        let again = save_file(&mut conn, &f).unwrap();
+        assert_eq!(find_import_by_hash(&conn, "hash-a").unwrap(), Some(again.import_id));
+        assert_eq!(list_groups(&conn, false).unwrap().len(), 1);
     }
 
     #[test]
-    fn repeated_keys_within_one_file_are_not_conflicts() {
+    fn corporate_actions_are_refused() {
         let mut conn = crate::db::open_in_memory().unwrap();
-        // 3 partial lots of the same corporate action: same identity key.
-        let lots = vec![
-            group("KISHAN", "2025-10-14", vec![line("TMCV", "INE1TAE01010", "corporateAction", 6, 81_988)]),
-            group("KISHAN", "2025-10-14", vec![line("TMCV", "INE1TAE01010", "corporateAction", 50, 441_084)]),
-            group("KISHAN", "2025-10-14", vec![line("TMCV", "INE1TAE01010", "corporateAction", 5, 79_791)]),
-        ];
-        let out = save_file(&mut conn, &file("rpt.xls", "hash-rpt", lots)).unwrap();
-        assert_eq!(out.saved_groups, 3);
-        assert_eq!(out.skipped_groups, 0);
+        let mut g = group("KISHAN", "2025-10-14", vec![line("TMCV", "INE1TAE01010", "buy", 6, 81_988)]);
+        g.trades[0].action = "corporateAction".into();
+        assert!(save_file(&mut conn, &file("rpt.xls", "hash-rpt", vec![g])).is_err());
     }
 
     #[test]
-    fn conflict_flow_keep_old_and_keep_new() {
+    fn repeated_keys_within_one_file_are_not_duplicates() {
         let mut conn = crate::db::open_in_memory().unwrap();
-        save_file(
-            &mut conn,
-            &file("old.xml", "hash-old", vec![group("NAVIN", "2023-10-10", vec![
-                line("JUBLPHARMA", "INE700A01033", "sell", 10, 424_850),
-                line("SUMICHEM", "INE258G01013", "sell", 40, 1_705_800),
-            ])]),
-        )
-        .unwrap();
+        // Several same-day orders of one share: same identity key.
+        let g = group("KISHAN", "2025-10-14", vec![
+            line("TMCV", "INE1TAE01010", "buy", 6, 81_988),
+            line("TMCV", "INE1TAE01010", "buy", 50, 441_084),
+        ]);
+        let out = save_file(&mut conn, &file("cn.xlsx", "hash-cn", vec![g])).unwrap();
+        assert_eq!((out.saved_groups, out.saved_trades), (1, 2));
+    }
 
-        // The overlapping re-import: one common share + one new share.
+    #[test]
+    fn duplicates_by_contract_number_and_overwrite() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        let mut old = group("NAVIN", "2023-10-10", vec![
+            line("JUBLPHARMA", "INE700A01033", "sell", 10, 424_850),
+            line("SUMICHEM", "INE258G01013", "sell", 40, 1_705_800),
+        ]);
+        old.contract_no = Some("CNT-23/24-130875557".into());
+        save_file(&mut conn, &file("old.xml", "hash-old", vec![old])).unwrap();
+
+        // A different file (e.g. the PDF of the same note): the contract
+        // number matches even though the trades were parsed differently.
         let mut newer = group("NAVIN", "2023-10-10", vec![
-            line("JUBLPHARMA", "INE700A01033", "sell", 30, 1_274_350),
             line("HDFCBANK", "INE040A01034", "buy", 10, 1_477_550),
         ]);
+        newer.contract_no = Some("cnt-23/24-130875557 ".into());
+        let dup = find_duplicates(&conn, "zerodha", "hash-new", std::slice::from_ref(&newer))
+            .unwrap()
+            .unwrap();
+        assert!(!dup.same_file);
+        assert_eq!(dup.contract_nos.len(), 1);
+        assert_eq!(dup.common_trades, 0);
+        assert_eq!(dup.existing_groups.len(), 1);
+        // Another broker's note with the same number is not a duplicate.
+        assert!(find_duplicates(&conn, "nj", "hash-new", std::slice::from_ref(&newer)).unwrap().is_none());
 
-        // Unresolved -> the file is rejected whole.
-        let err = save_file(&mut conn, &file("new.xlsx", "hash-new1", vec![newer.clone()]))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("clash"), "{err}");
-        assert!(find_import_by_hash(&conn, "hash-new1").unwrap().is_none(), "rolled back");
+        // Without a reason: refused, nothing written.
+        let mut f = file("new.pdf", "hash-new", vec![newer]);
+        let err = save_file(&mut conn, &f).unwrap_err().to_string();
+        assert!(err.contains("already imported"), "{err}");
+        assert!(find_import_by_hash(&conn, "hash-new").unwrap().is_none(), "rolled back");
 
-        // The conflict itself reports the old group and the common key.
-        let keys: Vec<String> = newer
-            .trades
-            .iter()
-            .map(|t| {
-                crate::trades::dedupe_key(
-                    "zerodha", Some("GX6889"), "NAVIN", t.isin.as_deref(), &t.symbol,
-                    newer.trade_date,
-                )
-            })
-            .collect();
-        let conflict = find_conflicts(&conn, &keys, None).unwrap().unwrap();
-        assert_eq!(conflict.existing_groups.len(), 1);
-        assert_eq!(conflict.common_keys.len(), 1);
-        assert!(conflict.common_keys[0].contains("ine700a01033"));
-
-        // keepOld: the incoming group is skipped.
-        newer.resolution = Some("keepOld".into());
-        let out = save_file(&mut conn, &file("new.xlsx", "hash-new2", vec![newer.clone()])).unwrap();
-        assert_eq!((out.saved_groups, out.skipped_groups), (0, 1));
-        assert_eq!(list_groups(&conn, false).unwrap().len(), 1);
-
-        // keepNew: the old group is superseded (soft-deleted), the new saved.
-        newer.resolution = Some("keepNew".into());
-        let out = save_file(&mut conn, &file("new3.xlsx", "hash-new3", vec![newer])).unwrap();
+        // Overwrite with a reason: the earlier group is soft-deleted with it.
+        f.overwrite_reason = Some("XML had the wrong investor".into());
+        let out = save_file(&mut conn, &f).unwrap();
         assert_eq!((out.saved_groups, out.superseded_groups), (1, 1));
-        let active = list_groups(&conn, false).unwrap();
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].file_name, "new3.xlsx");
         let all = list_groups(&conn, true).unwrap();
-        assert_eq!(all.len(), 2);
         let old = all.iter().find(|g| g.file_name == "old.xml").unwrap();
         assert!(old.deleted);
-        assert!(old.deleted_comment.as_deref().unwrap().contains("Superseded"));
+        assert!(old.deleted_comment.as_deref().unwrap().contains("XML had the wrong investor"));
+        let reason: Option<String> = conn
+            .query_row("SELECT override_comment FROM trade_imports WHERE id = ?1", [out.import_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(reason.as_deref(), Some("XML had the wrong investor"));
+    }
+
+    #[test]
+    fn a_pushed_duplicate_cannot_be_overwritten() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        let g = group("NAVIN", "2024-10-16", vec![line("ASIANPAINT", "INE021A01026", "sell", 5, 1_538_450)]);
+        save_file(&mut conn, &file("a.xlsx", "h1", vec![g.clone()])).unwrap();
+        let gid = list_groups(&conn, false).unwrap()[0].id;
+        mark_group_pushed(&conn, gid, "TALLYBRIDGE-TRADE-1").unwrap();
+
+        let mut f = file("b.xlsx", "h2", vec![g]);
+        f.overwrite_reason = Some("re-import".into());
+        let dup = find_duplicates(&conn, "zerodha", "h2", &f.groups).unwrap().unwrap();
+        assert!(dup.pushed);
+        assert!(save_file(&mut conn, &f).unwrap_err().to_string().contains("pushed"));
     }
 
     #[test]
@@ -801,38 +1229,8 @@ mod tests {
         // No company assigned yet -> not a push candidate.
         assert!(companies_with_pending(&conn).unwrap().is_empty());
 
-        // Assign a company via the review patch.
-        apply_review_patch(
-            &mut conn,
-            &TradeReviewPatch {
-                group_id: gid,
-                company: Some("Navin Hasmukhlal Desai 2425".into()),
-                broker_ledger_guid: None,
-                broker_ledger_name: None,
-                shares_ledger_guid: None,
-                shares_ledger_name: None,
-                etf_ledger_guid: None,
-                etf_ledger_name: None,
-                capital_ledger_guid: None,
-                capital_ledger_name: None,
-                parent_stock_item: None,
-                demerger_cost_bps: None,
-                split_ratio_from: None,
-                split_ratio_to: None,
-                right_issue_rate: None,
-                suspense_ledger_guid: None,
-                suspense_ledger_name: None,
-                stcg_ledger_guid: None,
-                stcg_ledger_name: None,
-                ltcg_ledger_guid: None,
-                ltcg_ledger_name: None,
-                godown: None,
-                narration: None,
-                charges: vec![],
-                lines: vec![],
-            },
-        )
-        .unwrap();
+        // Assign a company.
+        set_slot_value(&conn, gid, "company", Some(("co", "Navin Hasmukhlal Desai 2425"))).unwrap();
 
         assert_eq!(companies_with_pending(&conn).unwrap(), vec!["Navin Hasmukhlal Desai 2425"]);
         let pending = groups_to_push(&conn, "Navin Hasmukhlal Desai 2425").unwrap();
@@ -854,7 +1252,7 @@ mod tests {
     }
 
     #[test]
-    fn review_patch_and_delete_restore() {
+    fn slot_values_and_advanced_edit() {
         let mut conn = crate::db::open_in_memory().unwrap();
         save_file(
             &mut conn,
@@ -864,129 +1262,136 @@ mod tests {
         )
         .unwrap();
         let g = &list_groups(&conn, false).unwrap()[0];
-        let (gid, line_id, charge_id) = (g.id, g.trades[0].id, g.charges[0].id);
+        let (gid, lid, cid) = (g.id, g.trades[0].id, g.charges[0].id);
 
-        apply_review_patch(
+        set_slot_value(&conn, gid, "company", Some(("co", "Navin 2425"))).unwrap();
+        set_slot_value(&conn, gid, "brokerLedger", Some(("bl", "Broker - Zerodha"))).unwrap();
+        set_slot_value(&conn, gid, &format!("chargeLedger:{cid}"), Some(("stt", "Exps STT"))).unwrap();
+        set_slot_value(&conn, gid, &format!("stockItem:{lid}"), Some(("si", "Asian Paints Ltd."))).unwrap();
+        assert!(set_slot_value(&conn, gid, "chargeLedger:999", None).is_err());
+        assert!(set_slot_value(&conn, gid, "bogus", None).is_err());
+        let g = group_row(&conn, gid).unwrap().unwrap();
+        assert_eq!(g.company.as_deref(), Some("Navin 2425"));
+        assert_eq!(g.broker_ledger_guid.as_deref(), Some("bl"));
+        assert_eq!(g.charges[0].ledger_name.as_deref(), Some("Exps STT"));
+        assert_eq!(g.trades[0].stock_item, "Asian Paints Ltd.");
+        // Clearing a stock item falls back to the symbol.
+        set_slot_value(&conn, gid, &format!("stockItem:{lid}"), None).unwrap();
+        assert_eq!(group_row(&conn, gid).unwrap().unwrap().trades[0].stock_item, "ASIANPAINT");
+        clear_company_bound(&conn, gid).unwrap();
+        let g = group_row(&conn, gid).unwrap().unwrap();
+        assert!(g.broker_ledger_guid.is_none() && g.charges[0].ledger_guid.is_none());
+
+        // Advanced edit: change qty, add a line, drop the charge, add another.
+        let edit = TradeAdvancedEdit {
+            group_id: gid,
+            comment: "docling dropped a digit".into(),
+            trade_date: g.trade_date,
+            investor: g.investor.clone(),
+            demat: g.demat.clone(),
+            contract_no: Some("CN-1".into()),
+            net_obligation: Some(100),
+            lines: vec![
+                crate::models::AdvancedLine {
+                    id: Some(lid),
+                    isin: Some("INE021A01026".into()),
+                    symbol: "ASIANPAINT".into(),
+                    security_name: None,
+                    action: "sell".into(),
+                    corporate_action: None,
+                    quantity: 50,
+                    rate: 30_769_000,
+                    amount: 15_384_500,
+                    exchange: None,
+                    stock_item: "ASIANPAINT".into(),
+                },
+                crate::models::AdvancedLine {
+                    id: None,
+                    isin: None,
+                    symbol: "ITC".into(),
+                    security_name: None,
+                    action: "buy".into(),
+                    corporate_action: None,
+                    quantity: 1,
+                    rate: 4_000_000,
+                    amount: 40_000,
+                    exchange: None,
+                    stock_item: "".into(),
+                },
+            ],
+            charges: vec![crate::models::AdvancedCharge {
+                id: None,
+                kind: "brokerage".into(),
+                name: "Brokerage".into(),
+                amount: 2000,
+            }],
+        };
+        let mut bad = edit.clone();
+        bad.comment = " ".into();
+        assert!(apply_advanced_edit(&mut conn, &bad).is_err());
+        apply_advanced_edit(&mut conn, &edit).unwrap();
+        let g = group_row(&conn, gid).unwrap().unwrap();
+        assert_eq!(g.trades.len(), 2);
+        assert_eq!(g.trades[0].quantity, 50);
+        assert_eq!(g.trades[1].stock_item, "ITC");
+        assert!(g.trades[1].dedupe_key.contains("|itc|"));
+        assert_eq!(g.charges.len(), 1);
+        assert_eq!(g.charges[0].split_method, "evenly");
+        assert_eq!(g.contract_no.as_deref(), Some("CN-1"));
+        let logged: i64 = conn
+            .query_row("SELECT COUNT(*) FROM trade_edit_log WHERE group_id = ?1", [gid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(logged, 1);
+
+        // Source documents.
+        let info = source_info(&conn, gid).unwrap();
+        assert!(!info.available);
+        assert_eq!(info.file_ext, "xlsx");
+        store_source(&conn, info.import_id, "XLSX", b"bytes").unwrap();
+        assert!(source_info(&conn, gid).unwrap().available);
+        assert_eq!(source_bytes(&conn, gid).unwrap(), b"bytes");
+    }
+
+    #[test]
+    fn deductible_defaults_narration_and_delete_restore() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        save_file(
             &mut conn,
-            &TradeReviewPatch {
-                group_id: gid,
-                company: Some("Navin Hasmukhlal Desai 2425".into()),
-                broker_ledger_guid: Some("bl-guid".into()),
-                broker_ledger_name: Some("Broker - Zerodha".into()),
-                shares_ledger_guid: Some("sh-guid".into()),
-                shares_ledger_name: Some("Shares".into()),
-                etf_ledger_guid: None,
-                etf_ledger_name: Some("ETF".into()),
-                capital_ledger_guid: None,
-                capital_ledger_name: None,
-                parent_stock_item: None,
-                demerger_cost_bps: None,
-                split_ratio_from: None,
-                split_ratio_to: None,
-                right_issue_rate: None,
-                suspense_ledger_guid: None,
-                suspense_ledger_name: None,
-                stcg_ledger_guid: None,
-                stcg_ledger_name: None,
-                ltcg_ledger_guid: None,
-                ltcg_ledger_name: None,
-                godown: Some("Zerodha Broking".into()),
-                narration: Some("Contract booked".into()),
-                charges: vec![crate::models::ChargeLedgerPatch {
-                    id: charge_id,
-                    ledger_guid: Some("stt-guid".into()),
-                    ledger_name: Some("Exps - (Trading) STT".into()),
-                    deductible: false,
-                    split_method: "proportional".into(),
-                    split_custom: None,
-                }],
-                lines: vec![crate::models::LineStockPatch {
-                    id: line_id,
-                    stock_item: "ASIAN PAINTS".into(),
-                }],
-            },
+            &file("a.xlsx", "h", vec![group("NAVIN", "2024-10-16", vec![
+                line("ASIANPAINT", "INE021A01026", "sell", 5, 1_538_450),
+            ])]),
         )
         .unwrap();
-        let g = group_row(&conn, gid).unwrap().unwrap();
-        assert_eq!(g.company.as_deref(), Some("Navin Hasmukhlal Desai 2425"));
-        assert_eq!(g.trades[0].stock_item, "ASIAN PAINTS");
-        assert_eq!(g.charges[0].ledger_name.as_deref(), Some("Exps - (Trading) STT"));
+        let g = &list_groups(&conn, false).unwrap()[0];
+        let (gid, cid) = (g.id, g.charges[0].id);
+        assert!(!g.charges[0].deductible, "STT is non-deductible by default");
 
-        // A patch aimed at another group's charge id is rejected.
-        assert!(apply_review_patch(
-            &mut conn,
-            &TradeReviewPatch {
-                group_id: gid,
-                company: None,
-                broker_ledger_guid: None,
-                broker_ledger_name: None,
-                shares_ledger_guid: None,
-                shares_ledger_name: None,
-                etf_ledger_guid: None,
-                etf_ledger_name: None,
-                capital_ledger_guid: None,
-                capital_ledger_name: None,
-                parent_stock_item: None,
-                demerger_cost_bps: None,
-                split_ratio_from: None,
-                split_ratio_to: None,
-                right_issue_rate: None,
-                suspense_ledger_guid: None,
-                suspense_ledger_name: None,
-                stcg_ledger_guid: None,
-                stcg_ledger_name: None,
-                ltcg_ledger_guid: None,
-                ltcg_ledger_name: None,
-                godown: None,
-                narration: None,
-                charges: vec![crate::models::ChargeLedgerPatch {
-                    id: 999,
-                    ledger_guid: None,
-                    ledger_name: None,
-                    deductible: true,
-                    split_method: "proportional".into(),
-                    split_custom: None,
-                }],
-                lines: vec![],
-            },
-        )
-        .is_err());
+        // A kind default applies to untouched charges…
+        assert_eq!(set_deductible_default(&conn, "stt", Some(true)).unwrap(), 1);
+        assert!(group_row(&conn, gid).unwrap().unwrap().charges[0].deductible);
+        // …but not to one the user set explicitly.
+        set_charge_deductible(&conn, gid, cid, false).unwrap();
+        assert_eq!(set_deductible_default(&conn, "stt", Some(true)).unwrap(), 0);
+        assert!(!group_row(&conn, gid).unwrap().unwrap().charges[0].deductible);
+        set_deductible_default(&conn, "stt", None).unwrap();
+        assert!(!deductible_default(&conn, "stt").unwrap());
+
+        // Narration: auto-filled, editable, blank restores the auto text.
+        let g = group_row(&conn, gid).unwrap().unwrap();
+        fill_default_narration(&conn, &g).unwrap();
+        let auto = group_row(&conn, gid).unwrap().unwrap().narration.unwrap();
+        assert!(auto.contains("Sell 5 ASIANPAINT"), "{auto}");
+        set_narration(&conn, gid, Some("Custom")).unwrap();
+        assert_eq!(group_row(&conn, gid).unwrap().unwrap().narration.as_deref(), Some("Custom"));
+        set_narration(&conn, gid, Some("  ")).unwrap();
+        assert_eq!(group_row(&conn, gid).unwrap().unwrap().narration.unwrap(), auto);
 
         assert!(delete_group(&conn, gid, "").is_err(), "comment required");
         delete_group(&conn, gid, "wrong file").unwrap();
         assert!(list_groups(&conn, false).unwrap().is_empty());
         // Deleted groups are read-only until restored.
-        assert!(apply_review_patch(
-            &mut conn,
-            &TradeReviewPatch {
-                group_id: gid,
-                company: None,
-                broker_ledger_guid: None,
-                broker_ledger_name: None,
-                shares_ledger_guid: None,
-                shares_ledger_name: None,
-                etf_ledger_guid: None,
-                etf_ledger_name: None,
-                capital_ledger_guid: None,
-                capital_ledger_name: None,
-                parent_stock_item: None,
-                demerger_cost_bps: None,
-                split_ratio_from: None,
-                split_ratio_to: None,
-                right_issue_rate: None,
-                suspense_ledger_guid: None,
-                suspense_ledger_name: None,
-                stcg_ledger_guid: None,
-                stcg_ledger_name: None,
-                ltcg_ledger_guid: None,
-                ltcg_ledger_name: None,
-                godown: None,
-                narration: None,
-                charges: vec![],
-                lines: vec![],
-            }
-        )
-        .is_err());
+        assert!(set_narration(&conn, gid, Some("x")).is_err());
+        assert!(set_charge_deductible(&conn, gid, cid, true).is_err());
         restore_group(&conn, gid).unwrap();
         assert_eq!(list_groups(&conn, false).unwrap().len(), 1);
     }

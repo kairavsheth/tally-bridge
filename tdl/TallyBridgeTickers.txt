@@ -1,0 +1,55 @@
+;; Tally Bridge — stock exchange tickers on Stock Items
+;;
+;; Adds "NSE symbol" and "BSE symbol" fields to the Stock Item creation /
+;; alteration screen, stored in the user-defined fields TBNSE and TBBSE. Tally
+;; Bridge reads them over the XML API to correlate every held stock with the
+;; corporate-actions data source (BharatStock API). Tickers are used rather
+;; than the ISIN because an ISIN changes on a split, consolidation, demerger …
+;;
+;; Stock items created from Tally Bridge get them filled in; for older stock
+;; items, fill them here (Corporate Actions → Stock mapping lists the ones
+;; missing and can set them too).
+;;
+;; Install (Tally ERP 9 / TallyPrime):
+;;   1. Copy this file somewhere permanent (e.g. next to tally.exe).
+;;   2. ERP 9: Gateway → F12 Configure → Product & Features → F4 (Manage Local
+;;      TDLs) → "Load TDL Files on Startup: Yes" and add the full path.
+;;      TallyPrime: Help → TDL & Add-On → F4 Manage Local TDL → add the path.
+;;   3. Restart Tally (or reload TDLs). Alter a stock item: "NSE symbol" and
+;;      "BSE symbol" lines appear at the bottom.
+;;
+;; The UDF indexes only have to be unique among your loaded TDLs. Changing them
+;; later orphans values already stored, so keep them fixed once in use.
+
+[System: UDF]
+    TBNSE : String : 28461
+    TBBSE : String : 28462
+
+[#Form: Stock Item]
+    Add : Part : At End : TB Tickers Part
+
+[Part: TB Tickers Part]
+    Line : TB NSE Line, TB BSE Line
+
+[Line: TB NSE Line]
+    Field    : Medium Prompt, TB NSE Field
+    Local    : Field : Medium Prompt : Info : "NSE symbol"
+    Space Top: 0.5
+
+[Line: TB BSE Line]
+    Field    : Medium Prompt, TB BSE Field
+    Local    : Field : Medium Prompt : Info : "BSE symbol"
+
+[Field: TB NSE Field]
+    Use      : Name Field
+    Storage  : TBNSE
+    Max      : 20
+    Width    : 20
+    Case     : All Capital
+
+[Field: TB BSE Field]
+    Use      : Name Field
+    Storage  : TBBSE
+    Max      : 20
+    Width    : 20
+    Case     : All Capital

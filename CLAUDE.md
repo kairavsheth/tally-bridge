@@ -6,8 +6,11 @@ vouchers, and push them to Tally through its local XML API (default
 `http://localhost:9000`; the host/port are configurable in **Settings → Tally
 connection**, persisted as `tally.host`/`tally.port` and applied to the live
 `TallyClient` on save and on unlock — see `TallyClient::build_endpoint` /
-`commands::tally::apply_tally_endpoint`). Fully offline — no internet
-dependency. (A
+`commands::tally::apply_tally_endpoint`). Offline except for explicit,
+user-triggered calls: **Fetch corporate actions** (Import Trades) reads NSE's
+public corporate-actions feed + security lists, BSE's bhavcopy, and the
+BharatStock API for BSE-only stocks; **Create stock item** reads the same
+exchange lists (see *Corporate actions module*). (A
 rule/history-based suggestion engine is scaffolded but currently **parked** —
 classification is manual; see *Current status*.)
 
@@ -51,12 +54,15 @@ Strict layering in the Rust backend (`src-tauri/src/lib.rs` documents it):
 | `commands/` | Tauri IPC handlers. Thin: validate, delegate, map errors. No business logic here. |
 | `csv_import/` | Bank-agnostic statement parsing, signal-based (no per-bank templates). Submodules: `delimiter` (single/multi-char detection), `fixed_width` (column-aligned + multipage statements), `table` (transaction-region isolation, date/amount predicates), `columns` (synonym→data column mapping incl. reference + running balance), `amount` (paise parsing, Cr/Dr), `entity` (account/card no), `balances` (summary opening/closing/totals/counts). `extract_table` isolates the raw table (headers + body + metadata lines) and is the shared layout/region foundation under both `parse` (→`ParsedStatement`) and the expense parser. |
 | `expense/` | Expense-report import. Reuses `csv_import::extract_table`, then `columns` maps the report's columns onto its own targets (date, **account** = "home account", amount, particulars, category, tags, comment; leftover columns → metadata), and `matching` greedily, one-to-one matches rows to imported statement entries by **account+date+amount** (particulars a weak tie-breaker). Pure; DB lookups (`suggest_ledger`, candidate entries) are wired in `commands/expense`. |
-| `trades/` | Trade import (a separate, independent module reusing only the Tally utilities): parses broker **contract notes** — the only source with a full charge breakdown — into **trade groups**. Formats: the Zerodha `<contract_note>` XML export (`zerodha_xml`), contract notes saved as workbooks (`contract_sheet`, via `sheet` = calamine→string grids), and **PDF** contract notes converted to Markdown by an external tool (docling) then parsed by `contract_md` (broker/format-agnostic — keys off two universal table archetypes: per-ISIN WAP summary, or order-level rows). PDF support: `convert` (shells out to the user's configured converter via `spawn_blocking`), `pdf_text` (recovers client metadata from the PDF's own text layer to complement docling's tables), `markdown` (GitHub-table/text block splitter). Shared: `value` (money/rate/qty/date + Cr/Dr parsing), `charges` (charge label → normalized kind), `charge_split` (splitting a group's aggregated charges across its scrips — evenly / proportional-by-value / custom), `matching` (investor→company incl. FY-suffix disambiguation, broker/shares/charge/godown/stock-item/STCG/LTCG suggestions). Trade `amount` is always derived as `qty × WAP-before-brokerage` (never the printed after-brokerage total), reconciled against the printed pay-in/pay-out obligation. **Capital gains**: charges are per-charge **deductible** (all but STT); on a buy they fold into cost of acquisition, on a sell a separate capital-gains voucher books the LTCG/STCG gain (per-FIFO-batch holding period) against the Shares + capital + STCG/LTCG ledgers. **Tabular transaction *reports*** (`report`) are accepted **only for corporate actions** — they omit the charge breakdown regular trades need, so a report carrying any normal buy/sell is rejected: **bonus** receipts render (zero-cost stock receipt), **demergers** render (cost-split across the parent's lots — see below), **splits** render (quantity reallocation at unchanged value), **rights issues** render (inventory receipt at a review-entered subscription rate against a suspense ledger), **other corporate actions import as blocked groups** (voucher review pending), dividends are skipped. Pure; DB context is wired in `commands/trades`; persistence in `db/trades.rs`. See *Trade module* below. |
+| `trades/` | Trade import (a separate, independent module reusing only the Tally utilities): parses broker **contract notes** — the only source with a full charge breakdown — into **trade groups**. Formats: the Zerodha `<contract_note>` XML export (`zerodha_xml`), contract notes saved as workbooks (`contract_sheet`, via `sheet` = calamine→string grids), and **PDF** contract notes converted to Markdown by an external tool (docling) then parsed by `contract_md` (broker/format-agnostic — keys off two universal table archetypes: per-ISIN WAP summary, or order-level rows). PDF support: `convert` (shells out to the user's configured converter via `spawn_blocking`), `pdf_text` (recovers client metadata from the PDF's own text layer to complement docling's tables), `markdown` (GitHub-table/text block splitter). Shared: `value` (money/rate/qty/date + Cr/Dr parsing), `charges` (charge label → normalized kind), `charge_split` (splitting a group's aggregated charges across its scrips — evenly / proportional-by-value / custom), `matching` (investor→company incl. FY-suffix disambiguation, broker/shares/charge/godown/stock-item/STCG/LTCG suggestions). Trade `amount` is always derived as `qty × WAP-before-brokerage` (never the printed after-brokerage total), reconciled against the printed pay-in/pay-out obligation. **Capital gains**: charges are per-charge **deductible** (all but STT); on a buy they fold into cost of acquisition, on a sell a separate capital-gains voucher books the LTCG/STCG gain (per-FIFO-batch holding period) against the Shares + capital + STCG/LTCG ledgers. **Only contract notes are imported** (pdf / xml / xlsx / xls / csv / md); transaction *reports* — and with them corporate actions, IPO allotments and off-market transfers — are **parked** (rejected at import; the old `report` parser was removed). `reconcile` checks every parse format-independently (completeness, `qty × rate ≈ amount`, trades vs obligation, obligation − charges vs net); `ai_fix` is the **Claude Code fallback** for files that fail it (see *Trade module*). Pure; DB context is wired in `commands/trades`; persistence in `db/trades.rs`. See *Trade module* below. |
+| `corporate_actions/` | **Corporate actions from the BharatStock API** (pure except `api`): `api` (HTTPS client — `GET /v1/stocks/{ticker}?exchange=` resolve, `GET /v1/stocks/{symbol}/corporate-actions` paged; responses classified quota / invalid key / not found / network), `keys` (rotation across several free-tier keys, 25 requests per key per UTC day), `nse` (**NSE's public corporate-actions feed** — `nseindia.com/api/corporates-corporateActions?index=equities|sme&symbol=`, a symbol's whole history, no key/quota; the primary source), `listings` (NSE's `EQUITY_L`/`SME_EQUITY_L` + BSE's daily bhavcopy — key-less ISIN ↔ NSE/BSE ticker index, downloaded once a day), `isin` (shape + Luhn check digit), `names` (Tally stock name vs API company name agreement), `subject` (API type + subject text → kind; suggested ratio/price), `eligibility` (holding at the close before the ex-date, per godown). `CaActionInputs`/`CaHoldingInputs`, `missing_inputs`, `holding_qty`. DB context in `commands/corporate_actions`, persistence in `db/corporate_actions.rs`. See *Corporate actions module*. |
 | `ingest/` | Import reconciliation (pure logic, given DB/Tally context by the command layer): `entity` (mask-aware account matching), `dedupe` (idempotency keys), `balance` (continuity + per-row running-balance flags, kept-rows-only), `contra` (same-company inter-account transfer detection — narration mentions another account by masked last-4 or full account number, via `account_in_runs`), `fund_transfer` (cross-company transfer detection — same account-number narration signal as contra, counterpart in another company). |
+| `learn/` | **Human-in-the-loop assignment learner** (pure, domain-agnostic, reusable): `clean` (noise stripping + keyword extraction; `name_keywords` keeps short numbers like FY suffixes), `features` (namespaced, weighted, L2-normalised sparse context vectors), `knn` (kNN vote over remembered decisions + idf name match vs the candidate masters; **abstains** on doubt and returns ranked suggestions), `Outcome`/`rewards_for` (review action → signed reward). Masters are labels by **Tally GUID**. Domain adapter for trades: `trades::classify`; persistence: `db::learn`. See *Auto-classify (assignment learner)*. |
 | `classify/` | Suggestion engine: rules first, then narration history. (history side still a stub.) **PARKED — inert no-op; see *Current status*.** |
 | `rules/` | Pure matching engine (contains/exact/regex), `CompiledRule`, `first_match`. No I/O. **PARKED — inert no-op; see *Current status*.** |
-| `vouchers/` | Classified entry → Tally voucher `<TALLYMESSAGE>` (`render_tally_message`): voucher type from **both ledgers' account groups** via `tally::xml::voucher_type` (money=Cash/Bank-not-OD: money↔money=Contra, money debit=Receipt, money credit=Payment, else Journal); stable `REMOTEID` for idempotent re-push. Driven by `commands/vouchers` (`push_summary` + chronological, resumable `push_vouchers`). `vouchers/trade.rs` renders a trade group as a Journal voucher (verified template shape; consumed once trade push wires in). |
-| `tally/` | HTTP client + XML envelope builders/parsers. `xml.rs` builds the company/ledger export envelopes and parses GUID, `<BANKDETAILS>` account no, parent group, opening/closing balances; also `is_bank_group` / `is_od_group`. All Tally XML quirks stay here. **Verified against a live Tally version.** |
+| `vouchers/` | Classified entry → Tally voucher `<TALLYMESSAGE>` (`render_tally_message`): voucher type from **both ledgers' group roles** via `tally::xml::voucher_type(debit_money, credit_money)` (money=Cash/Bank-not-OD, `group_roles::is_money`: money↔money=Contra, money debit=Receipt, money credit=Payment, else Journal); stable `REMOTEID` for idempotent re-push. Driven by `commands/vouchers` (`push_summary` + chronological, resumable `push_vouchers`). `vouchers/trade.rs` renders a trade group as a Journal voucher (verified template shape; consumed once trade push wires in). |
+| `tally/` | HTTP client + XML envelope builders/parsers. `xml.rs` builds the company/ledger export envelopes and parses GUID, `<BANKDETAILS>` account no, parent group, opening/closing balances, plus the account-/stock-group trees (`account_groups_request`, `stock_groups_request`, `PARENT` on every master). The parsed bank/cash/link flags are only provisional guesses — the cache re-derives them from the user's **group roles**. All Tally XML quirks stay here. **Verified against a live Tally version.** |
+| `group_roles` | **Which Tally groups play which role** (pure; replaces the old hard-coded group-name checks). `ROLES`: ledger roles bank / bankOd / cash / familyLoan / addonCard / broker / investment / capital / capitalGains / dividend / tradeExpense, stock roles shares / etf. Config = setting `masters.groupRoles` `{role: [group names]}` (names, not GUIDs — shared across companies). A master plays a role when its parent group **or any ancestor** (`GroupTree.lineage`) is configured; an **unset** role uses its built-in guess (`guess_bank` etc. — banking roles only) or filters nothing. `ledger_flags` → `is_bank`/`is_od`/`is_cash`/`link_group`; `filter_by_roles` (falls back to everything when nothing matches). See *Group roles*. |
 | `auth/` | Key management: master DB key wrapped (XChaCha20-Poly1305) under authenticator-derived KEKs (HKDF-SHA256) in `vault.json`. Authenticators implement `SecretSource` (FIDO2 hmac-secret semantics): `windows_passkey.rs` (native WebAuthn dialog), `fido2.rs` (raw CTAP2/USB-HID, Linux/macOS), `recovery.rs` (one-time recovery code), INSECURE dev secret when `TALLY_BRIDGE_INSECURE_DEV_AUTH=1`. |
 | `db/` | Encrypted connection (`mod.rs`), forward-only migrations (`db/sql/NNNN_*.sql`, **never edit shipped ones**), `cache.rs` (Tally masters cache + TTL), `store.rs` (statement/entry persistence, dedupe, contra merge/fund-transfer link + `transfer_signatures` lookup, `entry_ref` references, soft-delete). |
 | `models.rs` | Serde types crossing IPC, all `#[serde(rename_all = "camelCase")]`. **Must stay in sync with `src/lib/types.ts`.** |
@@ -85,8 +91,11 @@ access keys (grouped under **Bank** / **Trades** / **Config** headings —
 lookup and the current-screen label), the active screen, and a bottom status
 bar showing only the current screen name on the right (the old function-key
 button row was removed). Screens and hotkeys: **Alt+S** Import Statement,
-**Alt+E** Import Expense, **Alt+T** Import Trades, **Alt+W** Review Trades,
+**Alt+E** Import Expense, **Alt+T** Import Trades (the old *Review Trades*
+screen / Alt+W was **removed** — Classify Trades replaced it),
 **Alt+D** Day Book (the `ClassifyView`, to be reworked/renamed),
+**Alt+C** Classify Trades (the auto-classify review screen, `TradeClassifyView`),
+**Alt+A** Corporate Actions (`CorporateActionsView` — fetched corporate actions + their inputs, and the Stock mapping list),
 **Alt+P** Push to Tally (the home/summary + voucher-push screen, `VouchersView`),
 **Alt+U** Push Trades to Tally (the trade-voucher push screen,
 `TradeVouchersView`), **Alt+G** Settings, **Alt+L** Lock. (The **Rules** screen /
@@ -137,7 +146,7 @@ Builds an `ImportPreview` from the parse plus DB/Tally context (DB must be
 unlocked):
 
 - Looks up the selected ledger from the cache by **GUID**.
-- **OD accounts**: if the ledger's group is overdraft/OCC (`is_od_group`),
+- **OD accounts**: if the ledger plays the Bank-OD role (`TallyLedger.is_od`),
   the parsed summary **opening balance is negated** (OD statements print it
   with the opposite sign) — with a warning in the preview.
 - **Entity match** (`ingest::entity`): mask-aware — compares the longest
@@ -272,39 +281,69 @@ statement); nothing new is created.
 ## Trade module — end-to-end flow
 
 A **separate, independent module** (reusing only the Tally utilities): import
-broker contract notes and transaction reports for share trades of multiple
+broker **contract notes** for share trades of multiple
 individuals (Tally companies) across multiple brokers (currently NJ, Zerodha,
 Groww). Two screens — **Import Trades** (`TradeImportView`, Alt+T) and
-**Review Trades** (`TradeReviewView`, Alt+W) — and six IPC commands
-(`commands/trades.rs`). Nothing is persisted until `confirm_trade_import`.
+**Classify Trades** (`TradeClassifyView`, Alt+C — see *Auto-classify*) — with
+import/list/delete/restore in `commands/trades.rs` and review in
+`commands/trade_classify.rs`. Nothing is persisted until `confirm_trade_import`.
+
+> **Corporate actions come from the market-data API, not from files**
+> (2026-10-06 — see *Corporate actions module*). The trade import takes
+> contract notes only (plain buy/sell lines); no corporate action, IPO or
+> off-market transfer is imported from a file. Corporate-action trade groups
+> are created by the Corporate Actions screen (`source_kind = corporateAction`)
+> and render through the bonus / split / demerger / merger / rights renderers
+> below (a buyback is a plain sell). Old report-imported CA groups (non-bonus)
+> still show **CA — pending** (they have no input screen). History:
+> `docs/corporate-actions.md`. **IPOs are parked** (the API has no IPO data).
 
 The central concept is the **trade group**: trades whose charges are
 aggregated and therefore cannot be stored apart; each group is one future
 voucher (one set of charges per group). A contract note = one group (its
-trades share the note's net charges); a report row carrying its own charge
-columns = a group of one.
+trades share the note's net charges).
 
-### 1. Preview — `import_trade_files(paths, brokers?)`
+### 1. Preview — `import_trade_files(paths)`
 
-- Multi-file select (`pdf`/`xml`/`xlsx`/`xls`/`csv`) — **contract notes** (full
-  trades + charges) **or corporate-action reports** (see below). Detection by
-  shape: `.xml` must be a `<contract_note>` export; `.pdf` is converted to
-  Markdown (see below) and parsed by `contract_md`; workbooks/CSVs carrying a
-  "CONTRACT NOTE" banner parse as contract notes (`contract_sheet`), else as a
-  tabular **report** (`report`). A report is accepted **only for corporate
-  actions** — it omits the charge breakdown regular trades need, so a report
-  carrying **any normal buy/sell rejects the whole file** (import the contract
-  note for those). **Bonus** rows aggregate (one group per investor + scrip +
-  date, quantities summed, zero cost) and **render**; **DE-MERGE** rows likewise
-  aggregate per investor + scrip + date and **render** as the demerger cost-split
-  voucher (parent stock item + cost % supplied on Review — see below); **SPLIT**
-  rows render as a quantity reallocation (old : new ratio supplied on Review);
-  **RIGHT ISSUE** rows render as an inventory receipt at a subscription rate +
-  suspense ledger supplied on Review; **other corporate actions** (mergers / …)
-  import as **blocked groups**
-  (voucher review pending); **dividends** are skipped. A file that fails to
-  parse (bad converter, wrong kind) doesn't fail the batch — it returns as a
-  file with no groups and the error in its `warnings`.
+- **Flow** (`commands/trades.rs`): multi-file select of **contract notes only**
+  (`pdf`/`xml`/`xlsx`/`xls`/`csv`/`md`, `trades::CONTRACT_NOTE_EXTENSIONS`) →
+  per file: read + SHA-256 → deterministic parse → **`reconcile::check`** → if
+  any issue (or the parse failed), the **Claude Code fallback** → re-check →
+  **duplicate detection** → preview. While this runs the screen is a **centered
+  spinner on a blank screen**, fed by `trade-import-progress` events
+  (`TradeImportProgress`: file i of n · stage reading / converting / parsing /
+  aiFix / checking; `onTradeImportProgress` in `ipc.ts`). Detection by shape:
+  `.xml` must be a `<contract_note>` export; `.pdf` is converted to Markdown
+  (see below) and parsed by `contract_md`; `.md` is parsed by `contract_md`
+  directly; workbooks/CSVs must carry a "CONTRACT NOTE" banner
+  (`contract_sheet`) — anything else (a transaction report) is **rejected**.
+  A file that fails never fails the batch: it comes back with an `error`.
+- **Reconciliation** (`trades::reconcile`, format-independent, every parser +
+  the fallback): broker, investor, contract number, trade date (not future),
+  ≥1 trade; every line a plain **buy/sell** (anything else — a corporate action,
+  IPO, off-market — is an issue), symbol, positive qty/rate/amount, ISIN shape;
+  `qty × rate ≈ amount` (± qty/2 + 2 paise — a 2-dp WAP); Σsells − Σbuys vs the
+  printed **pay-in/pay-out obligation** (`ParsedTradeGroup.obligation`, ±₹1);
+  obligation − Σcharges vs the printed **net** (±5 paise; without an obligation,
+  trades − charges vs net ±₹1); a missing net is an issue; parser warnings (a
+  skipped sheet …) are issues too. `Issue.figures` marks arithmetic ones.
+- **Claude Code fallback** (`trades::ai_fix`): the file goes to the Claude Code
+  CLI in print mode — `claude -p --output-format json --allowedTools
+  Read,Glob,Grep --disallowedTools Bash,Edit,Write,…` with the **prompt on
+  stdin** (no quoting/length limits; safe for a Windows `.cmd` shim, retried as
+  `{cmd}.cmd` on NotFound) — run in a fresh **isolated temp folder**
+  (`%TEMP%/tally-bridge-ai/<hash>-…`, removed afterwards) holding only
+  `contract-note.<ext>` (the original), the parser's artifacts (`docling.md`,
+  `pdf-text.txt`, `sheets.tsv` — Claude can't open xlsx), `extracted.json` (the
+  parse, in the answer schema) and `issues.txt`. The answer (JSON in the
+  envelope's `result`, fences tolerated; rupees, charges positive = cost,
+  obligation/net positive = receivable) maps back to a `ParsedTradeFile` and is
+  **re-reconciled — never trusted on its own**: still failing ⇒ the file can't
+  be imported; `isContractNote: false` ⇒ rejected. 8-minute timeout. Command =
+  setting `trades.aiFixCommand` (default `claude`, **Settings → Trade import —
+  Claude Code fallback**; empty disables it — such files then can't import).
+  Verified end-to-end against the real CLI (`real_cli_when_available` test,
+  env `TRADE_AI_SAMPLE`).
 - **PDF pipeline** (`trades::parse_pdf`, run before any DB lock): shell out to
   the user's configured converter (`trades.pdfConverterCommand` +
   `trades.pdfConverterArgs` settings — **command and arguments kept as
@@ -353,13 +392,10 @@ columns = a group of one.
   adjacency + a per-field shape check** (docling can reorder loose lines), and
   finally the **PDF text layer** (`pdf_text`, via `pdf-extract`) which keeps
   `Label : value` on one line — the two sources merge (`MdMeta::fill_from`) so
-  either can cover the other's gaps. Anything still ambiguous (e.g. NJ's UCC,
-  orphaned from its label in both sources) is left blank and **editable on the
-  import preview**; investor (part of the identity key) must be non-blank to
-  save. Never guessed.
-- Per trade: symbol + ISIN, buy/sell/**corporateAction** (the printed kind —
-  BONUS / DE-MERGE / SPLIT / RIGHT ISSUE / Off market … — kept in
-  `corporate_action`), whole-unit qty, **rate** (usually the WAP) in **1e-4
+  either can cover the other's gaps. Never guessed: anything still missing is a
+  reconciliation issue → the Claude Code fallback reads it off the document.
+- Per trade: symbol + ISIN, buy/sell (`corporateAction` lines exist only on
+  groups imported before the rebuild), whole-unit qty, **rate** (usually the WAP) in **1e-4
   rupees** (4-dp precision; the one deliberate exception to paise), amount in
   paise. Charges normalized to kinds (brokerage / stt / stampDuty / gst* /
   exchangeTxn / sebi / clearing / demat / other) with the printed label kept;
@@ -376,48 +412,42 @@ columns = a group of one.
   either way (Tally: negative = debit, positive = credit) with no special
   casing. `trade_charges.amount` has no non-negative `CHECK` (migration
   `0013` dropped the one migration `0010` shipped with, which had assumed the
-  same wrong always-positive convention). **Two independent reconciliation
-  checks** run per `contract_md` group (each just a warning, never a hard
-  error): trades (Σsells − Σbuys) against the printed pay-in/pay-out
-  obligation (±₹1, since that compares two independently-rounded figures);
-  and — the one that actually catches a mis-parsed charge — obligation minus
-  every charge against the printed net receivable/(payable) (±5 paise, tight,
-  since all three figures come from the same table's own arithmetic). The
-  second check is what would have caught (and, once added, immediately did
-  catch on a real sample) both a charge parsed with the wrong sign and a
-  scrambled "Settlement Number" row being misread as a bogus charge (its
-  label-only detection now scans the whole row, not just the first cell, for
-  documents where docling reorders that row's cells). **Dividend records are
-  never imported** (counted as `skipped_dividends`).
-- **Broker** is normalized to a slug (`broker_slug`). A note that doesn't
-  name its broker gets an editable broker field in the UI; committing it
-  re-runs the preview with the `brokers` override — the broker is part of
-  every trade's identity key. Investor/demat are likewise editable inline on
-  the preview (identity fields; re-verified server-side at save).
-- **Idempotency / conflicts**: per-trade `dedupe_key` =
-  `broker|demat|share(ISIN, else symbol)|date|investor` (normalized). A key
-  may legitimately repeat *within* one file (partial lots of a corporate
-  action, several same-day orders), so a clash only conflicts against groups
-  from **other** imports. A conflicted group carries a `TradeConflict`
-  (common keys + the existing groups with all their trades); whole files
-  dedupe on SHA-256 (`already_imported`). Overlaps between two files in the
-  same selection are surfaced as a warning (import them in separate runs).
-- **Basic matching** (suggestions, all editable on review): investor →
-  company (alphanumeric name match; a financial-year suffix in the company
-  name — e.g. "… 2425" — disambiguates when several years match, and when
-  several *entities* share the FY — "… Desai 2425" vs "… Desai - HUF 2425" —
-  the company whose name minus the FY suffix equals the investor exactly
-  wins), broker → party ledger (word match on the slug, prefers
-  broker/margin/demat names), the inventory ledgers ("Shares" for equity +
-  "ETF" for mutual-fund units, routed per trade by ISIN via `is_etf`), charge
-  kind → expense ledger (keyword scored, prefers Exps/(Trading) names), broker → **godown**
-  (godowns represent the broker/demat holdings sit in). Stock item defaults
-  to the symbol, snapped to Tally's canonical stock-item name when one
-  matches (case/spacing-insensitive).
-- The import grid lists every trade (investor · date · stock ·
-  buy/sell/CA · qty · amount · charges · status) under a per-group header row
-  carrying the **editable investor + demat**; conflicted groups show a
-  **Conflict** pill. The PDF converter command is configured in **Settings →
+  same wrong always-positive convention). The tight obligation − charges vs
+  net check (see *Reconciliation*) is what catches a mis-parsed charge — e.g. a
+  charge parsed with the wrong sign, or a scrambled "Settlement Number" row
+  misread as a bogus charge (its label-only detection scans the whole row, not
+  just the first cell, for documents where docling reorders that row's cells).
+- **Broker** is normalized to a slug (`broker_slug`; the fallback's broker
+  name too) — part of every trade's identity key; an unidentified broker is a
+  reconciliation issue.
+- **Duplicates** (`db::trades::find_duplicates`, against **still-active
+  groups only — a soft-deleted group never blocks a re-import**): the file's
+  **SHA-256**, the **contract number** per broker (`norm_contract_no`,
+  whitespace-free lowercase), and each trade's `dedupe_key` =
+  `broker|demat|share(ISIN, else symbol)|date|investor` (a key may repeat
+  *within* one file — several same-day orders — so only other imports count).
+  Two files of the same selection that duplicate each other are flagged
+  `inBatch` (only removable). A `TradeDuplicate` lists the reasons + the
+  earlier groups (and `pushed` — a duplicate of anything already pushed to
+  Tally can't be overwritten).
+- **No assignment at import.** Company, ledgers, godown and stock items are
+  left blank by the preview — the old name heuristics (investor → company,
+  broker → party ledger, "Shares"/"ETF", charge keyword → expense ledger, broker
+  → godown, symbol → stock item) silently mis-assigned overlapping partial
+  matches and were removed. Assignment is the learner's job on **Classify
+  Trades** (Alt+C); `trades::matching` now only keeps `fy_tokens`, `is_etf` and
+  `charge_keywords` (used by the learner's adapter and the renderer).
+- **The preview takes no input** (`TradeImportView`): a card per file —
+  format, broker, status pill (Ready / Can't import / Duplicate / Overwrites
+  earlier, + "corrected by Claude Code" with its note and the original issues)
+  and its contract notes (contract no · date · investor · demat · buy/sell
+  totals · charges · net) each followed by its trades (security · side · qty ·
+  rate · amount) — and **✕ Remove** per file. The **parsed files stay
+  server-side** (`AppState::pending_trade_files`, keyed by hash, replaced per
+  preview). **Import is blocked** until every file that can't be imported is
+  removed and every duplicate is **removed or overwritten**: Overwrite asks for
+  a required reason (prompt) and then a **critical** red confirm.
+- The PDF converter command is configured in **Settings →
   Trade import — PDF converter** (`trades::convert::CONVERTER_COMMAND_KEY` /
   `CONVERTER_ARGS_KEY`). It **defaults to docling out of the box**
   (`DEFAULT_CONVERTER_COMMAND`/`_ARGS` = `docling` + `{input} --output
@@ -425,69 +455,50 @@ columns = a group of one.
   written; an explicit empty command (the user clearing it) still disables PDF
   import — xml/xlsx notes always work.
 
-### 2. Conflict resolution (modal)
+### 2. Confirm — `confirm_trade_import({files: [{fileHash, overwriteReason}]})`
 
-The `ConflictModal` shows the **common trades**, the **other trades in the
-earlier group(s)**, and the **other trades in the current group**, and the
-user keeps one side whole: **keepNew** soft-deletes the earlier group(s)
-("Superseded by re-import …"), **keepOld** skips the incoming group. Charges
-are aggregated per group, so groups are never split. One decision covers
-every incoming group hitting the same set of earlier groups (a 14-lot
-corporate action needs one answer). Saving requires every conflict resolved;
-the backend re-detects and re-verifies (`db::trades::save_file`, one
-transaction per file).
+Imports exactly the previewed (server-side) parses — nothing comes back from
+the frontend but the hashes and overwrite reasons. Pre-flight re-verifies
+everything before writing: each file importable, no in-batch duplicates, and
+every DB duplicate has a reason and nothing pushed. `db::trades::save_file`
+(`NewTradeFile`, one transaction per file) re-detects duplicates again,
+soft-deletes the overwritten groups ("Overwritten by re-import of X: reason"),
+releases a reused file hash on the old `trade_imports` row (renamed
+`{hash}~superseded~{id}`, kept for audit), records `override_comment` /
+`ai_corrected` (migration `0023`), refuses any non buy/sell line, stores the
+original document (`trade_import_sources`) and assigns nothing. The result
+carries the new `importIds`; the app then **opens Classify Trades filtered to
+them** (`import:<id>` clauses — `tradeFilter`'s hidden `import` field, chip
+"imported file #N"; `App.openImportedTrades` remounts the view with
+`initialItems`).
 
-### 3. Review — `list_trade_groups` / `save_trade_review`
+### 3. Review — Classify Trades
 
-The Review Trades screen lists stored groups under a **Day Book-style query
-bar** (`TradeQueryBar` + `tradeFilter.ts` + `tradeSavedQueries.ts` — a
-trade-group parallel of the Day Book's `QueryBar`/`filterQuery`/`savedQueries`,
-reusing the Day Book's generic clause type and pure date/period helpers): typed
-chips over the loaded groups, applied **client-side** by `applyTradeFilter`.
-Fields — `company` / `investor` / `broker` (substring, with autocomplete from
-the loaded groups), `status` (ready / needsLedgers / pending / pushed /
-deleted, via the shared `tradeStatus` helper that also drives the status pill),
-`kind` (buy / sell / bonus / demerger / split / rightIssue / corporateAction,
-matched if any line is that kind), `source` (contractNote / report), and
-`date` / `period` (trade date; `on …` / `between …` via the reused
-`DateFilterPanel`, plus thisFY / prevFY / thisMonth / lastMonth / today).
-Bare-word smart terms resolve to clauses (`ready`, `sell`, `bonus`, `pushed`, a
-company name, `this financial year`, …); `-field:value` negates. Soft-deleted
-groups are hidden unless a `status:deleted` chip asks for them (all groups are
-loaded, `listTradeGroups(true)`, and filtered in memory — there is **no**
-show-deleted toggle). ⭐ starred + 🕘 recent queries persist in the `settings`
-table (keys `trades.starredQueries` / `trades.recentQueries`), same as the Day
-Book. Clicking a row expands an inline editor for **company**, **broker
-(pay-in/pay-out obligation) ledger** (hidden for a **bonus** group — it has no
-broker side, and for a **demerger**), **Shares ledger** + **ETF ledger** (each
-flagged "required" only when the group has that kind of trade), a **capital
-ledger** (bonus — its balancing entry; **or a sell group** — the capital-gains
-adjustment), **short-/long-term capital-gains ledgers** (sell groups only),
-a **parent stock item** + **cost %
-to the demerged company** (demerger only), a **split ratio** (old : new,
-split only), a **subscription rate** + **suspense ledger** (rights issue only —
-the report prints the market rate, not the price paid), **godown**,
-**narration**, per-trade **stock items**, and per-charge
-**expense ledgers** with a **deductible-from-capital-gains toggle** and a
-**split-across-scrips method** (evenly / by value / custom per-scrip amounts) —
-saved atomically via
-`save_trade_review` (rejected once pushed to Tally or while deleted).
-Required-but-empty slots are red-highlighted (`isReady`/the `pending` helper
-mirror the backend block reasons). Stock items and godowns are **name-keyed
-dropdowns** fed from Tally (`fetch_stock_items` / `fetch_godowns`, cached per
-company like ledgers — migration `0011`; requests in
-`tally/xml.rs::masters_request`, **not yet verified against a live Tally**); a
-value Tally doesn't know is kept selectable with a "not in Tally" hint. **Every
-Tally-fed picker carries a visible ↻ refresh button** (a shared
-`RefreshableCombobox` wrapper mirroring the bank Import screen; ↻ / Ctrl+R both
-force a live re-fetch, bypassing the 24h cache) — the company picker refreshes
-the company list, every other picker (ledgers, stock items, godowns, per-line
-stock items, per-charge ledgers) re-fetches ledgers, stock items and godowns
-together for the group's company.
+Review happens on **Classify Trades** (Alt+C; see *Auto-classify (assignment
+learner)*). It keeps the **Day Book-style query bar** (`TradeQueryBar` +
+`tradeFilter.ts` + `tradeSavedQueries.ts` — a trade-group parallel of the Day
+Book's `QueryBar`/`filterQuery`/`savedQueries`, reusing its generic clause type
+and pure date/period helpers): typed chips over the loaded groups, applied
+**client-side** by `applyTradeFilter(groups, items, statusOf)`. Fields —
+`company` / `investor` / `broker` (substring, autocompleted), `status` (the
+auto-classify + review status — toAssign / toReview / reviewed / unclassified /
+pushed / deleted — from `tradeReviewItems`, via `tradeStatus(g, item)`),
+`kind` (buy / sell / bonus / demerger / split / rightIssue / corporateAction /
+caPending), `source` (contractNote / report), and `date` / `period` (`on …` /
+`between …` via the reused `DateFilterPanel`, plus thisFY / prevFY / thisMonth
+/ lastMonth / today). Bare-word smart terms resolve to clauses (`to assign`,
+`to review`, `reviewed`, `sell`, `bonus`, `pushed`, a company name, `this
+financial year`, …); `-field:value` negates. Soft-deleted groups are hidden
+unless a `status:deleted` chip asks for them (no show-deleted toggle). ⭐
+starred + 🕘 recent queries persist in `settings` (`trades.starredQueries` /
+`trades.recentQueries`).
 `delete_trade_group` (comment required) / `restore_trade_group` follow the
-app-wide soft-delete rule. Status pill: ready (all ledgers assigned) · needs
-ledgers · CA — pending (a corporate action the renderer can't yet handle — not
-bonus, not demerger, not split, not rights issue) · Voucher #… · deleted. **No batch allocation is
+app-wide soft-delete rule (Classify Trades: **Delete…** prompts for the reason;
+a deleted group shows **Restore**). Status pill: the auto-classify + review status
+(**the old ready / needs-ledgers status was removed**) — new · to assign · to
+review · reviewed · Voucher #… · deleted — plus a separate **CA — pending**
+marker for a corporate action the renderer can't yet handle (not bonus, not
+demerger, not split, not rights issue). **No batch allocation is
 done here**; bonus, demerger, split and rights issue render, other corporate actions are
 pending by design.
 
@@ -517,8 +528,12 @@ per line), and every inventory line carries a `BATCHALLOCATIONS.LIST`. A stable
 `REMOTEID = TALLYBRIDGE-TRADE-{groupId}` makes a re-push ALTER, not duplicate.
 
 **Charges: deductibility + cost-of-acquisition.** A charge can be
-**deductible** from capital gains (all but STT, by default) — toggled per charge
-on Review — and each is split across the group's scrips by a per-charge method
+**deductible** from capital gains — a **per-kind default** (built-in: all but
+STT; overridable in Classify Trades → *Deductible charges · all companies*,
+setting `trades.deductibleDefaults`, applied to every unpushed charge of the
+kind) and a **per-charge toggle** in the Expense ledgers list (sets
+`trade_charges.deductible_by_user`, migration `0022`, so later default changes
+skip it) — and each is split across the group's scrips by a per-charge method
 (`trades::charge_split`: brokerage **evenly**, everything else **proportional**
 by trade value, or **custom** per-scrip amounts). On a **buy**, a scrip's
 deductible charges fold into its **cost of acquisition** (`ADDLAMOUNT` on the
@@ -625,7 +640,8 @@ required only when the note actually has that kind of trade (build_entries
 blocks a group missing the `Shares`/`ETF` ledger it needs — surfaced as the
 group's blocked reason). Both are auto-suggested at import
 (`suggest_shares_ledger` = a "Shares" ledger, `suggest_etf_ledger` = an "ETF"
-ledger) and editable per group on the Review Trades screen; migration `0014`
+ledger) — now assigned by the learner on Classify Trades (or set as routine
+ledgers); migration `0014`
 added `trade_groups.etf_ledger_guid/name`.
 
 **Batches** (`trades::holdings`): a **buy** creates a new batch
@@ -673,6 +689,278 @@ voucher per envelope** in date order, stamping `trade_groups.tally_voucher_id`
 (durable, resumable) — the pattern of `commands/vouchers.rs`. Corporate-action
 trade vouchers still await their format review.
 
+## Corporate actions module — end-to-end flow
+
+Corporate actions of every security held are fetched from **NSE's public
+feed** for every NSE-listed security (`corporate_actions/nse.rs` — no key, no
+quota, requests spaced 350 ms) and from the **BharatStock API** only for
+**BSE-only** securities (`https://bharatstockapi.com`, header `X-API-Key`;
+`corporate_actions/api.rs` — BSE's own endpoints refuse non-browser clients),
+turned into **actions** shared across every company/godown that held
+the security, completed with the user's inputs on **Corporate Actions**
+(Alt+A, `CorporateActionsView`), and booked as ordinary **trade groups**
+(`source_kind = corporateAction`) that Push Trades to Tally pushes with the
+FIFO / Stock Summary machinery. Commands in `commands/corporate_actions.rs`,
+persistence in `db/corporate_actions.rs` (migration `0024`).
+
+- **Keys** (BSE-only stocks; `corporate_actions::keys`, setting `corporateActions.apiKeys` = JSON
+  array; **Settings → Corporate actions**, `add_ca_api_key`/`remove_ca_api_key`,
+  shown masked): several free-tier keys rotate — each request goes on the
+  available key with the most requests left; a key is out for the day at 25
+  (`ca_api_usage`, per key id = SHA-256 prefix, per **UTC** day) or when the API
+  refuses it for quota; an invalid key (401) is skipped. When every key is out
+  the fetch stops with that error **on the screen where it was attempted**
+  (Import Trades' `CaFetchButton`), keeping what it fetched.
+- **Correlation is by exchange ticker, not ISIN** (an ISIN changes on a split /
+  consolidation / demerger …). A stock item's **NSE and BSE tickers** live in two
+  custom Stock Item fields added by **`tdl/TallyBridgeTickers.txt`** (UDFs
+  `TBNSE` / `TBBSE`, read by `tally::xml::stock_tickers_request` /
+  `parse_stock_tickers`, written by `alter_stock_tickers_envelope` — **not yet
+  verified against a live Tally**). A security is keyed `"NSE:SYMBOL"` (else
+  `"BSE:SYMBOL"`, `db::corporate_actions::security_key`). Tickers are **never
+  inferred from contract notes**: a stock item with both fields blank is
+  `missing` (skipped, with name-matched suggestions from the exchanges' lists —
+  old items are populated outside the app). A ticker absent
+  from today's list is `unlisted` (renamed / merged away — flagged, still used).
+  Checks: one stock item per ticker per company (else `duplicate`); the API's
+  company name (NSE's security list / feed, or BharatStock's `/v1/stocks/{ticker}
+  ?exchange=BSE` for a BSE-only one, which must answer for the same symbol — else
+  `mismatch` / `notFound`) vs the Tally name (`names::score` ≥ 0.6, else
+  `needsConfirmation` until confirmed on **Stock mapping**). A BSE-only security
+  with no BharatStock key configured is skipped (`error`). The user can set tickers there
+  (`set_ca_stock_tickers` → Tally + the list) or click a suggestion. Actions
+  are fetched by the resolved symbol + exchange (cached in `ca_stocks`, with the
+  listing's current ISIN for display / ETF routing).
+- **Fetch** (`fetch_corporate_actions`, `ca-fetch-progress` events): (1) Tally,
+  per company (companies are **not** split by financial year): tickers, batch snapshots at the window start / today, stock traded in the
+  window → securities **held at any point since the last complete fetch**
+  (setting `corporateActions.lastRun`; first run: `corporateActions.initialFrom`,
+  default a year back), plus never-fetched securities held since the first-fetch
+  date and ones marked "refetch from". (2) Per security: NSE's feed (whole
+  history in one call) or, BSE-only, BharatStock (resolve once, page newest
+  first, 200/page); check the name; keep actions from the **cursor =
+  `ca_stocks.last_ex_date`** (newest ex-date already fetched; `refetch_from`
+  overrides). Dividends are skipped; future ex-dates wait; "other" records that
+  never change a holding (AGM, interest …) are stored auto-ignored. (3)
+  Entitlement per action (`eligibility::entitled`): Tally's batch snapshot **at
+  the ex-date** (= the previous day's close — trade-date booking makes that the
+  entitled holding in T+1 and T+2) + unpushed earlier trades of that company,
+  per godown, for each company holding the security; a holding whose Tally
+  quantity changed after the ex-date carries a warning (shown for split /
+  demerger / merger). `lastRun` advances only after a complete run.
+- **Kinds** (`subject::kind_of`): the API types bonus / split / rights / buyback
+  / dividend / other; demerger and merger are read from an "other" subject. The
+  kind is user-editable. Inputs (`CaActionInputs`, once per action; ratios read
+  "`ratioNew` for every `ratioOld` held", split/merger "every old become new"):
+  bonus ratio; split ratio; demerger ratio + cost % (bps) + the demerged
+  company's stock item; merger ratio + the merged-into stock item; rights /
+  buyback price. Per holding (`CaHoldingInputs`): qty override (bonus/demerger),
+  **rights/buyback: subscribed/tendered? (yes/no) → qty, price, ledger**; bonus:
+  capital ledger; demerger/merger: a per-company new stock item override.
+  **Suggestions** (never applied silently): ratio/price parsed from the subject
+  and the API ratio/face value (`subject::suggest`), ledgers used on earlier
+  actions of the kind in that company / the demat's broker ledger / capital,
+  suspense and bank ledgers, new stock items sharing words with the subject.
+- **Create vouchers** (`create_ca_vouchers` → `db::corporate_actions::
+  create_groups`): one trade group per ready holding (company · stock item ·
+  godown), dated the ex-date, under a per-run `trade_imports` row
+  (`corporate-action:{id}:{n}`), shares/ETF/STCG/LTCG/dividend ledgers from the
+  company's **routine ledgers** (a missing one is listed as a needed input and
+  blocks creation; setting a routine ledger later writes it into the company's
+  unpushed CA groups too): bonus → `BONUS` line + capital ledger; split →
+  `SPLIT` + `split_ratio_*`; demerger → `DEMERGER` line on the new item +
+  `parent_stock_item` + `demerger_cost_bps`; **merger** → `MERGER` line on the new
+  item + `parent_stock_item` + `split_ratio_*` (rendered by
+  `vouchers::trade::build_merger`: every lot of the old stock consumed, the new
+  stock received lot by lot at the same cost, `"{orig} Merged {old} {date}"`
+  batches, total-based rounding like a split; FIFO `merge_lots`); rights →
+  `RIGHTS` + `right_issue_rate` + the paid-from ledger as `suspense_ledger_*`;
+  **buyback → a `sell` line labelled `BUYBACK`** (`trades::is_buyback_line`;
+  FIFO draws the shares out) rendered by `vouchers::trade::build_buyback` as
+  the post-1-Oct-2024 tax treatment: **Dr received-in ledger / Cr dividend income
+  ledger** for the consideration (`trade_groups.dividend_ledger_*`, migration
+  `0025`, from the routine *Dividend income ledger*), and the shares **out at
+  their FIFO cost** (Cr Shares/ETF) against **Dr STCG / LTCG = the cost as a
+  capital loss**, per batch by holding period (> 365 days long-term). One
+  voucher; no separate CG voucher. Learner kind `buyback` (slots: received-in,
+  dividend, STCG/LTCG, …).
+  Changing inputs (or ignoring) withdraws unpushed groups (soft-delete, reason
+  recorded); a pushed holding is read-only. CA-module groups skip the learner
+  (`trades::classify::is_corporate_action_source`; a filled slot counts as
+  decided) and are never `caPending`.
+- **Push-time mechanics are to be reworked later**: a split / demerger /
+  merger re-books the lots Tally holds when the push renders (no hold-back for
+  earlier unpushed trades of the same stock yet).
+- **Status** (`CaActionRow.status`): ignored · notHeld · declined (every holder
+  said no) · needsInput · ready · created · pushed. Ignore needs a comment.
+- **Not done**: IPOs (no API data); cash in lieu of fractional entitlements;
+  push-time ordering of corporate actions vs earlier unpushed trades.
+
+### Creating stock items
+
+Stock items can be created in Tally from any stock-item picker — the
+`Combobox`'s `onCreate` row "＋ Create stock item…" (Classify Trades' edit mode,
+the Corporate Actions demerger/merger pickers) — and from a **"＋ Create stock
+item" pill** on a Classify Trades stock-item slot the classifier couldn't match
+closely (no value, not auto, best suggestion < 0.6). `CreateStockItemModal`
+loads `stock_item_draft` (`commands/stock_items.rs`): name in the house style
+("… Limited" → "… Ltd.", all-caps BSE names title-cased — `house_name`), stock
+group (`Shares`, `ETF` for an `INF…` ISIN / ETF name, from the company's own
+groups via `tally::xml::stock_groups_request`), NSE / BSE tickers and ISIN from
+the exchanges' lists — by the trade line's ISIN, else its symbol, else the name —
+and warns when an item of that name exists. `create_stock_item` refuses a
+duplicate name, requires a ticker, posts `tally::xml::create_stock_item_envelope`
+— **the exact shape of the user's existing Shares/ETF items, taken from a live
+Tally export** (Nos, batch-wise + `HASMFGDATE`, Avg. Cost / Avg. Price, GST
+"Applicable", goods) plus the `TBNSE` / `TBBSE` UDFs — then re-reads the stock
+items (refreshing the picker cache) and confirms the item exists. Tickers are
+**only** entered this way (or by hand / an agent for older items); nothing is
+inferred from contract notes.
+
+## Auto-classify (assignment learner)
+
+Heuristic name matching mis-assigned ledgers when partial matches overlapped
+(e.g. "(Trading) STT" vs "(MF) STT", two NJ broker ledgers). The **assignment
+learner** (`learn/`) replaces guessing with a reviewable, learning classifier;
+the **Classify Trades** screen (Alt+C) is its review UI. Import assigns nothing
+(see *No assignment at import*); classification runs on stored groups when the
+screen opens (never-classified groups) or on ↻ Re-classify. Push is **not yet
+wired** to it (planned once it proves itself).
+
+- **Slots** (`trades::classify::slots`): per group — company, broker / shares /
+  ETF / capital / STCG / LTCG / suspense ledgers (only those the group's kind
+  needs, mirroring `isReady`), godown, one expense ledger per charge, one stock
+  item per line. Each slot carries context features (action/group kind, broker,
+  demat, investor, charge kind + label, ISIN/symbol/security name, exchange),
+  name keywords (+ field hints, e.g. `charge_keywords`, FY tokens for company)
+  and **required phrases** (a candidate must contain a whole phrase to
+  name-match — "transaction charge" doesn't admit "Bank Charges").
+- **Decision** (`learn::knn::classify`): score = kNN vote (k nearest remembered
+  decisions, `weight × similarity²`) + idf-weighted name cosine. Auto-assign
+  only if score ≥ 0.6, lead over runner-up ≥ 0.25, leader/(leader+runner-up) ≥
+  0.6, no net-negative history, **and** (history support or name match ≥ 0.75).
+  Otherwise nothing is assigned and the top 5 come back as chips. Tuned against
+  live ledgers: clear names auto-assign; overlaps abstain.
+- **GUIDs**: labels are Tally GUIDs (rename-proof). **Verified live: every
+  master GUID is `{company GUID}-{master id}`**, so a GUID never matches across
+  companies — an example from another company transfers **by name** at a 0.6
+  discount (`name_transfer`).
+- **Routine ledgers** (`trades::classify::ROUTINE_FIELDS`, setting
+  `trades.routineLedgers` = `{company: {field: {id, name}}}`): Shares, ETF,
+  STCG, LTCG, the **ledger to capitalise deductible expenses** and the
+  **dividend income ledger** (buybacks) are set once
+  per company (Classify Trades → collapsed *Routine ledgers* panel, or ★ on a
+  row) via `set_trade_routine_ledger`, which re-applies to the company's
+  unpushed groups. A routine slot takes the standard at classification time
+  (state `routine`, never queued, no learning) unless the user already reviewed
+  that slot; clearing a routine returns the field to normal classification.
+- **Capitalise-deductible ledger**: on a **sell** group the `capital_ledger_*`
+  column is the *ledger to capitalise deductible expenses* — an intermediate
+  ledger the CG voucher credits for the deductible charges (not the capital
+  account directly). It is its own learner field (`deductibleCapLedger`); a
+  **bonus** group's `capital_ledger_*` stays the investor's capital ledger
+  (field `capitalLedger`, ±1-paise balancing pair).
+- **Group status** (`trades::classify::group_status` → `TradeReviewItem`,
+  the single trade-group status app-wide): `deleted` · `pushed` ·
+  `unclassified` (no verdicts yet) · `toAssign` (some slot has **no value** —
+  the classifier wasn't definitive, choose from chips) · `toReview` (values
+  awaiting review: auto / disagreement / unverified) · `reviewed`. Each item
+  carries `toReview` / `toAssign` counts (routine and reviewed slots excluded)
+  and `caPending` (any corporate action but a bonus — parked). `slot_pending` mirrors the frontend's `slotPending`.
+- **Verdicts** (`learn_assignments`, per entity + slot): `auto` (classifier
+  filled an empty slot), `suggested` (undecided — chips), `conflict` (confident
+  verdict disagrees with the stored value — **never overwritten**; also shown
+  when a value was changed elsewhere after an auto-assignment), `reviewed`
+  (human decided — never touched by a re-run), `routine` (company standard).
+  `classify_trade_groups(ids?,
+  rerun)` classifies never-classified groups (or re-decides non-reviewed slots).
+- **Learning** (`record_trade_decisions` → `db::learn::record`): Accept
+  (auto kept) +1, chip click +1, manual pick +1, override of an auto value +1.5
+  for the chosen and −1 for the rejected. Rewards accumulate per (context,
+  master) in one row, clamped to [−3, 5]. Clearing a slot drops its verdict so
+  it is re-proposed. Each reviewed slot stores the context + rewards it applied
+  (`learn_assignments.context/rewards`, migration `0021`) so **un-review**
+  (`unreview_trade_slots`, ↺ per row / "Un-review all") reverses them exactly
+  (`db::learn::record_delta`), drops the verdict and re-classifies the slot. A company change clears the group's ledgers/godown and
+  re-classifies.
+- **Screen** (`TradeClassifyView`, reusable `components/ReviewLayout`,
+  `SlotReview`, `SuggestionChips`, `SourceViewer`): **three resizable columns**
+  (draggable splitters; widths + source collapse remembered in browser storage,
+  key `classifyTrades.layout`) — list (`TradeQueryBar` + saved queries, see
+  *3. Review*; opens on `status:toAssign` + `status:toReview`; each list
+  item tagged **"x to review · y to assign"**) · selected group's slots
+  (routine ones hidden into the collapsed panel; **expense ledgers last, in
+  their own collapsed "Expense ledgers" list** with an "✓ Accept n" for all
+  acceptable charges — navigation and auto-advance reach them after the main
+  rows, opening the list) + trades + charges · **source document** column
+  (`TradeSourcePanel`: PDF via blob iframe — CSP allows `frame-src blob:`;
+  XML/CSV as text; workbooks not previewable; older imports can **attach** the
+  byte-identical file), collapsible and **⧉ pop-out** into its own window
+  (`SourceWindow`: `index.html?view=source&group=N` in a `WebviewWindow`
+  labelled `source-*` — capability `core:webview:allow-create-webview-window`,
+  windows `main` + `source-*`; `main.tsx` renders the source-only root for that
+  query). **Review is per row**: ✓ (or Enter on the focused row) accepts that
+  slot only and moves to the next pending row, then to the next group;
+  Shift+Enter / "Accept all" takes every acceptable row (a `conflict` row
+  always needs a chip — "Keep …" or the alternative). Keys: ↑/↓ row, PgUp/PgDn
+  (j/k, Ctrl+↑/↓) group, 1–9 chip on the focused row, U un-review, E edit,
+  Esc cancel. **Focus**: the highlight follows real DOM focus — slot rows and
+  list items are focusable (one roving tab stop each; CSS `:focus-within`), so
+  nothing stays lit once focus moves (e.g. to the query bar); the open group
+  keeps only a faint edge mark. In the list ↑/↓ moves groups and Enter enters
+  the group's first pending row. **Narration** is an inline field under the
+  header, auto-filled (`trades::classify::default_narration`: "Contract
+  No.X: Buy 50 SBIN, Sell 10 ITC", else the trade date) at classification and
+  used by the voucher renderer whenever the stored narration is blank; ↺
+  restores it; an advanced edit regenerates an auto narration. **Delete… /
+  Restore** live in the action bar. **Edit** = assignments only; **Advanced edit…** (critical warning
+  + required reason, `save_trade_advanced_edit` → `trade_edit_log`) edits trade
+  date, investor, demat, contract no, net obligation, lines and charges;
+  identity keys are re-derived and a clash with another import is refused; the
+  group is re-classified.
+- **Reuse for the Day Book**: add a `daybook` domain adapter (narration
+  tokens/counterparty, direction, account, expense-report category/tags as
+  extra context) producing `SlotSpec`-like queries; the engine, store, chips,
+  slot rows and layout need no change.
+
+## Group roles (Settings → Tally groups)
+
+Which Tally groups are banks, overdrafts, cash, family loans, add-on cards,
+brokers, investment (Shares/ETF) ledgers, capital, capital-gains, dividend and
+trade-charge ledgers — and which **stock groups** hold Shares vs ETFs — is a
+**setting**, not hard-coded (`group_roles`, `commands/group_roles.rs`:
+`get_group_roles(refresh)` / `set_group_roles(roles)`; UI
+`features/settings/GroupRolesSection.tsx`). A role is a list of group names; a
+group covers its **subgroups** (the cached `tally_groups` tree, fetched with
+the ledgers / stock items or by "↻ Refresh groups from Tally" — the Group
+collection request is **not yet verified against a live Tally**; the masters'
+own parent groups are offered too, so the picker works regardless).
+
+- **Unset roles**: the banking roles (bank / bankOd / cash / familyLoan /
+  addonCard) fall back to the old name guesses, so nothing changes until they
+  are configured (Settings shows what the guess picks + "Use these"); every
+  other role filters nothing.
+- **Derived flags**: `db::cache::reclassify` writes each cached ledger's
+  `is_bank` (bank ∪ bankOd) / `is_od` / `is_cash` / `link_group` / `roles` and
+  each stock item's `roles`; everything downstream (statement import's
+  bank picker + OD negation, Day Book external-ledger picker and `ledger:`
+  grouping, cash contra, intercompany links, expense home accounts, voucher
+  type) reads those flags.
+- **Pickers** narrow to a field's roles: lists carry `activeRoles`, items
+  carry `roles`, `lib/groupRoles.ts::filterByRoles` (mirror of
+  `group_roles::filter_by_roles`) — an inactive role, or a filter that would
+  leave nothing, offers everything; an already-set value outside the filter
+  stays shown. Classify Trades slots carry `ReviewSlot.roles`
+  (`trades::classify::slot_roles`: broker → broker (buyback: broker ∪ bank),
+  Shares/ETF ledger → investment, capital → capital, STCG/LTCG →
+  capitalGains, dividend → dividend, charges → tradeExpense, stock item →
+  shares or etf by the line's ISIN; the capitalise-deductible ledger, suspense
+  and godown are unfiltered) — the **learner's candidates are filtered the
+  same way** (`commands/trade_classify::Masters::candidates`). Routine ledgers
+  use `routine_roles`; Corporate Actions' bonus capital / buyback received-in
+  pickers and new-stock-item pickers (shares ∪ etf) too. New stock items
+  default to the first configured Shares / ETF group (`stock_item_draft`).
+
 ## Domain conventions
 
 - **Money is integer paise** (`i64`), never floats. Parsed amount: positive =
@@ -715,7 +1003,7 @@ trade vouchers still await their format review.
 - **Four transaction kinds** (`LedgerEntryRow.entryType`, derived in
   `effective_entry_type`, priority crossPosting → contra → fundTransfer →
   normal). **External ledgers** (the only valid counterpart for a *normal*
-  entry) = all ledgers − (bank/bank-OD ∪ Cash-in-Hand ∪ Family Loans ∪ Add-on
+  entry) = all ledgers − (bank/bank-OD ∪ cash ∪ Family Loans ∪ Add-on
   Cards), i.e. `!isBank && !isCash && linkGroup === null`:
   - *normal* — narration + one external ledger on the open side.
   - *contra* (same-company account-to-account) — narration only; both bank
@@ -807,16 +1095,38 @@ subscription rate and the suspense ledger it credits), and `0019`'s
 `trade_charges.deductible`/`split_method`/`split_custom` (capital-gains
 deductibility + how a charge splits across scrips) plus
 `trade_groups.stcg_ledger_*`/`ltcg_ledger_*` (the short-/long-term
-capital-gains income ledgers a sell group's CG voucher credits).
+capital-gains income ledgers a sell group's CG voucher credits), and `0020`'s
+assignment-learner tables (`learn_examples`, `learn_assignments`) plus
+`trade_import_sources` (the original imported document, kept encrypted for the
+review screen) and `trade_edit_log` (audited advanced edits), and `0021`'s
+`learn_assignments.context`/`rewards` (what a reviewed decision taught, for
+exact undo), and `0022`'s `trade_charges.deductible_by_user` (a charge whose
+deductible flag the user set by hand, so per-kind default changes skip it), and
+`0023`'s `trade_imports.override_comment`/`ai_corrected` (the overwrite reason
+of a duplicate import; figures corrected by the Claude Code fallback) plus an
+index on `trade_groups(broker, contract_no)`, and `0024`'s corporate-actions
+tables (`ca_stocks`, `corporate_actions`, `corporate_action_holdings`,
+`ca_stock_items`, `ca_api_usage`), and `0025`'s
+`trade_groups.dividend_ledger_*` (a buyback's dividend income ledger), and
+`0026`'s rebuild of the corporate-actions tables keyed by **security (ticker)**
+instead of ISIN, and `0027`'s group roles: `tally_groups` (each company's
+account/stock group tree) plus `tally_ledgers.is_od`/`is_cash`/`roles` and
+`tally_stock_items.parent`/`roles` (derived by `db::cache::reclassify`).
 
 - **`tally_companies`** `(name PK, guid, fetched_at)` — cached company list.
 - **`tally_ledgers`** `(guid PK, company, name, parent, is_bank,
   bank_account_no, opening_balance, closing_balance, fetched_at)`,
-  `UNIQUE(company,name)` — cached ledgers. `is_bank` = in a Bank/Bank-OD
-  group; `bank_account_no` from `<BANKDETAILS>` (may be masked); balances in
+  `UNIQUE(company,name)` — cached ledgers. `is_bank` / `is_od` / `is_cash` /
+  `link_group` / `roles` (comma-separated role keys) are **derived** from the
+  group roles by `db::cache::reclassify` (on every upsert, group refresh,
+  settings save and DB open) — never trust the parsed values; `bank_account_no` from `<BANKDETAILS>` (may be masked); balances in
   paise (Tally's sign — negative = debit/asset).
+- **`tally_groups`** `(company, kind 'ledger'|'stock', name, parent,
+  fetched_at, PK(company, kind, name))` — each company's group tree, refreshed
+  with the ledgers / stock items (and from Settings → Tally groups), so a role
+  picked at a group covers its subgroups. Migration `0027`.
 - **`tally_stock_items`** / **`tally_godowns`** `(company, name PK(company,
-  name), guid, fetched_at)` — name-keyed master caches for the trade module's
+  name), guid, fetched_at)` (+ stock items' `parent`, `roles`, migration `0027`) — name-keyed master caches for the trade module's
   stock-item/godown pickers (voucher XML references both by **name**; the
   GUID is cache metadata only). Migration `0011`.
 - **`statements`** `(id PK, file_name, file_hash UNIQUE, company,
@@ -859,8 +1169,10 @@ capital-gains income ledgers a sell group's CG voucher credits).
   reports (migration `0006`). The enrichment itself lives on the affected
   `ledger_entries`; unmatched expense rows are not persisted.
 - **`trade_imports`** `(id PK, file_name, file_hash UNIQUE, broker,
-  imported_at, group_count)` — one per imported contract-note/report file
-  (whole-file idempotency; migration `0010`).
+  imported_at, group_count, override_comment, ai_corrected)` — one per
+  imported contract-note file (migration `0010`; `0023` added the overwrite
+  reason + AI-corrected flag). Re-importing an identical file whose groups are
+  all deleted/overwritten renames the old row's hash `{hash}~superseded~{id}`.
 - **`trade_groups`** `(id PK, import_id→trade_imports, broker, investor,
   demat, trade_date, contract_no, source_kind, company, broker_ledger_guid,
   broker_ledger_name, shares_ledger_guid, shares_ledger_name, etf_ledger_guid,
@@ -908,6 +1220,18 @@ capital-gains income ledgers a sell group's CG voucher credits).
   voucher_type, enabled, auto_apply, created_at)` — classification rules.
 - **`classification_history`** `(narration_key, ledger_name, use_count, …)` —
   for the history suggestion source (not yet wired).
+- **`ca_stocks`** `(security PK, exchange, symbol, company_name, isin,
+  resolved_at, confirmed, last_ex_date, refetch_from, last_fetched_at,
+  last_error)` — per-security API identity + fetch cursor.
+  **`corporate_actions`** `(id PK, security, isin, symbol, company_name,
+  action_type, kind, subject, ex_date, record_date, ratio_from, ratio_to,
+  face_value, raw, inputs JSON, ignored, ignore_comment, fetched_at,
+  UNIQUE(security, action_type, ex_date, subject))`.
+  **`corporate_action_holdings`** `(id PK, action_id, company, stock_item,
+  godown, eligible_qty, warning, participated, inputs JSON,
+  group_id→trade_groups)`. **`ca_stock_items`** `(company, stock_item PK, nse,
+  bse, security, status, detail, suggestions JSON)` — the held-stock mapping
+  list. **`ca_api_usage`** `(key_id, day PK, count, exhausted)`.
 - **`settings`** `(key PK, value)`; **`schema_migrations`** `(version, …)`.
 
 ## Design goals to preserve
@@ -931,19 +1255,14 @@ parse → reconciled preview → confirm → soft-deletable/overridable
 keyboard-polished. The **Import Expense** screen (`ExpenseImportView`) parses
 an expense report, maps columns + home accounts (with user override), matches
 rows to imported statement entries, and applies the matches as enrichment. The
-**Import Trades** / **Review Trades** screens (the independent trade module —
+**Import Trades** / **Classify Trades** screens (the independent trade module —
 see *Trade module — end-to-end flow*) work end-to-end: multi-file parse of
-broker **contract notes** (`.pdf` via a configured docling converter,
-`.xml`/`.xlsx`) **and corporate-action reports** → conflict-checked preview →
-save → review/edit of company, ledgers and stock items → push. **Bonus** report
-receipts render (zero-cost stock receipt balanced on the investor's capital
-ledger), **demergers** render (cost-split across the parent's Tally lots, parent
-stock + cost % given on review), **splits** render (quantity reallocation at
-unchanged value, old : new ratio given on review), and **rights issues** render
-(inventory receipt at a subscription rate against a suspense ledger, both given
-on review); other corporate actions import
-as blocked groups (voucher review pending); a report carrying any normal buy/sell
-is rejected. The
+broker **contract notes** only (`.pdf` via a configured docling converter,
+`.xml`/`.xlsx`/`.xls`/`.csv`/`.md`) → reconciled (Claude Code fallback for
+failures) + duplicate-checked read-only preview → save → Classify Trades
+(filtered to the new imports) → push. Corporate actions, IPO and off-market
+transfers are parked (not imported; groups imported earlier keep their
+rendering). The
 **Day Book** screen (`ClassifyView`) spans **all** statements/companies and is
 filtered by a GitHub-issues-style **query bar** (`query_entries` +
 `entry_filter_context`; see below) rather than a statement dropdown. It is a
@@ -1048,7 +1367,7 @@ values feed `addon:` autocomplete (`entry_filter_context().addon_values`) and it
 is **not** a bare word — suggestions appear only after `addon:`. All values are
 bound params; dynamic keys are whitelisted. **`ledger` grouping** (`build_where`): ledger clauses are
 split into two groups — bank/bank-OD/add-on-card ledgers (`ledger_value_is_bankish`:
-`is_bank` or `is_addon_cards_group(parent)`) vs all others — OR **within** a
+`is_bank` or `link_group = addonCard`) vs all others — OR **within** a
 group, AND **across** them, so `(HDFC or ICICI) and Expenses` means "this bank
 side, booked to that head" rather than a flat OR. Soft-deleted rows are hidden unless `includeDeleted`
 (the frontend sets it only when a `status:deleted` clause is present — there is
@@ -1094,9 +1413,9 @@ returned **oldest-first** (`ORDER BY e.entry_date ASC, e.id`).
 
 Done — voucher generation & push (the **Push to Tally** screen, **Alt+P**):
 
-- **`vouchers::render_tally_message(entry, debit_parent, credit_parent)`** turns
+- **`vouchers::render_tally_message(entry, debit_money, credit_money)`** turns
   a classified entry into a `<TALLYMESSAGE>` voucher. Voucher type comes from
-  **both ledgers' account groups** (`tally::xml::voucher_type`, the full
+  **both ledgers' group roles** (`tally::xml::voucher_type`, the full
   Cash/Bank/OD/Family-Loan/External matrix): treating *money* = Cash or Bank
   (but **not** OD), money↔money → **Contra**, money on the debit only →
   **Receipt**, money on the credit only → **Payment**, neither → **Journal**.
@@ -1131,10 +1450,10 @@ Done — voucher generation & push (the **Push to Tally** screen, **Alt+P**):
   push as their zero-cost stock-receipt voucher, **demergers** as their cost-split
   reallocation voucher, **splits** as their quantity reallocation, and **rights
   issues** as their subscription-rate inventory receipt against a suspense ledger
-  (all from
-  corporate-action reports). Only **other corporate-action trade vouchers (mergers
-  / …) still await their format review** (the renderer refuses them for
-  now).
+  (now created by the Corporate Actions screen), **mergers** as the old
+  holding replaced by the new stock (cost carried), and **buybacks** as dividend
+  income with the shares' cost as a capital loss. Other corporate actions (off-market
+  transfers / …) still refuse to render.
 - **Manual classification is wired** for all four kinds in the Day Book
   (normal/contra/fund-transfer/cross-posting conversions, pair selection,
   bulk actions). The cross-company mirror columns (`is_mirror`/

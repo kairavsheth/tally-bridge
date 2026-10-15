@@ -171,6 +171,22 @@ fn demerge_lots(
 /// build_split`; **the total-based math and batch naming must stay in lockstep
 /// with the renderer.** `None` when the whole holding rounds to zero.
 fn split_lots(lots: &[Lot], from: i64, to: i64, date: NaiveDate) -> Option<Vec<Lot>> {
+    rescale_lots(lots, from, to, date, "Split")
+}
+
+/// The lots a **merger** creates from the merging company's `lots`: the same
+/// total-based rescale as a split (`round(total × to/from)`, largest-remainder,
+/// zero shares absorbed into the largest lot), each lot keeping its cost, into
+/// `"{orig} Merged {old item} {YYYYMMDD}"` batches of the merged-into stock.
+/// The projected analogue of `vouchers::trade::build_merger` — **batch naming
+/// must stay in lockstep with the renderer.**
+fn merge_lots(lots: &[Lot], old_item: &str, from: i64, to: i64, date: NaiveDate) -> Option<Vec<Lot>> {
+    rescale_lots(lots, from, to, date, &format!("Merged {old_item}"))
+}
+
+/// Shared by split and merger: rescale a holding's lots by old : new on the
+/// total, naming each new batch `"{orig} {label} {YYYYMMDD}"`.
+fn rescale_lots(lots: &[Lot], from: i64, to: i64, date: NaiveDate, label: &str) -> Option<Vec<Lot>> {
     let total_old: i64 = lots.iter().map(|l| l.qty).sum();
     let total_new = (total_old * to + from / 2) / from;
     if total_new <= 0 {
@@ -189,7 +205,7 @@ fn split_lots(lots: &[Lot], from: i64, to: i64, date: NaiveDate) -> Option<Vec<L
             continue; // absorbed into the largest lot
         }
         out.push(Lot {
-            batch: format!("{} Split {}", l.batch, date.format("%Y%m%d")),
+            batch: format!("{} {label} {}", l.batch, date.format("%Y%m%d")),
             acquired: Some(date),
             godown: l.godown.clone(),
             qty: nq,
@@ -253,6 +269,22 @@ pub fn project_holdings(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -
             let demerged_item = &g.trades[0].stock_item;
             let demerged_qty: i64 = g.trades.iter().map(|t| t.quantity).sum();
             slot(&mut rows, demerged_item, godown).net_buy += demerged_qty;
+            continue;
+        }
+        // A merger replaces the merging company's holding in this godown with
+        // the merged-into company's shares (old : new, total-based).
+        if is_all(g, crate::trades::is_merger_line) {
+            let (Some(from), Some(to), Some(old_item)) =
+                (g.split_ratio_from, g.split_ratio_to, g.parent_stock_item.as_deref())
+            else {
+                continue;
+            };
+            if from <= 0 || to <= 0 {
+                continue;
+            }
+            let old = tally_qty_in(tally, old_item, godown);
+            slot(&mut rows, old_item, godown).net_sell += old;
+            slot(&mut rows, &g.trades[0].stock_item, godown).net_buy += (old * to + from / 2) / from;
             continue;
         }
         // A split re-scales this godown's holding by old : new (total-based).
@@ -363,14 +395,23 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
             from: i64,
             to: i64,
         },
+        Merge {
+            date: NaiveDate,
+            group_id: i64,
+            godown: &'a str,
+            old_item: &'a str,
+            new_item: &'a str,
+            from: i64,
+            to: i64,
+        },
     }
     impl Unit<'_> {
         fn sort_key(&self) -> (NaiveDate, u8, i64, i64) {
             match self {
                 Unit::Receipt { date, group_id, line_id, .. } => (*date, 0, *group_id, *line_id),
-                Unit::Demerge { date, group_id, .. } | Unit::Split { date, group_id, .. } => {
-                    (*date, 1, *group_id, 0)
-                }
+                Unit::Demerge { date, group_id, .. }
+                | Unit::Split { date, group_id, .. }
+                | Unit::Merge { date, group_id, .. } => (*date, 1, *group_id, 0),
                 Unit::Sell { date, group_id, line_id, .. } => (*date, 2, *group_id, *line_id),
             }
         }
@@ -397,6 +438,27 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
                     demerged_qty,
                     bps,
                 });
+            }
+            continue;
+        }
+        if is_all(g, crate::trades::is_merger_line) {
+            if let (Some(godown), Some(from), Some(to), Some(old_item)) = (
+                g.godown.as_deref(),
+                g.split_ratio_from,
+                g.split_ratio_to,
+                g.parent_stock_item.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                if from > 0 && to > 0 {
+                    units.push(Unit::Merge {
+                        date: g.trade_date,
+                        group_id: g.id,
+                        godown,
+                        old_item,
+                        new_item: &g.trades[0].stock_item,
+                        from,
+                        to,
+                    });
+                }
             }
             continue;
         }
@@ -524,6 +586,17 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
                 if let Some(new_lots) = split_lots(&lots, from, to, date) {
                     for l in new_lots {
                         pool.entry((item.to_string(), l.godown.clone())).or_default().push(l);
+                    }
+                }
+            }
+            Unit::Merge { date, godown, old_item, new_item, from, to, .. } => {
+                let lots = take_opening_lots(&mut pool, old_item, godown);
+                if lots.is_empty() {
+                    continue;
+                }
+                if let Some(new_lots) = merge_lots(&lots, old_item, from, to, date) {
+                    for l in new_lots {
+                        pool.entry((new_item.to_string(), l.godown.clone())).or_default().push(l);
                     }
                 }
             }
@@ -655,6 +728,7 @@ mod tests {
 
     fn group(id: i64, date: &str, godown: Option<&str>, trades: Vec<TradeLine>) -> TradeGroupRow {
         TradeGroupRow {
+            import_id: 0,
             id,
             broker: "nj".into(),
             investor: "X".into(),
@@ -682,6 +756,8 @@ mod tests {
             stcg_ledger_name: None,
             ltcg_ledger_guid: None,
             ltcg_ledger_name: None,
+            dividend_ledger_guid: None,
+            dividend_ledger_name: None,
             godown: godown.map(Into::into),
             net_obligation: None,
             narration: None,
@@ -944,5 +1020,32 @@ mod tests {
         // Dated lot (5) first, then 1 from the undated lot.
         assert_eq!((draws[0].batch.as_str(), draws[0].qty), ("dated", 5));
         assert_eq!((draws[1].batch.as_str(), draws[1].qty), ("undated", 1));
+    }
+
+    #[test]
+    fn merger_replaces_the_pool_and_the_projection() {
+        // 10 old → 3 new on 67 HDFC: the merged-into stock gets 20 (15 + 5) in
+        // "{orig} Merged HDFC {date}" batches; a later sell draws from them in
+        // original-acquisition order.
+        let tally = vec![
+            bal("HDFC", "NJ", "20190101 Pur", Some("2019-01-01"), 50),
+            bal("HDFC", "NJ", "20210101 Pur", Some("2021-01-01"), 17),
+        ];
+        let mut m = group(1, "2023-07-13", Some("NJ"), vec![ca_line(1, "HDFCBANK", 20, "MERGER")]);
+        m.parent_stock_item = Some("HDFC".into());
+        m.split_ratio_from = Some(10);
+        m.split_ratio_to = Some(3);
+        let sell = group(2, "2023-08-01", Some("NJ"), vec![line(2, "HDFCBANK", "sell", 16)]);
+
+        let plan = fifo_allocate(&tally, &[m.clone(), sell.clone()]);
+        assert!(!plan.is_short(2));
+        let d = plan.line_draws(2, 2);
+        assert_eq!((d[0].batch.as_str(), d[0].qty), ("20190101 Pur Merged HDFC 20230713", 15));
+        assert_eq!((d[1].batch.as_str(), d[1].qty), ("20210101 Pur Merged HDFC 20230713", 1));
+
+        let rows = project_holdings(&tally, &[m]);
+        let proj = |item: &str| rows.iter().find(|r| r.stock_item == item).map(|r| r.projected);
+        assert_eq!(proj("HDFC"), Some(0));
+        assert_eq!(proj("HDFCBANK"), Some(20));
     }
 }

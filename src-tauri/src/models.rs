@@ -27,15 +27,19 @@ pub struct TallyConnection {
     pub port: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TallyLedger {
     /// Canonical reference — every entry points at a ledger by this.
     pub guid: String,
     pub name: String,
     pub parent: Option<String>,
-    /// In a Bank or Bank-OD account group.
+    /// Plays the Bank or Bank-OD role (see `group_roles`).
     pub is_bank: bool,
+    /// Plays the Bank-OD role (overdraft / cash credit): its statements print
+    /// balances negated, and it is not "money" for the voucher type.
+    #[serde(default)]
+    pub is_od: bool,
     /// In a Cash-in-Hand group. Cash ledgers are not external counterparts —
     /// a bank↔cash movement (ATM/withdrawal/deposit) is a contra, so they are
     /// excluded from the external-ledger picker and offered via cash-contra
@@ -53,6 +57,10 @@ pub struct TallyLedger {
     /// this ledger in Tally, if any. Used to discover pre-existing links.
     pub linked_company: Option<String>,
     pub linked_ledger: Option<String>,
+    /// Every role (`group_roles::ROLES` key) this ledger plays, from its
+    /// group and the user's group-role settings — what pickers filter by.
+    #[serde(default)]
+    pub roles: Vec<String>,
 }
 
 /// Which eligible parent group a linkable ledger belongs to.
@@ -99,11 +107,17 @@ pub struct CompanyList {
 /// A named Tally master with no fields of its own beyond identity — stock
 /// items and godowns. Voucher XML references these by **name**; the GUID is
 /// kept only as cache metadata.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TallyMasterRef {
     pub name: String,
     pub guid: Option<String>,
+    /// The group it sits under (stock items; empty for godowns).
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// Stock roles it plays (`shares` / `etf`), from its stock group.
+    #[serde(default)]
+    pub roles: Vec<String>,
 }
 
 /// A cached stock-item/godown list with provenance (mirrors [`LedgerList`]).
@@ -111,6 +125,10 @@ pub struct TallyMasterRef {
 #[serde(rename_all = "camelCase")]
 pub struct TallyMasterList {
     pub items: Vec<TallyMasterRef>,
+    /// Roles that filter (configured, or guessed) — a picker drawing on a
+    /// role not listed here offers every item.
+    #[serde(default)]
+    pub active_roles: Vec<String>,
     pub stale: bool,
     pub from_cache: bool,
     pub fetched_at: Option<NaiveDateTime>,
@@ -159,6 +177,10 @@ pub struct HoldingRow {
 #[serde(rename_all = "camelCase")]
 pub struct LedgerList {
     pub ledgers: Vec<TallyLedger>,
+    /// Roles that filter (configured, or guessed) — a picker drawing on a
+    /// role not listed here offers every ledger.
+    #[serde(default)]
+    pub active_roles: Vec<String>,
     pub stale: bool,
     pub from_cache: bool,
     pub fetched_at: Option<NaiveDateTime>,
@@ -813,7 +835,7 @@ pub struct TransferDetection {
     pub cleared_by_user: bool,
 }
 
-// --- Trade import (broker contract notes / transaction reports) -------------
+// --- Trade import (broker contract notes) -----------------------------------
 
 /// One security movement parsed from a contract note or report. Quantities
 /// are whole units; `rate` is the per-unit price (usually the WAP) in
@@ -890,60 +912,28 @@ fn default_split_method() -> String {
     "proportional".to_string()
 }
 
-/// A group of trades that share one set of charges (one voucher). A contract
-/// note is one group (net charges over all its trades); a report row with its
-/// own charge columns is its own group.
+/// One contract note (trade group) in an import preview — a read-only
+/// summary; nothing is editable before import.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TradeGroupPreview {
-    /// Normalized broker slug (zerodha | nj | groww | …, or "" when the file
-    /// doesn't name one — editable per file before confirming).
-    pub broker: String,
+pub struct TradeImportGroup {
     pub investor: String,
     /// Demat/client identifier (BOID or UCC), if the document carries one.
     pub demat: Option<String>,
     pub trade_date: NaiveDate,
     pub contract_no: Option<String>,
-    /// contractNote | report
-    pub source_kind: String,
     pub trades: Vec<TradeLine>,
-    pub charges: Vec<TradeCharge>,
-    /// Net receivable/(payable) as printed, signed paise, when declared.
+    pub charge_count: usize,
+    /// Σ charges, paise (positive = cost).
+    pub charges_total: i64,
+    /// Net receivable/(payable) as printed, signed paise.
     pub net_obligation: Option<i64>,
-    /// Matched Tally company (auto-suggested from the investor; editable).
-    pub company: Option<String>,
-    /// Party ledger carrying the pay-in/pay-out obligation for this
-    /// demat/broker (suggested by name; editable).
-    pub broker_ledger_guid: Option<String>,
-    pub broker_ledger_name: Option<String>,
-    /// Ledger inventory changes book under (suggested "Shares"; editable).
-    pub shares_ledger_guid: Option<String>,
-    pub shares_ledger_name: Option<String>,
-    /// Ledger ETF/mutual-fund inventory books under (suggested "ETF"); shares
-    /// use `shares_ledger`, ETFs this — routed per trade by ISIN.
-    pub etf_ledger_guid: Option<String>,
-    pub etf_ledger_name: Option<String>,
-    /// The investor's capital ledger ("Cap - <investor>"), which carries the
-    /// self-cancelling 1-paise balancing entry on a zero-cost bonus voucher.
-    /// Suggested from the investor name; required only for bonus groups.
-    pub capital_ledger_guid: Option<String>,
-    pub capital_ledger_name: Option<String>,
-    /// Capital-gains income ledgers (auto-suggested by name; required only when
-    /// the group sells): short-term and long-term.
-    pub stcg_ledger_guid: Option<String>,
-    pub stcg_ledger_name: Option<String>,
-    pub ltcg_ledger_guid: Option<String>,
-    pub ltcg_ledger_name: Option<String>,
-    /// Tally godown the holdings sit in — godowns represent the broker/demat
-    /// (suggested by broker name; editable).
-    pub godown: Option<String>,
-    /// Overlap with already-imported trade groups, if any (user must choose
-    /// which import to keep).
-    pub conflict: Option<TradeConflict>,
+    pub buy_value: i64,
+    pub sell_value: i64,
 }
 
-/// An existing trade group that shares at least one trade identity with a
-/// group being imported.
+/// An existing, still-active trade group that a group being imported
+/// duplicates.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConflictGroup {
@@ -952,98 +942,89 @@ pub struct ConflictGroup {
     pub imported_at: NaiveDateTime,
     pub contract_no: Option<String>,
     pub trade_date: NaiveDate,
-    /// All active trades of the existing group; the UI splits them into
-    /// common vs other by `dedupe_key`.
+    pub investor: String,
+    /// Pushed to Tally — can't be overwritten.
+    pub pushed: bool,
     pub trades: Vec<TradeLine>,
 }
 
-/// Conflict between a new group and previously imported groups: the same
-/// trade identity (broker+demat+share+date+investor) already exists. The user
-/// chooses which side survives; the other is deleted/skipped whole (charges
-/// are aggregated, so groups cannot be split).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Why a file duplicates earlier imports (deleted groups never count). The
+/// file can't be imported until it is removed from the selection or
+/// overwritten (with a reason; the earlier groups are soft-deleted).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TradeConflict {
-    /// Dedupe keys present both in the new group and in an existing group.
-    pub common_keys: Vec<String>,
+pub struct TradeDuplicate {
+    /// The identical file (SHA-256) was imported before.
+    pub same_file: bool,
+    /// Contract-note numbers (same broker) already imported.
+    pub contract_nos: Vec<String>,
+    /// Trades whose identity (broker|demat|share|date|investor) was already
+    /// imported.
+    pub common_trades: usize,
     pub existing_groups: Vec<ConflictGroup>,
+    /// Some earlier group is already pushed to Tally — overwrite is refused.
+    pub pushed: bool,
+    /// Duplicates another file of this same selection (only removable).
+    pub in_batch: Option<String>,
 }
 
-/// One parsed file in a trade-import preview.
+/// One selected file in a trade-import preview.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TradeFilePreview {
+pub struct TradeImportFile {
     pub file_name: String,
     pub file_hash: String,
-    /// Broker slug detected from the document ("" when unknown).
+    /// pdf | xml | xlsx | xls | csv | md
+    pub format: String,
+    /// Broker slug ("" when not identified).
     pub broker: String,
-    pub groups: Vec<TradeGroupPreview>,
-    /// Dividend records are never imported; count skipped for the summary.
-    pub skipped_dividends: usize,
-    pub warnings: Vec<String>,
-    /// This exact file was already imported (hash match).
-    pub already_imported: bool,
+    pub groups: Vec<TradeImportGroup>,
+    /// Set when the file can't be imported (unreadable, not a contract note,
+    /// or still unreconciled after the Claude Code fallback).
+    pub error: Option<String>,
+    /// Reconciliation issues still open (non-empty ⇒ `error` is set).
+    pub issues: Vec<String>,
+    /// The deterministic parse failed reconciliation and Claude Code's
+    /// corrected extraction is what is shown (it reconciled).
+    pub ai_corrected: bool,
+    /// The issues that sent the file to Claude Code.
+    pub ai_issues: Vec<String>,
+    /// Claude Code's note on what it corrected.
+    pub ai_notes: Option<String>,
+    /// The fallback was needed but failed / is disabled.
+    pub ai_error: Option<String>,
+    pub duplicate: Option<TradeDuplicate>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TradeImportPreview {
-    pub files: Vec<TradeFilePreview>,
+    pub files: Vec<TradeImportFile>,
 }
 
-/// A group sent back for saving, with the user's matching choices and (when
-/// conflicted) the resolution.
+/// Progress of a running trade-file parse (event `trade-import-progress`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ConfirmTradeGroup {
-    pub broker: String,
-    pub investor: String,
-    pub demat: Option<String>,
-    pub trade_date: NaiveDate,
-    pub contract_no: Option<String>,
-    pub source_kind: String,
-    pub trades: Vec<TradeLine>,
-    pub charges: Vec<TradeCharge>,
-    pub net_obligation: Option<i64>,
-    pub company: Option<String>,
-    pub broker_ledger_guid: Option<String>,
-    pub broker_ledger_name: Option<String>,
-    pub shares_ledger_guid: Option<String>,
-    pub shares_ledger_name: Option<String>,
-    /// Ledger ETF/mutual-fund inventory books under (suggested "ETF"); shares
-    /// use `shares_ledger`, ETFs this — routed per trade by ISIN.
-    pub etf_ledger_guid: Option<String>,
-    pub etf_ledger_name: Option<String>,
-    /// The investor's capital ledger ("Cap - <investor>") for a bonus voucher's
-    /// balancing 1-paise entry.
-    #[serde(default)]
-    pub capital_ledger_guid: Option<String>,
-    #[serde(default)]
-    pub capital_ledger_name: Option<String>,
-    /// Capital-gains income ledgers (short-term / long-term).
-    #[serde(default)]
-    pub stcg_ledger_guid: Option<String>,
-    #[serde(default)]
-    pub stcg_ledger_name: Option<String>,
-    #[serde(default)]
-    pub ltcg_ledger_guid: Option<String>,
-    #[serde(default)]
-    pub ltcg_ledger_name: Option<String>,
-    #[serde(default)]
-    pub godown: Option<String>,
-    /// keepNew (supersede the old groups) | keepOld (skip this group).
-    /// Required when the group conflicts; re-verified server-side.
-    #[serde(default)]
-    pub resolution: Option<String>,
+pub struct TradeImportProgress {
+    /// 1-based index of the file being worked on.
+    pub current: usize,
+    pub total: usize,
+    pub file_name: String,
+    /// reading | converting | parsing | aiFix | checking
+    pub stage: String,
 }
 
+/// A previewed file to save. The parsed data itself stays server-side (from
+/// the preview) — the frontend only names the file and, for a duplicate, the
+/// overwrite reason.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfirmTradeFile {
-    pub file_name: String,
     pub file_hash: String,
-    pub broker: String,
-    pub groups: Vec<ConfirmTradeGroup>,
+    /// Required to import a duplicate: the earlier active groups it
+    /// duplicates are soft-deleted with this reason.
+    #[serde(default)]
+    pub overwrite_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1055,12 +1036,13 @@ pub struct ConfirmTradeImportArgs {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TradeImportSaveResult {
+    pub saved_files: usize,
     pub saved_groups: usize,
     pub saved_trades: usize,
-    /// Groups skipped because the user kept the earlier import.
-    pub skipped_groups: usize,
-    /// Earlier groups soft-deleted because the user kept this import.
+    /// Earlier groups soft-deleted because a duplicate was overwritten.
     pub superseded_groups: usize,
+    /// The new `trade_imports` ids (Classify Trades opens filtered to them).
+    pub import_ids: Vec<i64>,
 }
 
 /// A stored trade group for the review screen (lines + charges included; the
@@ -1069,6 +1051,8 @@ pub struct TradeImportSaveResult {
 #[serde(rename_all = "camelCase")]
 pub struct TradeGroupRow {
     pub id: i64,
+    /// The `trade_imports` row (file) this group came from.
+    pub import_id: i64,
     pub broker: String,
     pub investor: String,
     pub demat: Option<String>,
@@ -1110,6 +1094,12 @@ pub struct TradeGroupRow {
     pub stcg_ledger_name: Option<String>,
     pub ltcg_ledger_guid: Option<String>,
     pub ltcg_ledger_name: Option<String>,
+    /// Buyback groups: the dividend income ledger credited with the proceeds
+    /// (the buyback is taxed as a deemed dividend; the cost is a capital loss).
+    #[serde(default)]
+    pub dividend_ledger_guid: Option<String>,
+    #[serde(default)]
+    pub dividend_ledger_name: Option<String>,
     pub godown: Option<String>,
     pub net_obligation: Option<i64>,
     pub narration: Option<String>,
@@ -1122,86 +1112,190 @@ pub struct TradeGroupRow {
     pub charges: Vec<TradeCharge>,
 }
 
-/// Review-screen edits for one group, applied atomically.
+// --- Auto-classification (assignment learner) --------------------------------
+
+/// The classifier's stored verdict for one assignment slot of an entity
+/// (`learn_assignments`). Domain-agnostic: a trade group today, a ledger entry
+/// later.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TradeReviewPatch {
+pub struct SlotAssignment {
+    pub entity_id: i64,
+    pub slot: String,
+    pub field: String,
+    /// The classifier's pick (Tally GUID), when it made one.
+    pub label_id: Option<String>,
+    pub label_name: Option<String>,
+    /// auto | suggested | conflict | reviewed
+    pub state: String,
+    pub confidence: f32,
+    pub suggestions: Vec<crate::learn::Scored>,
+    pub reason: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+/// One assignable slot of a trade group as the review screen shows it: the
+/// current stored value (name resolved from Tally's cache by GUID, so a
+/// renamed ledger shows its new name), plus the classifier's verdict.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewSlot {
+    pub slot: String,
+    pub field: String,
+    /// company | ledger | stockItem | godown
+    pub master: String,
+    pub label: String,
+    pub required: bool,
+    pub current_id: Option<String>,
+    pub current_name: Option<String>,
+    /// The verdict (None until classified).
+    pub state: Option<String>,
+    pub assigned_id: Option<String>,
+    pub assigned_name: Option<String>,
+    pub confidence: f32,
+    pub suggestions: Vec<crate::learn::Scored>,
+    pub reason: Option<String>,
+    /// The group roles the slot's options are drawn from (empty = all).
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
+/// A trade group's status in the auto-classify + review system — the single
+/// status of a trade group (it replaced the old ready / needs-ledgers one).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TradeReviewItem {
     pub group_id: i64,
-    pub company: Option<String>,
-    pub broker_ledger_guid: Option<String>,
-    pub broker_ledger_name: Option<String>,
-    pub shares_ledger_guid: Option<String>,
-    pub shares_ledger_name: Option<String>,
-    /// Ledger ETF/mutual-fund inventory books under (suggested "ETF"); shares
-    /// use `shares_ledger`, ETFs this — routed per trade by ISIN.
-    pub etf_ledger_guid: Option<String>,
-    pub etf_ledger_name: Option<String>,
-    /// The investor's capital ledger ("Cap - <investor>") for a bonus voucher.
-    #[serde(default)]
-    pub capital_ledger_guid: Option<String>,
-    #[serde(default)]
-    pub capital_ledger_name: Option<String>,
-    /// Demerger inputs (DE-MERGE groups): parent stock item + cost % (bps) to
-    /// the demerged company.
-    #[serde(default)]
-    pub parent_stock_item: Option<String>,
-    #[serde(default)]
-    pub demerger_cost_bps: Option<i64>,
-    /// Split ratio (old : new quantity) for a SPLIT group.
-    #[serde(default)]
-    pub split_ratio_from: Option<i64>,
-    #[serde(default)]
-    pub split_ratio_to: Option<i64>,
-    /// Rights-issue subscription rate (1e-4 rupees) + suspense ledger credited,
-    /// for a RIGHT ISSUE group.
-    #[serde(default)]
-    pub right_issue_rate: Option<i64>,
-    #[serde(default)]
-    pub suspense_ledger_guid: Option<String>,
-    #[serde(default)]
-    pub suspense_ledger_name: Option<String>,
-    /// Capital-gains income ledgers (short-term / long-term) for a sell group.
-    #[serde(default)]
-    pub stcg_ledger_guid: Option<String>,
-    #[serde(default)]
-    pub stcg_ledger_name: Option<String>,
-    #[serde(default)]
-    pub ltcg_ledger_guid: Option<String>,
-    #[serde(default)]
-    pub ltcg_ledger_name: Option<String>,
-    #[serde(default)]
-    pub godown: Option<String>,
-    pub narration: Option<String>,
-    /// Per-charge expense ledger + deductibility + split-method assignments.
-    #[serde(default)]
-    pub charges: Vec<ChargeLedgerPatch>,
-    /// Per-line stock item names.
-    #[serde(default)]
-    pub lines: Vec<LineStockPatch>,
+    /// unclassified | toAssign | toReview | reviewed | pushed | deleted
+    /// (see `trades::classify::group_status`).
+    pub status: String,
+    /// Slots holding a value that awaits review (auto / disagreement /
+    /// unverified).
+    pub to_review: usize,
+    /// Slots with no value: the classifier wasn't definitive — choose from
+    /// the suggestions.
+    pub to_assign: usize,
+    /// A corporate action other than a bonus — parked until the corporate-
+    /// action rework (see docs/corporate-actions.md); it can't be pushed.
+    pub ca_pending: bool,
+    pub slots: Vec<ReviewSlot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ChargeLedgerPatch {
-    pub id: i64,
-    pub ledger_guid: Option<String>,
+pub struct TradeReviewItems {
+    pub items: Vec<TradeReviewItem>,
+    /// Decisions the learner has absorbed so far (sum of uses).
+    pub learned_decisions: i64,
+}
+
+/// A human decision on one slot. `label_id` = the chosen master's Tally GUID
+/// (for name-keyed masters without a GUID, the name); `None` clears the slot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotDecision {
+    pub slot: String,
+    pub label_id: Option<String>,
+    pub label_name: Option<String>,
+    /// Picked from the suggestion chips (vs. typed in edit mode / accepted).
+    #[serde(default)]
+    pub via_chip: bool,
+}
+
+/// A company's standard ledger for a routine field (Shares / ETF / STCG /
+/// LTCG / capitalise-deductible-expenses), applied without review.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineLedger {
+    pub field: String,
+    pub label: String,
+    /// Tally GUID of the standard ledger (None = not set).
+    pub ledger_id: Option<String>,
     pub ledger_name: Option<String>,
-    /// Deductible-from-capital-gains toggle for this charge.
-    #[serde(default = "default_true")]
-    pub deductible: bool,
-    /// Split method across scrips: evenly | proportional | custom.
-    #[serde(default = "default_split_method")]
-    pub split_method: String,
-    /// JSON map of trade_line id (string) -> paise, for the custom split.
+    /// The group roles its picker is drawn from (empty = all ledgers).
     #[serde(default)]
-    pub split_custom: Option<String>,
+    pub roles: Vec<String>,
+}
+
+/// The deductible-from-capital-gains default for a charge kind (global — a
+/// tax rule, not a company choice). Applied to every unpushed charge of that
+/// kind unless the user set that charge's flag explicitly.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeductibleDefault {
+    pub kind: String,
+    pub label: String,
+    pub deductible: bool,
+    /// Differs from the built-in rule (everything but STT deductible).
+    pub customised: bool,
+}
+
+/// What `classify_trade_groups` did.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TradeClassifyResult {
+    pub groups: usize,
+    pub auto_assigned: usize,
+    pub undecided: usize,
+    pub conflicts: usize,
+}
+
+/// The original document behind a trade group, if kept.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TradeSourceInfo {
+    pub import_id: i64,
+    pub file_name: String,
+    /// Lowercase extension (pdf | xml | xlsx | xls | csv).
+    pub file_ext: String,
+    pub available: bool,
+    pub size: i64,
+}
+
+/// "Advanced edit" of a group's values and lines (after a critical warning).
+/// Lines/charges absent from the lists are deleted; `id: None` adds one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TradeAdvancedEdit {
+    pub group_id: i64,
+    /// Why the parsed data is being changed (required; audited).
+    pub comment: String,
+    pub trade_date: NaiveDate,
+    pub investor: String,
+    pub demat: Option<String>,
+    pub contract_no: Option<String>,
+    pub net_obligation: Option<i64>,
+    pub lines: Vec<AdvancedLine>,
+    pub charges: Vec<AdvancedCharge>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LineStockPatch {
-    pub id: i64,
+pub struct AdvancedLine {
+    pub id: Option<i64>,
+    pub isin: Option<String>,
+    pub symbol: String,
+    pub security_name: Option<String>,
+    /// buy | sell | corporateAction
+    pub action: String,
+    pub corporate_action: Option<String>,
+    pub quantity: i64,
+    /// 1e-4 rupees.
+    pub rate: i64,
+    /// Paise, non-negative.
+    pub amount: i64,
+    pub exchange: Option<String>,
     pub stock_item: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdvancedCharge {
+    pub id: Option<i64>,
+    pub kind: String,
+    pub name: String,
+    /// Signed paise (positive = cost).
+    pub amount: i64,
 }
 
 // --- Auth ------------------------------------------------------------------
@@ -1549,4 +1643,205 @@ pub struct TradeVoucherResult {
     pub ok: bool,
     pub tally_response: Option<String>,
     pub error: Option<String>,
+}
+
+// --- Corporate actions (BharatStock API) -------------------------------------
+
+pub use crate::corporate_actions::{CaActionInputs, CaHoldingInputs};
+
+/// Progress of a corporate-actions fetch (`ca-fetch-progress` events).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaFetchProgress {
+    /// tally | api | holdings
+    pub stage: String,
+    pub current: usize,
+    pub total: usize,
+    pub label: String,
+}
+
+/// Outcome of a corporate-actions fetch.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaFetchResult {
+    /// Companies whose holdings were read from Tally.
+    pub companies: usize,
+    /// Distinct securities (ISINs) held since the last fetch.
+    pub securities: usize,
+    /// Securities whose corporate actions were fetched this run.
+    pub fetched: usize,
+    pub new_actions: usize,
+    pub updated_actions: usize,
+    /// Held stock items that couldn't be correlated (no/invalid ISIN, weak
+    /// name match awaiting confirmation, …) — see the Stock mapping list.
+    pub mapping_issues: usize,
+    pub requests: i64,
+    /// Requests still available today across every key.
+    pub remaining_requests: i64,
+    /// Every held security was fetched (the "since" window advances only then).
+    pub complete: bool,
+    /// Why the run stopped early (quota, network) — shown on the screen.
+    pub error: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+/// One configured API key, masked, with today's usage.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaApiKeyStatus {
+    pub id: String,
+    pub masked: String,
+    pub used_today: i64,
+    pub limit: i64,
+    pub exhausted: bool,
+}
+
+/// The corporate-actions module's settings + state for its screens.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaOverview {
+    pub keys: Vec<CaApiKeyStatus>,
+    pub remaining_requests: i64,
+    /// First-fetch start (setting `corporateActions.initialFrom`).
+    pub initial_from: NaiveDate,
+    /// The last complete fetch — the next one looks at holdings since then.
+    pub last_run: Option<NaiveDate>,
+    pub mapping_issues: usize,
+    /// Actions needing the user (inputs, a yes/no, or a kind).
+    pub needs_input: usize,
+    /// Actions ready for their vouchers to be created.
+    pub ready: usize,
+}
+
+/// How one held stock item correlates to the API (by its NSE / BSE ticker).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaStockMapping {
+    pub company: String,
+    pub stock_item: String,
+    /// The Tally ticker fields (or what was just filled into them).
+    pub nse: Option<String>,
+    pub bse: Option<String>,
+    /// "NSE:RELIANCE" (else "BSE:…").
+    pub security: Option<String>,
+    /// ok | filled | missing | unlisted | duplicate | notFound | mismatch | needsConfirmation | error
+    pub status: String,
+    pub detail: Option<String>,
+    pub api_symbol: Option<String>,
+    pub api_exchange: Option<String>,
+    pub api_company_name: Option<String>,
+    /// The listing's current ISIN (informational).
+    pub isin: Option<String>,
+    pub name_score: Option<f32>,
+    pub confirmed: bool,
+    /// Ticker suggestions for a missing / unlisted ticker.
+    pub suggestions: Vec<crate::corporate_actions::listings::TickerSuggestion>,
+    pub last_ex_date: Option<NaiveDate>,
+    pub refetch_from: Option<NaiveDate>,
+}
+
+/// A ledger suggested for a holding's input, with why.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaSuggestion {
+    pub id: String,
+    pub name: String,
+    pub reason: String,
+}
+
+/// One entitled holding of an action.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaHoldingRow {
+    pub id: i64,
+    pub company: String,
+    pub stock_item: String,
+    pub godown: String,
+    pub eligible_qty: i64,
+    pub warning: Option<String>,
+    /// Rights / buyback: subscribed / tendered (None = not answered).
+    pub participated: Option<bool>,
+    pub inputs: CaHoldingInputs,
+    /// The quantity the voucher will carry (from the inputs/ratio).
+    pub qty: Option<i64>,
+    /// What's still needed (empty = ready, or declined).
+    pub missing: Vec<String>,
+    pub group_id: Option<i64>,
+    pub group_deleted: bool,
+    pub pushed: bool,
+    pub ledger_suggestions: Vec<CaSuggestion>,
+    pub stock_item_suggestions: Vec<String>,
+}
+
+/// One corporate action with its holdings, for the Corporate Actions screen.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaActionRow {
+    pub id: i64,
+    /// "NSE:RELIANCE" (else "BSE:…") — the security's key.
+    pub security: String,
+    /// Its current ISIN when known (informational).
+    pub isin: Option<String>,
+    pub symbol: Option<String>,
+    pub company_name: Option<String>,
+    pub action_type: String,
+    pub kind: String,
+    pub subject: String,
+    pub ex_date: Option<NaiveDate>,
+    pub record_date: Option<NaiveDate>,
+    pub ratio_from: Option<f64>,
+    pub ratio_to: Option<f64>,
+    pub face_value: Option<f64>,
+    pub inputs: CaActionInputs,
+    /// Suggested from the subject / API record — prefill, never applied silently.
+    pub suggested: CaActionInputs,
+    pub ignored: bool,
+    pub ignore_comment: Option<String>,
+    /// ignored | notHeld | declined | needsInput | ready | created | pushed
+    pub status: String,
+    pub holdings: Vec<CaHoldingRow>,
+    pub fetched_at: NaiveDateTime,
+    /// Tally stock items (of the holding companies) that may be the new
+    /// company's shares — demerger / merger.
+    pub stock_item_suggestions: Vec<String>,
+}
+
+// --- Group roles (Settings → Tally groups) ----------------------------------
+
+/// One role on the settings screen: its configured groups, and what the
+/// built-in guess would pick while it is unset.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupRoleRow {
+    pub key: String,
+    /// ledger | stock
+    pub kind: String,
+    pub label: String,
+    pub hint: String,
+    /// Configured group names (empty = unset).
+    pub groups: Vec<String>,
+    /// Has a built-in guess used while unset.
+    pub has_fallback: bool,
+    /// The cached groups that guess picks (shown as "currently guessed").
+    pub guessed: Vec<String>,
+}
+
+/// A Tally group known from the cache (any company), with its parent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TallyGroupInfo {
+    pub name: String,
+    pub parent: Option<String>,
+    /// Companies it exists in.
+    pub companies: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupRolesView {
+    pub roles: Vec<GroupRoleRow>,
+    pub ledger_groups: Vec<TallyGroupInfo>,
+    pub stock_groups: Vec<TallyGroupInfo>,
+    /// Problems refreshing groups from Tally (per company), if any.
+    pub warnings: Vec<String>,
 }

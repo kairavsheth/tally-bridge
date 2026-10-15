@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capabilities for the main window",
-  "windows": ["main"],
-  "permissions": ["core:default", "dialog:default"]
+  "description": "Capabilities for the main window and popped-out source-document windows",
+  "windows": ["main", "source-*"],
+  "permissions": ["core:default", "dialog:default", "core:webview:allow-create-webview-window"]
 }

@@ -248,6 +248,8 @@ Date,Account,Amount,Dr/Cr,Note
             parent: Some("Bank Accounts".into()),
             is_bank: true,
             is_cash: false,
+            is_od: false,
+            roles: vec![],
             bank_account_no: acct.map(Into::into),
             opening_balance: None,
             closing_balance: None,

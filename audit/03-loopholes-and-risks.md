@@ -1,0 +1,216 @@
+# 03 — Loopholes & Risks
+
+Ranked by impact on book accuracy × likelihood. Each entry gives the
+evidence, a failure scenario, and a suggested fix.
+
+Severity: **S1** corrupts books or tax outcome silently · **S2** wrong result
+that a careful user may catch · **S3** friction, or a rare edge case.
+
+---
+
+## S1 — silent integrity risks
+
+### 1. Expected opening double-counts pushed entries [Verified]
+- **Where:** `src-tauri/src/db/store.rs:73` (`net_pending`), used by
+  `commands/import.rs:343-348`.
+- **What:** `net_pending` sums every active entry for the bank ledger. It
+  doesn't exclude `tally_voucher_id IS NOT NULL`. Those pushed entries are
+  already inside Tally's closing balance, so they get counted twice.
+- **Scenario:** Import April → push April → refresh ledgers → import May. May
+  shows a "severe" opening mismatch equal to April's net movement. The user
+  overrides with a comment. After a few months, overriding is a habit and a
+  *real* missing statement goes unnoticed.
+- **Fix:** Add `AND tally_voucher_id IS NULL` to both sums, plus a regression
+  test that covers push then import.
+
+### 2. Pushed vouchers carry blank narration [Verified]
+- **Where:** `db/store.rs:927` stores `narration = ""`.
+  `vouchers/mod.rs:57` and `tally/xml.rs:764` push it unchanged.
+- **Scenario:** In Tally, every unedited voucher has an empty narration and no
+  UTR/cheque reference. The audit trail for scrutiny or assessment is lost,
+  and so is the counterparty name, which is often the only evidence of a
+  transaction's nature.
+- **Fix:** At render time, use
+  `narration || statementNarration || reference`, or a configurable template
+  such as `{narration} | {statementNarration} | Ref {reference}`. Also emit
+  the reference in `BANKALLOCATIONS` (`04` §3).
+
+### 3. Backend doesn't lock pushed bank entries [Verified]
+- **Where:** `set_counterpart` (`store.rs:1849`), `clear_counterpart`
+  (`:1862`), `set_narration` (`:1893`), `soft_delete` (`:1906`),
+  `apply_expense_enrichment` (`:2801`), and the convert/merge/unmerge
+  functions. None check `tally_voucher_id`. The only guards are the UI and the
+  bulk-availability SQL (`store.rs:1611-1621`).
+- **Scenario:** An expense report applied after the push rewrites the ledger
+  and narration of already-pushed entries. Or a pushed entry is soft-deleted.
+  The app's books now differ from Tally, and nothing re-pushes or warns.
+- **Fix:** One `ensure_not_pushed(conn, id)` guard in every mutator
+  (including partner rows). For intentional post-push changes, add an
+  explicit **"Amend in Tally"** flow that re-pushes with the same REMOTEID
+  (ALTER) and logs it.
+
+### 4. No read-back or reconciliation from Tally [Verified]
+- **Where:** No command exports vouchers from Tally. `tally_voucher_id` holds
+  our own REMOTEID (`commands/vouchers.rs:108`), not Tally's MASTERID/GUID.
+- **Scenario:** Someone deletes or edits a pushed voucher in Tally, or the
+  import "succeeded" but was ignored (#6). The app still shows the entry as
+  pushed. Year-end numbers won't match and nobody knows why.
+- **Fix:** A "Verify pushed" job that exports vouchers by REMOTEID and date
+  range and diffs amount, ledgers and date. Surface it as a reconciliation
+  panel on the Push screen. Store Tally's returned `LASTVCHID`/MASTERID.
+
+### 5. Trade FIFO ignores the sell date against Tally lots [Verified]
+- **Where:** `commands/trade_vouchers.rs:92,136` fetch holdings as of
+  **today**. `trades/holdings.rs:309-324` seeds every Tally lot into the pool
+  without checking `acquired <= sell_date`.
+- **Scenario A:** Import the Jun-2025 note first and push it. Then import the
+  May-2025 note, which has a sell. The May sell draws from what's left after
+  June, not from what existed in May.
+- **Scenario B:** A buy on 2025-08-01 was entered manually in Tally. A
+  back-dated sell on 2025-07-15 can consume that August lot.
+- **Impact:** Wrong cost basis, wrong STCG/LTCG split, wrong ITR.
+- **Fix:** (a) Refuse or block a sell when a pool lot's `acquired` is after
+  the sell date. (b) Fetch holdings **as of the day before the earliest
+  pending sell**, not today. (c) Warn when pending groups are older than the
+  newest *pushed* group for the same stock and godown ("out-of-order push;
+  earlier CG vouchers may need re-computation").
+
+### 6. Push treats non-error responses as success [Likely]
+- **Where:** `tally/xml.rs:616-652` only checks `<ERRORS>` and `<LINEERROR>`.
+- **Scenario:** Tally answers with `CREATED 0 / ALTERED 0 / EXCEPTIONS 1` or
+  `IGNORED 1`. Another HTTP service on :9000 returns a plain body. In both
+  cases `parse_import_response` returns `Ok` and the entry is stamped pushed.
+- **Fix:** Require `CREATED + ALTERED >= 1` and `EXCEPTIONS == 0` for a
+  voucher import. Treat a response with no recognised counters as failure.
+
+### 7. Reference-keyed dedupe ignores amount, date and direction [Verified]
+- **Where:** `ingest/dedupe.rs:29-35`. With a usable reference the key is
+  `{bank}|R|{reference}` only. Six characters counts as "usable", so cheque
+  numbers qualify.
+- **Scenario:** An IMPS charge, a GST-on-charge line or a reversal carries the
+  same UTR as the parent transaction. It's flagged `withinFileDuplicate` or
+  `duplicateOf` and **defaults to skip**. With any skip present, the
+  closing/total checks are disabled (kept-rows-only rule), so one of the main
+  safety nets is gone for that import.
+- **Fix:** Key on `reference + amount + direction` (and date for cheques).
+  Treat same-reference/different-amount as "related", not "duplicate".
+
+### 8. A wrong-ledger import can't be undone [Verified]
+- **Where:** `statements.file_hash UNIQUE` plus `find_statement_by_hash`
+  (`store.rs:23`), which ignores whether the statement's entries were deleted.
+  No `delete_statement` command exists (see the IPC list in `src/lib/ipc.ts`).
+- **Scenario:** Statement saved against the wrong HDFC account. The user
+  soft-deletes all its entries, then re-imports against the right ledger:
+  rejected as "already imported". Coverage for the *wrong* account still
+  includes the statement's dates (`account_coverage`, `store.rs:3041`).
+- **Fix:** Add **"Void statement"**: soft-delete the statement row with a
+  comment, cascade to its entries and signatures, and exclude voided
+  statements from the hash check and coverage. Refuse if any entry is pushed.
+
+### 9. Incomplete cross-posting mirrors are neither blocked nor pushed [Verified]
+- **Where:** `push_blockers` filters `e.is_mirror = 0` (`store.rs:3089`).
+  `entries_to_push` requires `status = 'valid'` (`store.rs:3111`). The push
+  summary only counts **valid** mirrors (`store.rs:3016-3023`).
+- **Scenario:** The source (bank → Family Loan) pushes. Its mirror (Family
+  Loan → external head) has no head, so it's skipped silently. Company B's
+  books are missing the expense.
+- **Fix:** Count incomplete mirrors as blockers, and show them in the summary.
+
+---
+
+## S2 — wrong results a careful user may catch
+
+### 10. Push gate is global across companies [Verified]
+`push_blockers` (`store.rs:3082`) and `push_vouchers` have no company scope.
+One unresolved transfer anywhere blocks every company's push.
+**Fix:** A per-company gate and push (the trade push already does this).
+
+### 11. Opening check uses Tally's current closing, not as-of-date [Verified/Design]
+`ledgers_request` (`tally/xml.rs:60`) fetches `CLOSINGBALANCE` without
+`SVTODATE`. The cached value is up to 24h stale. Importing a gap-filling
+earlier statement, or any Tally voucher dated after the statement, gives a
+false severe mismatch.
+**Fix:** Fetch the ledger balance **as of (first txn date − 1)** at preview
+time (a small live call), and exclude pushed entries dated after that.
+
+### 12. Coverage gaps come from transaction dates [Verified]
+`save_import` sets `from_date`/`to_date` from the min/max **kept** row
+(`store.rs:794-795`). Coverage (`store.rs:3041`) flags any >1-day hole. A
+statement for 1–30 Apr whose first transaction is on the 3rd shows a gap.
+**Fix:** Parse the statement period from the header metadata ("Statement
+from … to …"), fall back to transaction dates, and let the user edit the
+period on preview.
+
+### 13. Split/demerger ignores lots bought in the same push [Verified/Design]
+`take_opening_lots` (`holdings.rs:587`) only takes `from_tally` lots, by
+design, to match the renderer. Economically, shares bought **before the
+record date** and pushed in the same batch must also be split or demerged.
+The result is wrong quantities for those lots and a wrong cost basis
+afterwards.
+**Fix:** Block the corporate-action group if a pending, earlier-dated buy of
+the same item and godown exists ("push the buy first, then the CA"), or
+include those lots in both renderer and pool.
+
+### 14. Expense matching: exact date, no direction [Verified]
+`expense/matching.rs:63-79` buckets by `(account, date, amount_abs)`. Card
+posting lag makes rows "unmatched", and refunds can match debits.
+**Fix:** A ±N-day window (default 3, nearest date wins) plus the expected
+direction (expense = withdrawal). Also exclude entries already enriched by
+another report.
+
+### 15. Ledger names are pushed from a stored snapshot [Verified]
+`render_tally_message` uses `debit_ledger_name`/`credit_ledger_name` stored at
+classification time (`vouchers/mod.rs:42-43`). A ledger renamed in Tally
+since then makes the push fail ("ledger does not exist"). The same applies to
+trade groups.
+**Fix:** At render time, resolve the name from the cache by GUID (refresh
+first), and block with a clear message if the GUID has vanished.
+
+### 16. Group classification reads only the immediate parent [Verified]
+`is_bank_group`/`is_cash_group`/`is_od_group` (`tally/xml.rs:517-542`) look
+at `PARENT` only. Ledgers under user sub-groups aren't recognised. Substring
+matching also misfires: any parent containing "bank" (e.g. a custom "Bank
+Charges" group) counts as a bank, and "occ" can match unrelated names.
+**Fix:** Fetch the group master list with each group's parent, resolve every
+ledger's **primary group chain**, and classify by Tally's reserved primary
+groups (Bank Accounts, Bank OD A/c, Cash-in-Hand).
+
+### 17. Timeout retry and auto-launch [Verified]
+`post_xml` (`tally/client.rs:76-85`) treats a **timeout** as "unreachable",
+spawns Tally and **re-sends the voucher**. A slow Tally that did create the
+voucher gets a second create. REMOTEID should make it an alter, but that's
+unverified with `ACTION="Create"`. The launch path is ERP 9-only and runs even
+for remote hosts.
+**Fix:** Only auto-launch on connection-refused to localhost. Don't auto-retry
+writes on timeout; re-query by REMOTEID instead. Make the exe path a setting,
+with TallyPrime detection.
+
+### 18. `SVCURRENTCOMPANY` must be loaded [Likely]
+If the target company isn't open in Tally, behaviour varies by version: an
+error, or an import into the *active* company. The push doesn't verify the
+company is loaded before posting.
+**Fix:** Pre-flight each push by fetching the loaded company list and
+confirming the target is present. Consider also sending
+`SVCURRENTCOMPANY` with the company GUID/number.
+
+---
+
+## S3 — friction and edge cases
+
+19. **Rules aren't company-scoped** (`rules` table; `store.rs:850`). Once
+    revived, a rule's `ledger_guid` from company A would be written into
+    company B's entries. Must be fixed before revival (`05`).
+20. **Expense narration bypasses partner propagation.** `apply_expense_enrichment`
+    runs a raw `UPDATE … narration` (`store.rs:2834`) instead of
+    `set_narration`, so a transfer or cross-post partner keeps the old text.
+21. **LTCG test is `> 365 days`** (`vouchers/trade.rs:1155`). The law says "more than
+    12 months", which differs around leap years. It also applies to every
+    instrument, including ETFs with different thresholds (`04`).
+22. **No FY or period lock.** Nothing stops an import, edit or push into a
+    period already filed or audited.
+23. **No idle auto-lock**, and **no encrypted backup/export** of the DB (`07`).
+24. **Tally master requests for stock items and godowns aren't verified live**
+    (`tally/xml.rs:99`). An empty picker would look like "no stock items".
+25. **Statement save when every row is skipped** writes a statement with
+    NULL dates. The coverage query drops it, so the file is "imported" but
+    invisible.

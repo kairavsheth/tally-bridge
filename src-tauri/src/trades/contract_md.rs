@@ -111,7 +111,6 @@ pub fn parse_with_meta(md: &str, meta: MdMeta) -> Result<ParsedTradeFile> {
         parse_charges_table(t, &mut group_charges, &mut net_obligation, &mut obligation);
     }
 
-    let mut warnings = Vec::new();
     if trades.is_empty() {
         return Err(Error::InvalidInput(
             "contract note markdown: no trades found (unrecognized table layout)".into(),
@@ -120,51 +119,9 @@ pub fn parse_with_meta(md: &str, meta: MdMeta) -> Result<ParsedTradeFile> {
     let trade_date = meta.trade_date.ok_or_else(|| {
         Error::InvalidInput("contract note markdown: no trade date found".into())
     })?;
-
-    // Reconciliation: Σsells − Σbuys should equal the printed obligation.
-    if let Some(obl) = obligation {
-        let signed: i64 = trades
-            .iter()
-            .map(|t| if t.action == "sell" { t.amount } else { -t.amount })
-            .sum();
-        if (signed - obl).abs() > 100 {
-            warnings.push(format!(
-                "trades (₹{:.2}) do not reconcile with the printed pay-in/pay-out obligation \
-                 (₹{:.2}) — check the parse",
-                signed as f64 / 100.0,
-                obl as f64 / 100.0,
-            ));
-        }
-    }
-
-    // Reconciliation: obligation minus every charge (cost debits it, a credit
-    // adds it back) should equal the printed net receivable/(payable) — an
-    // independent cross-check on the charges block, catching e.g. a charge
-    // parsed with the wrong sign (a credit read as a cost, or vice versa).
-    // Unlike the trades-vs-obligation check above, these three figures are all
-    // computed within the *same* printed table by the *same* arithmetic, so a
-    // much tighter tolerance is used — loose enough for a paisa or two of the
-    // broker's own component rounding, tight enough to catch even a small
-    // mis-signed charge (a rounding line is often under ₹1 itself).
-    if let (Some(obl), Some(net)) = (obligation, net_obligation) {
-        let charge_total: i64 = group_charges.iter().map(|c| c.amount).sum();
-        let computed_net = obl - charge_total;
-        if (computed_net - net).abs() > 5 {
-            warnings.push(format!(
-                "obligation (₹{:.2}) minus charges (₹{:.2}) is ₹{:.2}, which does not reconcile \
-                 with the printed net amount (₹{:.2}) — check the charges parse",
-                obl as f64 / 100.0,
-                charge_total as f64 / 100.0,
-                computed_net as f64 / 100.0,
-                net as f64 / 100.0,
-            ));
-        }
-    }
-
+    // Reconciliation (trades vs obligation, obligation − charges vs net,
+    // completeness) is format-independent: `trades::reconcile::check`.
     let investor = meta.investor.clone().unwrap_or_default();
-    if investor.trim().is_empty() {
-        warnings.push("no investor name found — set it before saving".into());
-    }
 
     Ok(ParsedTradeFile {
         broker: meta.broker.clone(),
@@ -173,13 +130,12 @@ pub fn parse_with_meta(md: &str, meta: MdMeta) -> Result<ParsedTradeFile> {
             demat: meta.demat.clone(),
             trade_date,
             contract_no: meta.contract_no.clone(),
-            source_kind: "contractNote".into(),
             trades,
             charges: group_charges,
             net_obligation,
+            obligation,
         }],
-        skipped_dividends: 0,
-        warnings,
+        warnings: Vec::new(),
     })
 }
 
@@ -808,6 +764,20 @@ fn starts_with_skip(first: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// The arithmetic reconciliation issues (format-independent checks).
+    fn figure_issues(f: &ParsedTradeFile) -> Vec<String> {
+        crate::trades::reconcile::check(f)
+            .into_iter()
+            .filter(|i| i.figures)
+            .map(|i| i.message)
+            .collect()
+    }
+
+    fn assert_reconciles(f: &ParsedTradeFile) {
+        let issues = figure_issues(f);
+        assert!(issues.is_empty(), "should reconcile: {issues:?}");
+    }
+
     fn kinds(f: &ParsedTradeFile) -> Vec<&str> {
         f.groups[0].charges.iter().map(|c| c.kind.as_str()).collect()
     }
@@ -899,7 +869,7 @@ Trade Annexure
             vec!["demat", "exchangeTxn", "brokerage", "ipft", "other", "sebi", "gstIgst", "stt"]
         );
         assert_eq!(g.net_obligation, Some(3_583_700));
-        assert!(f.warnings.is_empty(), "should reconcile: {:?}", f.warnings);
+        assert_reconciles(&f);
     }
 
     #[test]
@@ -918,7 +888,7 @@ Trade Annexure
         let rounding = g.charges.iter().find(|c| c.name.contains("Rounding1")).unwrap();
         assert_eq!(rounding.amount, -24, "a CR charge must be a negative credit, not a positive cost");
         assert_eq!(g.net_obligation, Some(3_583_748));
-        assert!(f.warnings.is_empty(), "should still reconcile: {:?}", f.warnings);
+        assert_reconciles(&f);
     }
 
     // --- Groww-style (anonymized): metadata tables + two-sided buy side +
@@ -988,7 +958,7 @@ Annexure A
 
         assert_eq!(kinds(&f), vec!["brokerage", "exchangeTxn", "gstIgst", "stt", "stampDuty"]);
         assert_eq!(g.net_obligation, Some(-377_604));
-        assert!(f.warnings.is_empty(), "should reconcile: {:?}", f.warnings);
+        assert_reconciles(&f);
     }
 
     #[test]
@@ -1178,7 +1148,7 @@ Trade Date :
             vec!["demat", "exchangeTxn", "brokerage", "ipft", "other", "sebi", "exchangeTxn", "gstIgst", "stt"]
         );
         assert_eq!(g.net_obligation, Some(17_882_100));
-        assert!(f.warnings.is_empty(), "should reconcile: {:?}", f.warnings);
+        assert_reconciles(&f);
     }
 
     // --- NJ order-level buy: a duplicated "Order No." header column, a "B 330"
@@ -1225,7 +1195,7 @@ Trade Date :
 
         assert_eq!(kinds(&f), vec!["brokerage", "stampDuty", "stt"]);
         assert_eq!(g.net_obligation, Some(-5_340_900));
-        assert!(f.warnings.is_empty(), "should reconcile: {:?}", f.warnings);
+        assert_reconciles(&f);
     }
 
     #[test]
@@ -1233,7 +1203,8 @@ Trade Date :
         // Obligation says 999.00 CR but the single sell is only 35910.
         let md = NJ_MD.replace("35910.00 CR | 35910.00 CR", "999.00 CR | 999.00 CR");
         let f = parse(&md).unwrap();
-        assert!(f.warnings.iter().any(|w| w.contains("reconcile")), "{:?}", f.warnings);
+        let issues = figure_issues(&f);
+        assert!(issues.iter().any(|w| w.contains("obligation")), "{issues:?}");
     }
 
     #[test]
@@ -1247,11 +1218,8 @@ Trade Date :
         // enough to catch it even though a rounding line is under ₹1.
         let md = NJ_MD.replace("Rounding1) | 0.24 DR | 0.24 DR", "Rounding1) | 0.24 CR | 0.24 CR");
         let f = parse(&md).unwrap();
-        assert!(
-            f.warnings.iter().any(|w| w.contains("does not reconcile") && w.contains("net amount")),
-            "{:?}",
-            f.warnings
-        );
+        let issues = figure_issues(&f);
+        assert!(issues.iter().any(|w| w.contains("net amount")), "{issues:?}");
     }
 
     #[test]
@@ -1271,7 +1239,7 @@ Trade Date :
             "{:?}",
             f.groups[0].charges
         );
-        assert!(f.warnings.is_empty(), "{:?}", f.warnings);
+        assert_reconciles(&f);
     }
 
     #[test]

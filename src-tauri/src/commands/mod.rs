@@ -4,11 +4,15 @@
 //! modules, map to `crate::error::Error`. Business logic does not live here.
 
 pub mod auth;
+pub mod corporate_actions;
 pub mod expense;
+pub mod group_roles;
 pub mod import;
 pub mod intercompany;
 pub mod rules;
+pub mod stock_items;
 pub mod tally;
+pub mod trade_classify;
 pub mod trade_vouchers;
 pub mod trades;
 pub mod transactions;

@@ -1,4 +1,4 @@
-// GitHub-issues-style filter bar for Review Trades — the trade analogue of the
+// GitHub-issues-style filter bar for Classify Trades — the trade analogue of the
 // Day Book's QueryBar. Committed filters render as chips; the trailing input
 // takes bare words (a company/investor/broker name, or `ready`, `sell`,
 // `bonus`, `pushed`, `this financial year`, …) or `field:value` tokens, with

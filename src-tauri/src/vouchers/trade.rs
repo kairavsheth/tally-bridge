@@ -70,17 +70,15 @@ fn value_paise(qty: i64, rate: i64) -> i64 {
     (qty * rate + 50) / 100
 }
 
-/// The narration for a group (the user's, else a contract/date default).
+/// The narration for a group (the user's, else the auto-filled contract +
+/// trade summary — the same text the Classify Trades screen fills in).
 fn narration_of(group: &TradeGroupRow) -> String {
     group
         .narration
         .as_deref()
         .filter(|n| !n.trim().is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| match &group.contract_no {
-            Some(no) => format!("Contract No.{no} Booked"),
-            None => format!("Trades of {} Booked", group.trade_date),
-        })
+        .unwrap_or_else(|| crate::trades::classify::default_narration(group))
 }
 
 /// Build the ordered ledger entries for a group given its FIFO plan, or return
@@ -316,8 +314,15 @@ pub fn render_trade_message(
     if is_split_group(group) {
         return Ok(render_reallocation(group.id, &build_split(group, tally)?));
     }
+    if is_merger_group(group) {
+        return Ok(render_reallocation(group.id, &build_merger(group, tally)?));
+    }
     if is_right_issue_group(group) {
         return render_right_issue_message(group);
+    }
+    if is_buyback_group(group) {
+        let entries = build_buyback(group, fifo)?;
+        return Ok(render_journal(group, &entries, group.broker_ledger_name.as_deref()));
     }
     let entries = build_entries(group, fifo)?;
     let broker_ledger = group.broker_ledger_name.as_deref().unwrap_or_default();
@@ -378,6 +383,18 @@ pub fn preview(
     if is_split_group(group) {
         return match build_split(group, tally) {
             Ok(d) => TradeVoucherPreview { narration: d.narration.clone(), lines: demerger_lines(&d), ..base },
+            Err(e) => TradeVoucherPreview { blocked: true, block_reason: Some(e.to_string()), ..base },
+        };
+    }
+    if is_merger_group(group) {
+        return match build_merger(group, tally) {
+            Ok(d) => TradeVoucherPreview { narration: d.narration.clone(), lines: demerger_lines(&d), ..base },
+            Err(e) => TradeVoucherPreview { blocked: true, block_reason: Some(e.to_string()), ..base },
+        };
+    }
+    if is_buyback_group(group) {
+        return match build_buyback(group, fifo) {
+            Ok(entries) => TradeVoucherPreview { lines: entries.iter().map(entry_to_line).collect(), ..base },
             Err(e) => TradeVoucherPreview { blocked: true, block_reason: Some(e.to_string()), ..base },
         };
     }
@@ -976,6 +993,101 @@ fn build_split(group: &TradeGroupRow, tally: &[StockBatchBalance]) -> Result<Dem
     Ok(Demerger { date, narration, invs })
 }
 
+// --- Merger (corporate-action) voucher --------------------------------------
+
+/// A group entirely of merger / amalgamation lines — the holding of the merging
+/// company (`parent_stock_item`) is replaced by the merged-into company's
+/// shares (the line's stock item) at an old : new ratio, cost carried over.
+fn is_merger_group(group: &TradeGroupRow) -> bool {
+    !group.trades.is_empty()
+        && group.trades.iter().all(|t| crate::trades::is_merger_line(&t.action, t.corporate_action.as_deref()))
+}
+
+/// Build a merger as a batch reallocation across stock items: every Tally lot
+/// of the merging company in this godown is consumed at full cost (Cr), and the
+/// merged-into company's shares are received (Dr) lot by lot, **keeping each
+/// lot's cost** and its original-acquisition-date batch prefix (so the holding
+/// period and FIFO order survive the merger) in a `"{original batch} Merged
+/// {old stock} {YYYYMMDD}"` batch dated the merger. Like a split, the new
+/// total is `round(total × to / from)` over the whole godown holding,
+/// distributed by largest remainder; a lot whose share rounds to zero hands its
+/// cost to the largest lot. Cash paid for fractional entitlements is not booked.
+fn build_merger(group: &TradeGroupRow, tally: &[StockBatchBalance]) -> Result<Demerger> {
+    let old_item = non_blank(group.parent_stock_item.as_deref()).ok_or_else(|| {
+        Error::InvalidInput("assign the merging company's stock item before pushing".into())
+    })?;
+    let from = group.split_ratio_from.filter(|&f| f > 0);
+    let to = group.split_ratio_to.filter(|&t| t > 0);
+    let (Some(from), Some(to)) = (from, to) else {
+        return Err(Error::InvalidInput("enter the merger ratio (old : new shares) before pushing".into()));
+    };
+    let head = &group.trades[0];
+    let new_item = non_blank(Some(head.stock_item.as_str())).ok_or_else(|| {
+        Error::InvalidInput("assign the merged-into company's stock item before pushing".into())
+    })?;
+    let godown = non_blank(group.godown.as_deref())
+        .ok_or_else(|| Error::InvalidInput("assign the godown (demat) before pushing".into()))?;
+    let old_ledger = inventory_ledger(group, None, old_item, None)?;
+    let new_ledger = inventory_ledger(group, head.isin.as_deref(), &head.symbol, head.security_name.as_deref())?;
+
+    let want = norm_item(old_item);
+    let lots: Vec<&StockBatchBalance> = tally
+        .iter()
+        .filter(|b| norm_item(&b.stock_item) == want && b.qty > 0 && b.godown.as_deref() == Some(godown))
+        .collect();
+    if lots.is_empty() {
+        return Err(Error::InvalidInput(format!(
+            "no Tally lots found for \"{old_item}\" in godown \"{godown}\" — check the stock item, godown, and that Tally is reachable"
+        )));
+    }
+    let total_old: i64 = lots.iter().map(|l| l.qty).sum();
+    let total_new = (total_old * to + from / 2) / from;
+    if total_new <= 0 {
+        return Err(Error::InvalidInput(format!(
+            "the {from}:{to} merger of {total_old} units rounds to zero shares"
+        )));
+    }
+    let weights: Vec<i64> = lots.iter().map(|l| l.qty).collect();
+    let new_qtys = largest_remainder(total_new, &weights);
+    let absorb = new_qtys.iter().enumerate().max_by_key(|(_, q)| **q).map(|(i, _)| i).unwrap();
+    let carried: i64 = lots.iter().zip(&new_qtys).filter(|(_, q)| **q == 0).map(|(l, _)| l.value).sum();
+
+    let date = group.trade_date;
+    let new_batch = |orig: &str| format!("{orig} Merged {old_item} {}", date.format("%Y%m%d"));
+    let mut invs = Vec::new();
+    for (i, l) in lots.iter().enumerate() {
+        let nq = new_qtys[i];
+        if nq > 0 {
+            invs.push(DemInv {
+                ledger: new_ledger.to_string(),
+                is_debit: true,
+                stock_item: new_item.to_string(),
+                qty: nq,
+                cost: l.value + if i == absorb { carried } else { 0 },
+                batch: new_batch(&l.batch),
+                mfdon: date,
+                godown: l.godown.clone().unwrap_or_default(),
+            });
+        }
+    }
+    for l in &lots {
+        invs.push(DemInv {
+            ledger: old_ledger.to_string(),
+            is_debit: false,
+            stock_item: old_item.to_string(),
+            qty: l.qty,
+            cost: l.value,
+            batch: l.batch.clone(),
+            mfdon: l.acquired.unwrap_or(date),
+            godown: l.godown.clone().unwrap_or_default(),
+        });
+    }
+    let narration = non_blank(group.narration.as_deref())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Merger of {old_item} into {new_item} in the ratio {from}:{to}"));
+    Ok(Demerger { date, narration, invs })
+}
+
 // --- Rights issue (corporate-action) voucher --------------------------------
 
 /// Whether a corporate-action kind is a rights issue.
@@ -1078,6 +1190,138 @@ fn render_right_issue_message(group: &TradeGroupRow) -> Result<String> {
     Ok(xml)
 }
 
+// --- Buyback (corporate-action) voucher -------------------------------------
+
+/// A group entirely of buyback lines (sell lines labelled BUYBACK).
+fn is_buyback_group(group: &TradeGroupRow) -> bool {
+    !group.trades.is_empty()
+        && group.trades.iter().all(|t| crate::trades::is_buyback_line(&t.action, t.corporate_action.as_deref()))
+}
+
+/// A buyback, as taxed since 1 Oct 2024: the **whole consideration is a
+/// deemed dividend** and the **cost of the shares bought back is a capital
+/// loss**. One Journal voucher:
+/// - Dr the ledger the proceeds were received in (party), Cr the dividend
+///   income ledger — the consideration (qty × buyback price);
+/// - Cr the Shares/ETF ledger with the shares going out **at cost** (FIFO
+///   batches, each at its stored cost), Dr the STCG / LTCG ledger with that
+///   cost as the loss, per batch by holding period (> 365 days = long-term).
+///
+/// Balances by construction (proceeds both sides, cost both sides).
+fn build_buyback(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Vec<Entry>> {
+    let received = non_blank(group.broker_ledger_name.as_deref())
+        .ok_or_else(|| Error::InvalidInput("assign the ledger the buyback proceeds were received in before pushing".into()))?;
+    let dividend = non_blank(group.dividend_ledger_name.as_deref()).ok_or_else(|| {
+        Error::InvalidInput("set the dividend income ledger (Classify Trades → Routine ledgers) before pushing".into())
+    })?;
+    non_blank(group.godown.as_deref())
+        .ok_or_else(|| Error::InvalidInput("assign the godown before pushing".into()))?;
+    if group.trades.iter().any(|t| t.stock_item.trim().is_empty()) {
+        return Err(Error::InvalidInput("assign the stock item before pushing".into()));
+    }
+    if fifo.is_short(group.id) {
+        return Err(Error::InvalidInput(
+            "not enough batch stock in Tally to cover the shares bought back — import the missing earlier purchases first"
+                .into(),
+        ));
+    }
+
+    let mut proceeds = 0i64;
+    let mut stcg = 0i64;
+    let mut ltcg = 0i64;
+    // Shares going out at cost, bucketed by Shares/ETF ledger.
+    let mut outs: Vec<(String, i64, Vec<Inv>)> = Vec::new();
+    for t in &group.trades {
+        proceeds += value_paise(t.quantity, t.rate);
+        let ledger = inventory_ledger(group, t.isin.as_deref(), &t.symbol, t.security_name.as_deref())?;
+        let mut batches = Vec::new();
+        let mut cost = 0i64;
+        for d in fifo.line_draws(group.id, t.id) {
+            let acq = batch_acquired(&d.batch, d.mfdon).ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "batch \"{}\" carries no acquisition date — can't classify the loss as long- or short-term",
+                    d.batch
+                ))
+            })?;
+            if (group.trade_date - acq).num_days() > 365 {
+                ltcg += d.cost;
+            } else {
+                stcg += d.cost;
+            }
+            cost += d.cost;
+            batches.push(Batch {
+                name: d.batch.clone(),
+                mfdon: d.mfdon,
+                godown: d.godown.clone(),
+                rate: if d.qty > 0 { d.cost * 100 / d.qty } else { 0 },
+                qty: d.qty,
+                amount: d.cost,
+            });
+        }
+        let inv = Inv {
+            stock_item: t.stock_item.clone(),
+            rate: if t.quantity > 0 { cost * 100 / t.quantity } else { 0 },
+            qty: t.quantity,
+            amount: cost, // inventory credited (out) at cost
+            addl_amount: 0,
+            addl_details: Vec::new(),
+            batches,
+        };
+        match outs.iter_mut().find(|(l, _, _)| l == ledger) {
+            Some((_, total, invs)) => {
+                *total += cost;
+                invs.push(inv);
+            }
+            None => outs.push((ledger.to_string(), cost, vec![inv])),
+        }
+    }
+
+    let mut entries = vec![
+        Entry { ledger: received.to_string(), amount: -proceeds, is_party: true, inventory: Vec::new() },
+        Entry { ledger: dividend.to_string(), amount: proceeds, is_party: false, inventory: Vec::new() },
+    ];
+    for (ledger, total, invs) in outs {
+        entries.push(Entry { ledger, amount: total, is_party: false, inventory: invs });
+    }
+    if stcg != 0 {
+        let l = non_blank(group.stcg_ledger_name.as_deref())
+            .ok_or_else(|| Error::InvalidInput("assign the STCG ledger (short-term capital loss) before pushing".into()))?;
+        entries.push(Entry { ledger: l.to_string(), amount: -stcg, is_party: false, inventory: Vec::new() });
+    }
+    if ltcg != 0 {
+        let l = non_blank(group.ltcg_ledger_name.as_deref())
+            .ok_or_else(|| Error::InvalidInput("assign the LTCG ledger (long-term capital loss) before pushing".into()))?;
+        entries.push(Entry { ledger: l.to_string(), amount: -ltcg, is_party: false, inventory: Vec::new() });
+    }
+    Ok(entries)
+}
+
+/// Serialize a plain Journal voucher of ledger entries (optional party).
+fn render_journal(group: &TradeGroupRow, entries: &[Entry], party: Option<&str>) -> String {
+    let remote_id = format!("TALLYBRIDGE-TRADE-{}", group.id);
+    let mut xml = String::new();
+    xml.push_str("<TALLYMESSAGE xmlns:UDF=\"TallyUDF\">\n");
+    xml.push_str(&format!(
+        " <VOUCHER REMOTEID=\"{}\" VCHTYPE=\"Journal\" ACTION=\"Create\" OBJVIEW=\"Accounting Voucher View\">\n",
+        escape(&remote_id)
+    ));
+    xml.push_str(&format!("  <DATE>{}</DATE>\n", group.trade_date.format("%Y%m%d")));
+    xml.push_str(&format!("  <NARRATION>{}</NARRATION>\n", escape(&narration_of(group))));
+    xml.push_str("  <VOUCHERTYPENAME>Journal</VOUCHERTYPENAME>\n");
+    if let Some(p) = party.and_then(|p| non_blank(Some(p))) {
+        xml.push_str(&format!("  <PARTYLEDGERNAME>{}</PARTYLEDGERNAME>\n", escape(p)));
+    }
+    xml.push_str("  <PERSISTEDVIEW>Accounting Voucher View</PERSISTEDVIEW>\n");
+    xml.push_str("  <ISINVOICE>No</ISINVOICE>\n");
+    xml.push_str("  <ASPAYSLIP>No</ASPAYSLIP>\n");
+    xml.push_str("  <ISDELETED>No</ISDELETED>\n");
+    for e in entries {
+        write_entry(&mut xml, e);
+    }
+    xml.push_str(" </VOUCHER>\n</TALLYMESSAGE>\n");
+    xml
+}
+
 // --- Capital-gains voucher --------------------------------------------------
 
 /// Acquisition date for a consumed batch: the `YYYYMMDD` prefix of the batch
@@ -1106,11 +1350,13 @@ fn cg_narration(group: &TradeGroupRow) -> String {
 /// Per consumed batch: gain = sale value − stored cost − deductible charges
 /// (apportioned by quantity). Classified LTCG (held > 365 days) or STCG by the
 /// batch's acquisition date vs the trade date. The Shares/ETF ledger is debited
-/// for the gain-over-cost, the capital ledger credited for the deductible
+/// for the gain-over-cost, the ledger to capitalise deductible expenses (the
+/// intermediate ledger in `capital_ledger_*`) credited for the deductible
 /// charges, and the STCG/LTCG income ledgers credited for the gains — balancing
 /// by construction.
 fn build_capital_gains(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Option<Vec<Entry>>> {
-    if group.trades.iter().any(|t| t.action == "corporateAction") {
+    // A buyback books its capital loss in its own (single) voucher.
+    if group.trades.iter().any(|t| t.action == "corporateAction") || is_buyback_group(group) {
         return Ok(None);
     }
     if !group.trades.iter().any(|t| t.action == "sell") {
@@ -1125,7 +1371,7 @@ fn build_capital_gains(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Option<
     let split = crate::trades::charge_split::ChargeSplit::compute(group)?;
 
     // Dr side bucketed by the sale's inventory ledger (Shares/ETF), first-seen
-    // order; the gain + capital ledgers on the Cr side.
+    // order; the gain + capitalisation ledgers on the Cr side.
     let mut dr_buckets: Vec<(String, i64)> = Vec::new(); // (ledger, gain over cost)
     let mut stcg = 0i64;
     let mut ltcg = 0i64;
@@ -1173,11 +1419,12 @@ fn build_capital_gains(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Option<
             entries.push(Entry { ledger, amount: -gross, is_party: false, inventory: Vec::new() });
         }
     }
-    // Cr: the deductible charges move to the investor's capital ledger.
+    // Cr: the deductible charges move to the ledger to capitalise deductible
+    // expenses (an intermediate ledger, not the capital account directly).
     if deductible_total != 0 {
         let cap = non_blank(group.capital_ledger_name.as_deref()).ok_or_else(|| {
             Error::InvalidInput(
-                "assign the capital ledger before pushing the capital-gains voucher".into(),
+                "assign the ledger to capitalise deductible expenses before pushing the capital-gains voucher".into(),
             )
         })?;
         entries.push(Entry {
@@ -1419,6 +1666,7 @@ mod tests {
 
     fn group(trades: Vec<TradeLine>, charges: Vec<TradeCharge>) -> TradeGroupRow {
         TradeGroupRow {
+            import_id: 0,
             id: 1,
             broker: "nj".into(),
             investor: "NAVIN".into(),
@@ -1446,6 +1694,8 @@ mod tests {
             stcg_ledger_name: Some("STCG on Sale of Shares / MF".into()),
             ltcg_ledger_guid: Some("ltcg".into()),
             ltcg_ledger_name: Some("LTCG on Sale of Shares / MF".into()),
+            dividend_ledger_guid: Some("div".into()),
+            dividend_ledger_name: Some("Dividend Income".into()),
             godown: Some("NJ India Invest Pvt Ltd".into()),
             net_obligation: None,
             narration: None,
@@ -1913,6 +2163,74 @@ mod tests {
     }
 
     #[test]
+    fn merger_replaces_the_holding_carrying_cost_and_batch_dates() {
+        // 3 new for 10 old: 50 + 17 = 67 units → round(67 × 3/10) = 20 new,
+        // distributed 15 / 5 (largest remainder); each lot's cost carried.
+        let mut l = ca_line(1, "HDFC Bank Ltd", "", "MERGER", 20);
+        l.isin = None;
+        let mut g = group(vec![l], vec![]);
+        g.parent_stock_item = Some("HDFC Ltd".into());
+        g.split_ratio_from = Some(10);
+        g.split_ratio_to = Some(3);
+        g.trade_date = NaiveDate::from_ymd_opt(2023, 7, 13).unwrap();
+        let tally = vec![
+            bal_val("HDFC Ltd", "20190101 Pur", "2019-01-01", 50, 1_000_000),
+            bal_val("HDFC Ltd", "20210101 Pur", "2021-01-01", 17, 400_000),
+            bal_val("ITC Ltd", "20200710 Pur", "2020-07-10", 10, 195_171),
+        ];
+        let xml = render_trade_message(&g, &FifoPlan::default(), &tally).unwrap();
+        assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
+        assert!(xml.contains("<STOCKITEMNAME>HDFC Bank Ltd</STOCKITEMNAME>"));
+        assert!(xml.contains("<STOCKITEMNAME>HDFC Ltd</STOCKITEMNAME>"));
+        assert!(!xml.contains("ITC"));
+        assert!(xml.contains("<BATCHNAME>20190101 Pur Merged HDFC Ltd 20230713</BATCHNAME>"));
+        assert!(xml.contains("<ACTUALQTY> 15 Nos</ACTUALQTY>"));
+        assert!(xml.contains("<ACTUALQTY> 5 Nos</ACTUALQTY>"));
+        assert!(xml.contains("<AMOUNT>-10000.00</AMOUNT>")); // first lot's cost re-received
+        let p = preview(&g, &FifoPlan::default(), &tally);
+        assert!(!p.blocked, "{:?}", p.block_reason);
+        assert!(p.narration.contains("Merger of HDFC Ltd into HDFC Bank Ltd"));
+
+        g.parent_stock_item = None;
+        assert!(preview(&g, &FifoPlan::default(), &tally).blocked);
+    }
+
+    #[test]
+    fn buyback_books_dividend_income_and_the_cost_as_a_capital_loss() {
+        // 12 INFY bought back @ ₹1850 = ₹22,200 proceeds (deemed dividend).
+        // FIFO draws 10 from a 2019 lot (cost ₹8,000 → long-term loss) and 2
+        // from a recent lot (cost ₹3,000 → short-term loss).
+        let mut l = line_isin(1, "Infosys Ltd", "INE009A01021", "sell", 12, 18_500_000);
+        l.corporate_action = Some("BUYBACK".into());
+        let mut g = group(vec![l], vec![]);
+        g.trade_date = NaiveDate::from_ymd_opt(2025, 1, 10).unwrap();
+        g.broker_ledger_name = Some("HDFC Bank".into());
+        let tally = vec![
+            bal_val("Infosys Ltd", "20190101 Pur", "2019-01-01", 10, 800_000),
+            bal_val("Infosys Ltd", "20241201 Pur", "2024-12-01", 4, 600_000),
+        ];
+        let fifo = crate::trades::holdings::fifo_allocate(&tally, std::slice::from_ref(&g));
+        let xml = render_trade_message(&g, &fifo, &tally).unwrap();
+        assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
+        assert!(xml.contains("<PARTYLEDGERNAME>HDFC Bank</PARTYLEDGERNAME>"));
+        assert!(xml.contains("<AMOUNT>-22200.00</AMOUNT>")); // proceeds received (Dr)
+        assert!(xml.contains("<LEDGERNAME>Dividend Income</LEDGERNAME>"));
+        assert!(xml.contains("<AMOUNT>22200.00</AMOUNT>")); // dividend income (Cr)
+        assert!(xml.contains("<AMOUNT>11000.00</AMOUNT>")); // shares out at cost (Cr)
+        assert!(xml.contains("<AMOUNT>-8000.00</AMOUNT>")); // LTCG loss
+        assert!(xml.contains("<AMOUNT>-3000.00</AMOUNT>")); // STCG loss
+        assert!(xml.contains("<BATCHNAME>20190101 Pur</BATCHNAME>"));
+        // No separate capital-gains voucher.
+        assert_eq!(render_messages(&g, &fifo, &tally).unwrap().len(), 1);
+        let p = previews(&g, &fifo, &tally);
+        assert_eq!(p.len(), 1);
+        assert!(!p[0].blocked, "{:?}", p[0].block_reason);
+
+        g.dividend_ledger_name = None;
+        assert!(preview(&g, &fifo, &tally).block_reason.unwrap().contains("dividend income"));
+    }
+
+    #[test]
     fn split_without_a_ratio_is_blocked() {
         let g = group(vec![ca_line(1, "ITC Ltd", "INE154A01025", "SPLIT", 0)], vec![]);
         let err = render_trade_message(&g, &FifoPlan::default(), &[]).unwrap_err().to_string();
@@ -1922,8 +2240,9 @@ mod tests {
     #[test]
     fn refusals() {
         let empty_fifo = FifoPlan::default();
-        // Corporate actions the renderer doesn't handle (e.g. a merger) pend.
-        let ca = group(vec![ca_line(1, "TATACONSUM", "INE192A01025", "MERGER", 4)], vec![]);
+        // Corporate actions the renderer doesn't handle (e.g. an off-market
+        // transfer) pend.
+        let ca = group(vec![ca_line(1, "TATACONSUM", "INE192A01025", "Off market", 4)], vec![]);
         assert!(matches!(
             render_trade_message(&ca, &empty_fifo, &[]),
             Err(Error::NotImplemented(_))

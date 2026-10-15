@@ -6,7 +6,9 @@
 //! `crate::auth`.
 
 pub mod cache;
+pub mod corporate_actions;
 pub mod intercompany;
+pub mod learn;
 mod migrations;
 pub mod store;
 pub mod trades;
@@ -33,6 +35,9 @@ pub fn open_encrypted(path: &Path, key: &[u8; 32]) -> Result<Connection> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
 
     migrations::apply(&conn)?;
+    // Derive every cached master's roles/flags from the current group-role
+    // settings (cheap; also fills the columns migration 0027 added).
+    cache::reclassify(&conn, None)?;
     Ok(conn)
 }
 

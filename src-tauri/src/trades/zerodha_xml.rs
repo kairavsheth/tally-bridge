@@ -240,10 +240,15 @@ fn finish_contract(c: Contract, out: &mut ParsedTradeFile) {
 
     let mut group_charges = Vec::new();
     let mut net_obligation = None;
+    let mut obligation = None;
     for (name, val) in &c.totals {
         let Some(paise) = value::parse_paise(val) else { continue };
         if charges::is_net_label(name) {
             net_obligation = Some(paise);
+            continue;
+        }
+        if charges::is_obligation_label(name) {
+            obligation = Some(paise);
             continue;
         }
         if charges::is_total_label(name) || paise == 0 {
@@ -271,10 +276,10 @@ fn finish_contract(c: Contract, out: &mut ParsedTradeFile) {
         demat: Some(c.ucc).filter(|u| !u.is_empty()),
         trade_date: date,
         contract_no: Some(c.id).filter(|i| !i.is_empty()),
-        source_kind: "contractNote".into(),
         trades: lines,
         charges: group_charges,
         net_obligation,
+        obligation,
     });
 }
 
@@ -347,7 +352,6 @@ mod tests {
         assert_eq!(g.investor, "TEST CLIENT");
         assert_eq!(g.demat.as_deref(), Some("GX6889"));
         assert_eq!(g.contract_no.as_deref(), Some("CNT-23/24-130875557"));
-        assert_eq!(g.source_kind, "contractNote");
         assert_eq!(g.trade_date.to_string(), "2023-10-10");
 
         assert_eq!(g.trades.len(), 2);
@@ -364,6 +368,7 @@ mod tests {
         assert_eq!(kinds, vec!["brokerage", "exchangeTxn", "gstIgst", "stt"]);
         assert_eq!(g.charges[3].amount, 3_400);
         assert_eq!(g.net_obligation, Some(-3_402_886));
+        assert_eq!(g.obligation, Some(-3_406_425));
     }
 
     #[test]

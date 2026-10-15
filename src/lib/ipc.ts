@@ -1,8 +1,20 @@
 // Typed wrappers around Tauri's invoke(). All backend access goes through
 // this module so commands stay discoverable and consistently typed.
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AuthStatus,
+  GroupRolesView,
+  StockItemDraft,
+  TallyMasterRef,
+  CaActionInputs,
+  CaActionRow,
+  CaFetchProgress,
+  CaFetchResult,
+  CaHoldingInputs,
+  CaKind,
+  CaOverview,
+  CaStockMapping,
   BalanceReeval,
   SetupResult,
   ClassificationRule,
@@ -23,10 +35,18 @@ import type {
   ImportSaveResult,
   ConfirmTradeImportArgs,
   TallyMasterList,
+  DeductibleDefault,
+  RoutineLedger,
+  SlotDecision,
+  TradeAdvancedEdit,
+  TradeClassifyResult,
   TradeGroupRow,
+  TradeReviewItem,
+  TradeReviewItems,
+  TradeSourceInfo,
   TradeImportPreview,
+  TradeImportProgress,
   TradeImportSaveResult,
-  TradeReviewPatch,
   IntercompanyLink,
   IntercompanyLinkInput,
   LedgerEntryRow,
@@ -105,6 +125,18 @@ export function fetchGodowns(company: string, refresh = false): Promise<TallyMas
   return invoke("fetch_godowns", { company, refresh });
 }
 
+/** Settings → Tally groups: the roles, their groups and every known group
+ *  (`refresh` re-reads every company's groups from Tally first). */
+export function getGroupRoles(refresh = false): Promise<GroupRolesView> {
+  return invoke("get_group_roles", { refresh });
+}
+
+/** Save the role → Tally group names map (empty list = unset) and re-derive
+ *  every cached master's roles. */
+export function setGroupRoles(roles: Record<string, string[]>): Promise<GroupRolesView> {
+  return invoke("set_group_roles", { roles });
+}
+
 export function tallyPing(): Promise<boolean> {
   return invoke("tally_ping");
 }
@@ -161,23 +193,26 @@ export function confirmExpenseImport(args: ConfirmExpenseArgs): Promise<ExpenseA
   return invoke("confirm_expense_import", { args });
 }
 
-// --- Trade import (broker contract notes / transaction reports) -------------
+// --- Trade import (broker contract notes) -----------------------------------
+
+/** Event name of {@link TradeImportProgress} updates during {@link importTradeFiles}. */
+export const TRADE_IMPORT_PROGRESS_EVENT = "trade-import-progress";
 
 /**
- * Parse the selected broker files into trade groups, flag idempotency
- * conflicts against earlier imports and suggest company/ledger matches.
- * `brokers` (parallel to `paths`) overrides the detected broker per file —
- * re-run the preview with it when a report doesn't name its broker, since the
- * broker is part of every trade's identity key. Nothing is persisted until
- * {@link confirmTradeImport}.
+ * Parse the selected contract notes, reconcile them (sending failures to the
+ * Claude Code fallback) and flag duplicates. Nothing is persisted; the parsed
+ * files stay server-side until {@link confirmTradeImport}.
  */
-export function importTradeFiles(
-  paths: string[],
-  brokers?: string[]
-): Promise<TradeImportPreview> {
-  return invoke("import_trade_files", { paths, brokers: brokers ?? null });
+export function importTradeFiles(paths: string[]): Promise<TradeImportPreview> {
+  return invoke("import_trade_files", { paths });
 }
 
+/** Subscribe to parse progress; resolves to the unsubscribe function. */
+export function onTradeImportProgress(cb: (p: TradeImportProgress) => void): Promise<UnlistenFn> {
+  return listen<TradeImportProgress>(TRADE_IMPORT_PROGRESS_EVENT, (e) => cb(e.payload));
+}
+
+/** Import previewed files by hash (+ an overwrite reason for a duplicate). */
 export function confirmTradeImport(
   args: ConfirmTradeImportArgs
 ): Promise<TradeImportSaveResult> {
@@ -189,10 +224,6 @@ export function listTradeGroups(includeDeleted = false): Promise<TradeGroupRow[]
   return invoke("list_trade_groups", { includeDeleted });
 }
 
-/** Apply review edits (company/ledgers/stock items/narration) to one group. */
-export function saveTradeReview(patch: TradeReviewPatch): Promise<TradeGroupRow> {
-  return invoke("save_trade_review", { patch });
-}
 
 export function deleteTradeGroup(groupId: number, comment: string): Promise<void> {
   return invoke("delete_trade_group", { groupId, comment });
@@ -491,4 +522,209 @@ export function tradePushOverview(): Promise<TradePushSummary> {
  */
 export function pushTradeVouchers(company: string): Promise<TradeVoucherResult[]> {
   return invoke("push_trade_vouchers", { company });
+}
+
+// --- Auto-classify (assignment learner) --------------------------------------
+
+/**
+ * Run the classifier over stored trade groups (all active, unpushed ones when
+ * `groupIds` is omitted). Without `rerun` only never-classified groups are
+ * processed; with it every non-reviewed slot is re-decided.
+ */
+export function classifyTradeGroups(
+  groupIds: number[] | null,
+  rerun = false
+): Promise<TradeClassifyResult> {
+  return invoke("classify_trade_groups", { groupIds, rerun });
+}
+
+/** Assignment slots + verdicts per group for the auto-classify screen. */
+export function tradeReviewItems(groupIds: number[] | null = null): Promise<TradeReviewItems> {
+  return invoke("trade_review_items", { groupIds });
+}
+
+/** Apply review decisions to a group and teach the learner from them. */
+export function recordTradeDecisions(
+  groupId: number,
+  decisions: SlotDecision[]
+): Promise<TradeReviewItem> {
+  return invoke("record_trade_decisions", { groupId, decisions });
+}
+
+/** Advanced edit of a group's values and lines (after a critical warning). */
+export function saveTradeAdvancedEdit(edit: TradeAdvancedEdit): Promise<TradeGroupRow> {
+  return invoke("save_trade_advanced_edit", { edit });
+}
+
+/** Whether the original document behind a group was kept. */
+export function tradeSourceInfo(groupId: number): Promise<TradeSourceInfo> {
+  return invoke("trade_source_info", { groupId });
+}
+
+/** The original document's raw bytes. */
+export function tradeSource(groupId: number): Promise<ArrayBuffer> {
+  return invoke("trade_source", { groupId });
+}
+
+/** Attach the (byte-identical) original file to an older import. */
+export function attachTradeSource(groupId: number, path: string): Promise<TradeSourceInfo> {
+  return invoke("attach_trade_source", { groupId, path });
+}
+
+/** Remove the reviewed mark from slots (all reviewed when `slots` is empty);
+ *  reverses what those decisions taught and re-classifies them. */
+export function unreviewTradeSlots(groupId: number, slots: string[]): Promise<TradeReviewItem> {
+  return invoke("unreview_trade_slots", { groupId, slots });
+}
+
+/** A company's routine ledgers (Shares / ETF / STCG / LTCG / capitalisation). */
+export function tradeRoutineLedgers(company: string): Promise<RoutineLedger[]> {
+  return invoke("trade_routine_ledgers", { company });
+}
+
+/** Set or clear (`ledgerId` null) a routine ledger; applies to the company's
+ *  unpushed groups. Returns the number of groups re-evaluated. */
+export function setTradeRoutineLedger(
+  company: string,
+  field: string,
+  ledgerId: string | null,
+  ledgerName: string | null
+): Promise<number> {
+  return invoke("set_trade_routine_ledger", { company, field, ledgerId, ledgerName });
+}
+
+/** Set a group's narration; null/blank restores the auto-filled one. */
+export function setTradeNarration(groupId: number, narration: string | null): Promise<TradeGroupRow> {
+  return invoke("set_trade_narration", { groupId, narration });
+}
+
+/** Set one charge's deductible-from-capital-gains flag explicitly. */
+export function setTradeChargeDeductible(
+  groupId: number,
+  chargeId: number,
+  deductible: boolean
+): Promise<TradeGroupRow> {
+  return invoke("set_trade_charge_deductible", { groupId, chargeId, deductible });
+}
+
+/** Per-kind deductible defaults (global). */
+export function tradeDeductibleDefaults(): Promise<DeductibleDefault[]> {
+  return invoke("trade_deductible_defaults", {});
+}
+
+/** Set (or reset with null) a kind's deductible default; returns charges changed. */
+export function setTradeDeductibleDefault(kind: string, deductible: boolean | null): Promise<number> {
+  return invoke("set_trade_deductible_default", { kind, deductible });
+}
+
+// --- Corporate actions (BharatStock API) -------------------------------------
+
+export const CA_FETCH_PROGRESS_EVENT = "ca-fetch-progress";
+
+/** Fetch the corporate actions of every security held since the last fetch. */
+export function fetchCorporateActions(): Promise<CaFetchResult> {
+  return invoke("fetch_corporate_actions");
+}
+
+export function onCaFetchProgress(cb: (p: CaFetchProgress) => void): Promise<UnlistenFn> {
+  return listen<CaFetchProgress>(CA_FETCH_PROGRESS_EVENT, (e) => cb(e.payload));
+}
+
+export function caOverview(): Promise<CaOverview> {
+  return invoke("ca_overview");
+}
+
+export function addCaApiKey(key: string): Promise<CaOverview> {
+  return invoke("add_ca_api_key", { key });
+}
+
+export function removeCaApiKey(id: string): Promise<CaOverview> {
+  return invoke("remove_ca_api_key", { id });
+}
+
+/** The date the very first fetch looks back to (ISO). */
+export function setCaInitialFrom(date: string): Promise<CaOverview> {
+  return invoke("set_ca_initial_from", { date });
+}
+
+export function caStockMappings(): Promise<CaStockMapping[]> {
+  return invoke("ca_stock_mappings");
+}
+
+export function confirmCaStock(security: string, confirmed: boolean): Promise<void> {
+  return invoke("confirm_ca_stock", { security, confirmed });
+}
+
+/** Refetch one security (or, with null, everything) from `from` on the next fetch. */
+export function refetchCaStock(security: string | null, from: string): Promise<void> {
+  return invoke("refetch_ca_stock", { security, from });
+}
+
+/** Set a stock item's NSE / BSE tickers (saved to Tally's custom fields). */
+export function setCaStockTickers(
+  company: string,
+  stockItem: string,
+  nse: string | null,
+  bse: string | null
+): Promise<CaStockMapping[]> {
+  return invoke("set_ca_stock_tickers", { company, stockItem, nse, bse });
+}
+
+export function listCorporateActions(): Promise<CaActionRow[]> {
+  return invoke("list_corporate_actions");
+}
+
+export function setCaAction(id: number, kind: CaKind, inputs: CaActionInputs): Promise<CaActionRow> {
+  return invoke("set_ca_action", { id, kind, inputs });
+}
+
+export function setCaHolding(
+  holdingId: number,
+  participated: boolean | null,
+  inputs: CaHoldingInputs
+): Promise<CaActionRow> {
+  return invoke("set_ca_holding", { holdingId, participated, inputs });
+}
+
+export function ignoreCorporateAction(id: number, comment: string): Promise<CaActionRow> {
+  return invoke("ignore_corporate_action", { id, comment });
+}
+
+export function unignoreCorporateAction(id: number): Promise<CaActionRow> {
+  return invoke("unignore_corporate_action", { id });
+}
+
+/** Create (or re-create) the action's voucher groups. */
+export function createCaVouchers(id: number): Promise<CaActionRow> {
+  return invoke("create_ca_vouchers", { id });
+}
+
+// --- Stock item creation -------------------------------------------------------
+
+/** Prefill a new stock item from what is known about the security. */
+export function stockItemDraft(args: {
+  company: string;
+  isinHint?: string | null;
+  symbol?: string | null;
+  securityName?: string | null;
+  typed?: string | null;
+}): Promise<StockItemDraft> {
+  return invoke("stock_item_draft", {
+    company: args.company,
+    isinHint: args.isinHint ?? null,
+    symbol: args.symbol ?? null,
+    securityName: args.securityName ?? null,
+    typed: args.typed ?? null,
+  });
+}
+
+/** Create a stock item in Tally (the existing items' shape + NSE/BSE tickers). */
+export function createStockItem(
+  company: string,
+  name: string,
+  group: string,
+  nse: string | null,
+  bse: string | null
+): Promise<TallyMasterRef> {
+  return invoke("create_stock_item", { company, name, group, nse, bse });
 }

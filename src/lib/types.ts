@@ -23,7 +23,10 @@ export interface TallyLedger {
   guid: string;
   name: string;
   parent: string | null;
+  /** Plays the Bank or Bank-OD role (Settings → Tally groups). */
   isBank: boolean;
+  /** Plays the Bank-OD (overdraft / cash credit) role. */
+  isOd: boolean;
   /** In a Cash-in-Hand group. Cash ledgers are not external counterparts — a
    *  bank↔cash movement is a contra, confirmed via the cash-contra flow. */
   isCash: boolean;
@@ -35,6 +38,8 @@ export interface TallyLedger {
   /** Existing LINKEDCOMPANY/LINKEDLEDGER UDF values read from Tally, if any. */
   linkedCompany: string | null;
   linkedLedger: string | null;
+  /** Group roles it plays (`GroupRoleKey`s) — what pickers filter by. */
+  roles: string[];
 }
 
 export interface CompanyList {
@@ -47,6 +52,8 @@ export interface CompanyList {
 
 export interface LedgerList {
   ledgers: TallyLedger[];
+  /** Roles that filter (configured or guessed); see `lib/groupRoles.ts`. */
+  activeRoles: string[];
   stale: boolean;
   fromCache: boolean;
   fetchedAt: string | null;
@@ -560,120 +567,104 @@ export interface TradeCharge {
 export interface TallyMasterRef {
   name: string;
   guid: string | null;
+  /** The (stock) group it sits under; null for godowns. */
+  parent?: string | null;
+  /** Stock roles it plays (`shares` / `etf`). */
+  roles?: string[];
 }
 
 /** A cached stock-item/godown list with provenance (mirrors LedgerList). */
 export interface TallyMasterList {
   items: TallyMasterRef[];
+  /** Roles that filter (configured or guessed); see `lib/groupRoles.ts`. */
+  activeRoles: string[];
   stale: boolean;
   fromCache: boolean;
   fetchedAt: string | null;
   warning: string | null;
 }
 
-/**
- * A group of trades sharing one set of charges (one voucher): a whole
- * contract note, or a single report row carrying its own charge columns.
- */
-export interface TradeGroupPreview {
-  broker: string;
+/** One contract note (trade group) in an import preview — read-only. */
+export interface TradeImportGroup {
   investor: string;
   demat: string | null;
   tradeDate: string;
   contractNo: string | null;
-  sourceKind: "contractNote" | "report";
   trades: TradeLine[];
-  charges: TradeCharge[];
+  chargeCount: number;
+  /** Σ charges, paise (positive = cost). */
+  chargesTotal: number;
+  /** Net receivable/(payable) as printed, signed paise. */
   netObligation: number | null;
-  company: string | null;
-  brokerLedgerGuid: string | null;
-  brokerLedgerName: string | null;
-  sharesLedgerGuid: string | null;
-  sharesLedgerName: string | null;
-  etfLedgerGuid: string | null;
-  etfLedgerName: string | null;
-  /** The investor's capital ledger ("Cap - <investor>") carrying a bonus
-   *  voucher's balancing 1-paise entry (required only for bonus groups). */
-  capitalLedgerGuid: string | null;
-  capitalLedgerName: string | null;
-  /** Capital-gains income ledgers (auto-suggested; required only when selling). */
-  stcgLedgerGuid: string | null;
-  stcgLedgerName: string | null;
-  ltcgLedgerGuid: string | null;
-  ltcgLedgerName: string | null;
-  /** Tally godown the holdings sit in (godowns represent the broker/demat). */
-  godown: string | null;
-  conflict: TradeConflict | null;
+  buyValue: number;
+  sellValue: number;
 }
 
+/** An existing, still-active trade group that an imported file duplicates. */
 export interface ConflictGroup {
   groupId: number;
   fileName: string;
   importedAt: string;
   contractNo: string | null;
   tradeDate: string;
+  investor: string;
+  /** Pushed to Tally — can't be overwritten. */
+  pushed: boolean;
   trades: TradeLine[];
 }
 
 /**
- * The same trade identity already exists in earlier imports. The user keeps
- * one side whole — the other is deleted (old) or skipped (new).
+ * Why a file duplicates earlier imports (deleted groups never count). It
+ * blocks the import until the file is removed or overwritten with a reason.
  */
-export interface TradeConflict {
-  /** Dedupe keys present both in the new group and in an existing group. */
-  commonKeys: string[];
+export interface TradeDuplicate {
+  sameFile: boolean;
+  contractNos: string[];
+  commonTrades: number;
   existingGroups: ConflictGroup[];
+  /** An earlier group is pushed to Tally — overwrite is refused. */
+  pushed: boolean;
+  /** Duplicates another file of this selection (only removable). */
+  inBatch: string | null;
 }
 
-export interface TradeFilePreview {
+/** One selected file in a trade-import preview. */
+export interface TradeImportFile {
   fileName: string;
   fileHash: string;
-  /** Broker slug detected from the document ("" when it names none). */
+  format: string;
   broker: string;
-  groups: TradeGroupPreview[];
-  /** Dividend records are never imported; counted for the summary. */
-  skippedDividends: number;
-  warnings: string[];
-  alreadyImported: boolean;
+  groups: TradeImportGroup[];
+  /** Set when the file can't be imported (it must be removed). */
+  error: string | null;
+  /** Reconciliation issues still open. */
+  issues: string[];
+  /** Figures corrected by the Claude Code fallback (and reconciled). */
+  aiCorrected: boolean;
+  /** The issues that sent the file to Claude Code. */
+  aiIssues: string[];
+  aiNotes: string | null;
+  /** The fallback was needed but failed / is disabled. */
+  aiError: string | null;
+  duplicate: TradeDuplicate | null;
 }
 
 export interface TradeImportPreview {
-  files: TradeFilePreview[];
+  files: TradeImportFile[];
 }
 
-export interface ConfirmTradeGroup {
-  broker: string;
-  investor: string;
-  demat: string | null;
-  tradeDate: string;
-  contractNo: string | null;
-  sourceKind: string;
-  trades: TradeLine[];
-  charges: TradeCharge[];
-  netObligation: number | null;
-  company: string | null;
-  brokerLedgerGuid: string | null;
-  brokerLedgerName: string | null;
-  sharesLedgerGuid: string | null;
-  sharesLedgerName: string | null;
-  etfLedgerGuid: string | null;
-  etfLedgerName: string | null;
-  capitalLedgerGuid: string | null;
-  capitalLedgerName: string | null;
-  stcgLedgerGuid: string | null;
-  stcgLedgerName: string | null;
-  ltcgLedgerGuid: string | null;
-  ltcgLedgerName: string | null;
-  godown: string | null;
-  /** keepNew | keepOld — required when the group conflicts. */
-  resolution: string | null;
+/** Event `trade-import-progress` while files are parsed. */
+export interface TradeImportProgress {
+  current: number;
+  total: number;
+  fileName: string;
+  stage: "reading" | "converting" | "parsing" | "aiFix" | "checking";
 }
 
 export interface ConfirmTradeFile {
-  fileName: string;
   fileHash: string;
-  broker: string;
-  groups: ConfirmTradeGroup[];
+  /** Required to import a duplicate (the earlier groups are soft-deleted). */
+  overwriteReason: string | null;
 }
 
 export interface ConfirmTradeImportArgs {
@@ -681,15 +672,19 @@ export interface ConfirmTradeImportArgs {
 }
 
 export interface TradeImportSaveResult {
+  savedFiles: number;
   savedGroups: number;
   savedTrades: number;
-  skippedGroups: number;
   supersededGroups: number;
+  /** New import ids — Classify Trades opens filtered to them. */
+  importIds: number[];
 }
 
 /** A stored trade group for the review screen. */
 export interface TradeGroupRow {
   id: number;
+  /** The import (file) this group came from. */
+  importId: number;
   broker: string;
   investor: string;
   demat: string | null;
@@ -723,6 +718,9 @@ export interface TradeGroupRow {
   stcgLedgerName: string | null;
   ltcgLedgerGuid: string | null;
   ltcgLedgerName: string | null;
+  /** Buyback groups: the dividend income ledger credited with the proceeds. */
+  dividendLedgerGuid: string | null;
+  dividendLedgerName: string | null;
   godown: string | null;
   netObligation: number | null;
   narration: string | null;
@@ -733,49 +731,6 @@ export interface TradeGroupRow {
   importedAt: string;
   trades: TradeLine[];
   charges: TradeCharge[];
-}
-
-/** Review-screen edits for one group, applied atomically. */
-export interface TradeReviewPatch {
-  groupId: number;
-  company: string | null;
-  brokerLedgerGuid: string | null;
-  brokerLedgerName: string | null;
-  sharesLedgerGuid: string | null;
-  sharesLedgerName: string | null;
-  etfLedgerGuid: string | null;
-  etfLedgerName: string | null;
-  capitalLedgerGuid: string | null;
-  capitalLedgerName: string | null;
-  parentStockItem: string | null;
-  demergerCostBps: number | null;
-  splitRatioFrom: number | null;
-  splitRatioTo: number | null;
-  rightIssueRate: number | null;
-  suspenseLedgerGuid: string | null;
-  suspenseLedgerName: string | null;
-  stcgLedgerGuid: string | null;
-  stcgLedgerName: string | null;
-  ltcgLedgerGuid: string | null;
-  ltcgLedgerName: string | null;
-  godown: string | null;
-  narration: string | null;
-  charges: ChargeLedgerPatch[];
-  lines: LineStockPatch[];
-}
-
-export interface ChargeLedgerPatch {
-  id: number;
-  ledgerGuid: string | null;
-  ledgerName: string | null;
-  deductible: boolean;
-  splitMethod: "evenly" | "proportional" | "custom";
-  splitCustom: string | null;
-}
-
-export interface LineStockPatch {
-  id: number;
-  stockItem: string;
 }
 
 // --- Auth / rules / vouchers ----------------------------------------------
@@ -964,4 +919,343 @@ export interface IntercompanyLinkInput {
   companyB: string;
   ledgerBGuid: string;
   ledgerBName: string;
+}
+
+// --- Auto-classification (assignment learner) --------------------------------
+
+/** A ranked candidate master with the evidence behind it. */
+export interface ScoredCandidate {
+  /** Tally GUID (name for a master Tally gave no GUID). */
+  id: string;
+  name: string;
+  score: number;
+  /** kNN vote from past decisions (negative after corrections). */
+  history: number;
+  /** Name-match component, 0..1 (+ exact bonus). */
+  nameMatch: number;
+  neighbours: number;
+}
+
+export type SlotState = "auto" | "suggested" | "conflict" | "reviewed" | "routine";
+export type SlotMaster = "company" | "ledger" | "stockItem" | "godown";
+
+/** One assignable slot of a trade group on the auto-classify screen. */
+export interface ReviewSlot {
+  slot: string;
+  field: string;
+  master: SlotMaster;
+  label: string;
+  required: boolean;
+  /** Current stored value (name resolved from Tally's cache by GUID). */
+  currentId: string | null;
+  currentName: string | null;
+  /** The classifier's verdict (null until classified). */
+  state: SlotState | null;
+  assignedId: string | null;
+  assignedName: string | null;
+  confidence: number;
+  suggestions: ScoredCandidate[];
+  reason: string | null;
+  /** Group roles the slot's options are drawn from (empty = all). */
+  roles: string[];
+}
+
+/** A trade group's status — from the auto-classify + review system. */
+export type TradeStatus = "unclassified" | "toAssign" | "toReview" | "reviewed" | "pushed" | "deleted";
+
+export interface TradeReviewItem {
+  groupId: number;
+  status: TradeStatus;
+  /** Slots holding a value that awaits review. */
+  toReview: number;
+  /** Slots with no value — the classifier wasn't definitive; choose. */
+  toAssign: number;
+  /** A corporate action other than a bonus — parked (docs/corporate-actions.md). */
+  caPending: boolean;
+  slots: ReviewSlot[];
+}
+
+export interface TradeReviewItems {
+  items: TradeReviewItem[];
+  learnedDecisions: number;
+}
+
+/** A human decision on one slot; `labelId` null clears it. */
+export interface SlotDecision {
+  slot: string;
+  labelId: string | null;
+  labelName: string | null;
+  viaChip: boolean;
+}
+
+/** A charge kind's deductible-from-capital-gains default (global). */
+export interface DeductibleDefault {
+  kind: string;
+  label: string;
+  deductible: boolean;
+  /** Differs from the built-in rule (everything but STT deductible). */
+  customised: boolean;
+}
+
+/** A company's standard ledger for a routine field, applied without review. */
+export interface RoutineLedger {
+  field: string;
+  label: string;
+  ledgerId: string | null;
+  ledgerName: string | null;
+  /** Group roles its picker is drawn from (empty = all ledgers). */
+  roles: string[];
+}
+
+export interface TradeClassifyResult {
+  groups: number;
+  autoAssigned: number;
+  undecided: number;
+  conflicts: number;
+}
+
+export interface TradeSourceInfo {
+  importId: number;
+  fileName: string;
+  fileExt: string;
+  available: boolean;
+  size: number;
+}
+
+export interface AdvancedLine {
+  id: number | null;
+  isin: string | null;
+  symbol: string;
+  securityName: string | null;
+  action: "buy" | "sell" | "corporateAction";
+  corporateAction: string | null;
+  quantity: number;
+  /** 1e-4 rupees. */
+  rate: number;
+  /** Paise. */
+  amount: number;
+  exchange: string | null;
+  stockItem: string;
+}
+
+export interface AdvancedCharge {
+  id: number | null;
+  kind: string;
+  name: string;
+  amount: number;
+}
+
+/** "Advanced edit" of values and lines; absent lines/charges are deleted. */
+export interface TradeAdvancedEdit {
+  groupId: number;
+  comment: string;
+  tradeDate: string;
+  investor: string;
+  demat: string | null;
+  contractNo: string | null;
+  netObligation: number | null;
+  lines: AdvancedLine[];
+  charges: AdvancedCharge[];
+}
+
+// --- Corporate actions (BharatStock API) -------------------------------------
+
+export type CaKind = "bonus" | "split" | "rights" | "buyback" | "demerger" | "merger" | "other";
+
+export type CaStatus = "ignored" | "notHeld" | "declined" | "needsInput" | "ready" | "created" | "pushed";
+
+/** Action-level inputs, shared by every holding. Ratios read "ratioNew for
+ *  every ratioOld held" (split/merger: the holding becomes old × new / old). */
+export interface CaActionInputs {
+  ratioNew: number | null;
+  ratioOld: number | null;
+  /** Demerger: cost moving to the demerged company, basis points. */
+  costBps: number | null;
+  /** Demerger / merger: the new company's Tally stock item. */
+  newStockItem: string | null;
+  /** Rights subscription / buyback price, 1e-4 rupees. */
+  rate: number | null;
+}
+
+/** Per-holding inputs. */
+export interface CaHoldingInputs {
+  qty: number | null;
+  rate: number | null;
+  /** Bonus: capital ledger · rights: paid from · buyback: received in. */
+  ledgerGuid: string | null;
+  ledgerName: string | null;
+  newStockItem: string | null;
+}
+
+export interface CaSuggestion {
+  id: string;
+  name: string;
+  reason: string;
+}
+
+export interface CaHoldingRow {
+  id: number;
+  company: string;
+  stockItem: string;
+  godown: string;
+  eligibleQty: number;
+  warning: string | null;
+  participated: boolean | null;
+  inputs: CaHoldingInputs;
+  qty: number | null;
+  missing: string[];
+  groupId: number | null;
+  groupDeleted: boolean;
+  pushed: boolean;
+  ledgerSuggestions: CaSuggestion[];
+  stockItemSuggestions: string[];
+}
+
+export interface CaActionRow {
+  id: number;
+  /** "NSE:RELIANCE" (else "BSE:…") — the security's key. */
+  security: string;
+  /** Current ISIN when known (informational). */
+  isin: string | null;
+  symbol: string | null;
+  companyName: string | null;
+  actionType: string;
+  kind: CaKind;
+  subject: string;
+  exDate: string | null;
+  recordDate: string | null;
+  ratioFrom: number | null;
+  ratioTo: number | null;
+  faceValue: number | null;
+  inputs: CaActionInputs;
+  suggested: CaActionInputs;
+  ignored: boolean;
+  ignoreComment: string | null;
+  status: CaStatus;
+  holdings: CaHoldingRow[];
+  fetchedAt: string;
+  stockItemSuggestions: string[];
+}
+
+export interface CaFetchProgress {
+  stage: "tally" | "api" | "holdings";
+  current: number;
+  total: number;
+  label: string;
+}
+
+export interface CaFetchResult {
+  companies: number;
+  securities: number;
+  fetched: number;
+  newActions: number;
+  updatedActions: number;
+  mappingIssues: number;
+  requests: number;
+  remainingRequests: number;
+  complete: boolean;
+  error: string | null;
+  warnings: string[];
+}
+
+export interface CaApiKeyStatus {
+  id: string;
+  masked: string;
+  usedToday: number;
+  limit: number;
+  exhausted: boolean;
+}
+
+export interface CaOverview {
+  keys: CaApiKeyStatus[];
+  remainingRequests: number;
+  initialFrom: string;
+  lastRun: string | null;
+  mappingIssues: number;
+  needsInput: number;
+  ready: number;
+}
+
+export type CaMappingStatus =
+  | "ok"
+  | "filled"
+  | "missing"
+  | "unlisted"
+  | "duplicate"
+  | "notFound"
+  | "mismatch"
+  | "needsConfirmation"
+  | "error";
+
+/** NSE / BSE tickers suggested for a stock item. */
+export interface TickerSuggestion {
+  nse: string | null;
+  bse: string | null;
+  name: string;
+  isin: string;
+  reason: string;
+}
+
+export interface CaStockMapping {
+  company: string;
+  stockItem: string;
+  /** The Tally ticker fields (or what was just filled into them). */
+  nse: string | null;
+  bse: string | null;
+  security: string | null;
+  status: CaMappingStatus;
+  detail: string | null;
+  apiSymbol: string | null;
+  apiExchange: string | null;
+  apiCompanyName: string | null;
+  isin: string | null;
+  nameScore: number | null;
+  confirmed: boolean;
+  suggestions: TickerSuggestion[];
+  lastExDate: string | null;
+  refetchFrom: string | null;
+}
+
+// --- Stock item creation -------------------------------------------------------
+
+/** The prefilled "create stock item" form. */
+export interface StockItemDraft {
+  name: string;
+  group: string;
+  groups: string[];
+  nse: string | null;
+  bse: string | null;
+  isin: string | null;
+  source: string | null;
+  existing: string | null;
+  warnings: string[];
+}
+
+// --- Group roles (Settings → Tally groups) ----------------------------------
+
+/** One role: the Tally groups (and their subgroups) that play it. Mirrors
+ *  `GroupRoleRow`. An unset role uses its built-in guess (`hasFallback`) or
+ *  filters nothing. */
+export interface GroupRoleRow {
+  key: string;
+  kind: "ledger" | "stock";
+  label: string;
+  hint: string;
+  groups: string[];
+  hasFallback: boolean;
+  /** What the built-in guess picks among the known groups. */
+  guessed: string[];
+}
+
+export interface TallyGroupInfo {
+  name: string;
+  parent: string | null;
+  companies: string[];
+}
+
+export interface GroupRolesView {
+  roles: GroupRoleRow[];
+  ledgerGroups: TallyGroupInfo[];
+  stockGroups: TallyGroupInfo[];
+  warnings: string[];
 }

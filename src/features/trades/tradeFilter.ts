@@ -1,4 +1,4 @@
-// Query language for the Review Trades filter bar — the trade-group analogue of
+// Query language for the Classify Trades filter bar — the trade-group analogue of
 // the Day Book's `filterQuery`. It reuses the Day Book's generic clause type and
 // pure date/period helpers (so a `date`/`period` chip behaves identically) but
 // defines its own accountant-facing vocabulary: bare words like `ready`, `sell`,
@@ -16,12 +16,12 @@ import {
   type Suggestion,
 } from "../classify/filterQuery";
 import {
+  hasPendingCorporateAction,
   isBonus,
   isDemerger,
+  isMerger,
   isRightIssue,
   isSplit,
-  tradeStatus,
-  type TradeStatus,
 } from "./format";
 
 export type { QueryItem, Suggestion } from "../classify/filterQuery";
@@ -34,7 +34,12 @@ export interface TradeFilterContext {
   brokers: string[];
 }
 
-const KNOWN_FIELDS = ["company", "investor", "broker", "status", "kind", "source", "date", "period"];
+/** A group's status (from the auto-classify + review system), for `status:`. */
+export type StatusResolver = (g: TradeGroupRow) => string | undefined;
+
+// `import` (an import/file id) isn't offered in suggestions — Import Trades
+// sets it to open this screen on the files it just imported.
+const KNOWN_FIELDS = ["company", "investor", "broker", "status", "kind", "source", "date", "period", "import"];
 // Fields whose value is matched as a case-insensitive substring (names), vs the
 // enum fields matched exactly.
 const CONTAINS_FIELDS = new Set(["company", "investor", "broker"]);
@@ -47,11 +52,12 @@ interface SmartTerm {
 }
 
 const SMART_TERMS: SmartTerm[] = [
-  // Status / lifecycle.
-  { label: "ready to push", field: "status", value: "ready", keywords: ["ready"] },
-  { label: "needs ledgers", field: "status", value: "needsLedgers", keywords: ["needs ledgers", "needsledgers", "incomplete", "unassigned", "not ready"] },
-  { label: "corporate action — pending", field: "status", value: "pending", keywords: ["pending", "ca pending", "corporate action pending", "blocked", "review"] },
-  { label: "pushed to Tally", field: "status", value: "pushed", keywords: ["pushed", "voucher", "tally", "done", "posted"] },
+  // Status (auto-classify + review system).
+  { label: "to assign", field: "status", value: "toAssign", keywords: ["to assign", "assign", "choose", "missing", "unassigned", "suggestions", "needs attention"] },
+  { label: "to review", field: "status", value: "toReview", keywords: ["to review", "review", "verify", "auto", "unverified", "needs attention"] },
+  { label: "reviewed", field: "status", value: "reviewed", keywords: ["reviewed", "ready", "done", "confirmed"] },
+  { label: "not yet classified", field: "status", value: "unclassified", keywords: ["new", "unclassified", "not classified"] },
+  { label: "pushed to Tally", field: "status", value: "pushed", keywords: ["pushed", "voucher", "tally", "posted"] },
   { label: "deleted", field: "status", value: "deleted", keywords: ["deleted", "removed", "trash"] },
   // Trade kind.
   { label: "buy", field: "kind", value: "buy", keywords: ["buy", "purchase", "bought"] },
@@ -60,10 +66,14 @@ const SMART_TERMS: SmartTerm[] = [
   { label: "demerger", field: "kind", value: "demerger", keywords: ["demerger", "demerge", "de-merge"] },
   { label: "split / consolidation", field: "kind", value: "split", keywords: ["split", "consolidation", "subdivision"] },
   { label: "rights issue", field: "kind", value: "rightIssue", keywords: ["rights", "right issue", "rights issue"] },
+  { label: "merger", field: "kind", value: "merger", keywords: ["merger", "amalgamation", "merged"] },
+  { label: "buyback", field: "kind", value: "buyback", keywords: ["buyback", "buy back", "tender"] },
   { label: "corporate action", field: "kind", value: "corporateAction", keywords: ["corporate action", "corporate", "ca"] },
+  { label: "corporate action — voucher pending", field: "kind", value: "caPending", keywords: ["ca pending", "corporate action pending", "blocked"] },
   // Source.
   { label: "contract note", field: "source", value: "contractNote", keywords: ["contract note", "contract", "contractnote", "note"] },
   { label: "report", field: "source", value: "report", keywords: ["report", "transaction report"] },
+  { label: "corporate actions screen", field: "source", value: "corporateAction", keywords: ["corporate actions screen", "fetched", "api"] },
   // Periods (Indian financial year = 1 Apr – 31 Mar).
   { label: "this financial year", field: "period", value: "thisFY", keywords: ["this financial year", "this fy", "current fy", "cfy", "this year"] },
   { label: "previous financial year", field: "period", value: "prevFY", keywords: ["previous financial year", "prev fy", "last fy", "last financial year", "lfy", "last year"] },
@@ -122,6 +132,7 @@ export function tradeChipLabel(c: Clause): string {
   const not = c.negate ? "not " : "";
   const term = smartTerm(c.field, c.value);
   if (term) return `${not}${term.label}`;
+  if (c.field === "import") return `${not}imported file #${c.value}`;
   if (c.field === "date") {
     if (c.op === "between") {
       const [a, b] = c.value.split("..");
@@ -176,6 +187,7 @@ export function tradeComputeSuggestions(input: string, ctx: TradeFilterContext):
 
     // Explicit fields (power users).
     for (const f of KNOWN_FIELDS) {
+      if (f === "import") continue;
       if (!lead || f.startsWith(lead)) out.push({ display: `${f}:`, apply: `${neg}${f}:`, commit: false });
     }
     return out.slice(0, 40);
@@ -231,8 +243,14 @@ function groupHasKind(g: TradeGroupRow, kind: string): boolean {
       return g.trades.some(isSplit);
     case "rightIssue":
       return g.trades.some(isRightIssue);
+    case "merger":
+      return g.trades.some(isMerger);
+    case "buyback":
+      return g.trades.some((t) => (t.corporateAction ?? "").toUpperCase() === "BUYBACK");
     case "corporateAction":
       return g.trades.some((t) => t.action === "corporateAction");
+    case "caPending":
+      return hasPendingCorporateAction(g);
     default:
       return false;
   }
@@ -244,7 +262,7 @@ function inRange(date: string, start: string, end: string): boolean {
 
 /** Match a single clause against a group (ignores `negate` — the caller
  *  applies the AND-NOT). */
-function matchClause(g: TradeGroupRow, c: Clause): boolean {
+function matchClause(g: TradeGroupRow, c: Clause, statusOf: StatusResolver): boolean {
   switch (c.field) {
     case "company":
       return (g.company ?? "").toLowerCase().includes(c.value.toLowerCase());
@@ -253,11 +271,13 @@ function matchClause(g: TradeGroupRow, c: Clause): boolean {
     case "broker":
       return g.broker.toLowerCase().includes(c.value.toLowerCase());
     case "status":
-      return tradeStatus(g) === (c.value as TradeStatus);
+      return statusOf(g) === c.value;
     case "kind":
       return groupHasKind(g, c.value);
     case "source":
       return g.sourceKind === c.value;
+    case "import":
+      return String(g.importId) === c.value;
     case "date":
       if (c.op === "between") {
         const [a, b] = c.value.split("..");
@@ -298,7 +318,11 @@ export function tradeWantsDeleted(items: QueryItem[]): boolean {
  * groups are hidden unless a `status:deleted` clause asks for them (mirroring
  * the Day Book).
  */
-export function applyTradeFilter(groups: TradeGroupRow[], items: QueryItem[]): TradeGroupRow[] {
+export function applyTradeFilter(
+  groups: TradeGroupRow[],
+  items: QueryItem[],
+  statusOf: StatusResolver
+): TradeGroupRow[] {
   const clauses = items.filter(isClause);
   const texts = items
     .filter((i): i is { text: string } => !isClause(i))
@@ -321,10 +345,10 @@ export function applyTradeFilter(groups: TradeGroupRow[], items: QueryItem[]): T
   return groups.filter((g) => {
     if (g.deleted && !wantDeleted) return false;
     for (const cs of byField.values()) {
-      if (!cs.some((c) => matchClause(g, c))) return false;
+      if (!cs.some((c) => matchClause(g, c, statusOf))) return false;
     }
     for (const c of negatives) {
-      if (matchClause(g, c)) return false;
+      if (matchClause(g, c, statusOf)) return false;
     }
     if (texts.length) {
       const hay = haystack(g);

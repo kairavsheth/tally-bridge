@@ -1,4 +1,4 @@
-import type { TradeGroupPreview, TradeGroupRow, TradeLine } from "../../lib/types";
+import type { TradeGroupRow, TradeLine, TradeReviewItem, TradeStatus } from "../../lib/types";
 
 /** Paise → "1,23,456.78". */
 export function formatRupees(paise: number): string {
@@ -23,35 +23,8 @@ export function actionLabel(t: TradeLine): string {
   return t.action;
 }
 
-export function chargesTotal(g: TradeGroupPreview | TradeGroupRow): number {
+export function chargesTotal(g: TradeGroupRow): number {
   return g.charges.reduce((s, c) => s + c.amount, 0);
-}
-
-/** Whether a trade is an ETF / mutual-fund unit (books under the ETF ledger)
- *  rather than an equity share (Shares ledger). Mirrors the backend: the
- *  ISIN's 3rd char is decisive (E = equity, F = mutual-fund unit / ETF),
- *  falling back to the name naming an ETF/BeES. */
-export function isEtf(t: TradeLine): boolean {
-  const isin = t.isin?.trim();
-  if (isin && isin.length === 12) {
-    const c = isin[2].toUpperCase();
-    if (c === "F") return true;
-    if (c === "E") return false;
-  }
-  const hay = `${t.symbol} ${t.securityName ?? ""}`.toLowerCase();
-  return hay.includes("etf") || hay.includes("bees");
-}
-
-/** Which inventory ledgers a group needs: shares if any equity trade, etf if
- *  any ETF trade. */
-export function neededInventoryLedgers(g: TradeGroupPreview | TradeGroupRow): {
-  shares: boolean;
-  etf: boolean;
-} {
-  return {
-    shares: g.trades.some((t) => !isEtf(t)),
-    etf: g.trades.some((t) => isEtf(t)),
-  };
 }
 
 /** A bonus-share receipt — the one corporate action the app renders (as a
@@ -63,12 +36,6 @@ export function isBonus(t: TradeLine): boolean {
   );
 }
 
-/** A group that is entirely bonus receipts — it renders (needs a capital
- *  ledger), unlike other corporate-action groups which are pending review. */
-export function isBonusGroup(g: TradeGroupPreview | TradeGroupRow): boolean {
-  return g.trades.length > 0 && g.trades.every(isBonus);
-}
-
 /** A de-merge line — renders as the demerger cost-split voucher (needs a parent
  *  stock item + cost %). Label varies ("DE-MERGE", "Demerger", …). */
 export function isDemerger(t: TradeLine): boolean {
@@ -77,22 +44,12 @@ export function isDemerger(t: TradeLine): boolean {
   return norm.startsWith("demerg");
 }
 
-/** A group entirely of de-merge lines. */
-export function isDemergerGroup(g: TradeGroupPreview | TradeGroupRow): boolean {
-  return g.trades.length > 0 && g.trades.every(isDemerger);
-}
-
 /** A stock split / consolidation line — renders as a quantity reallocation
  *  (needs the old:new ratio). */
 export function isSplit(t: TradeLine): boolean {
   if (t.action !== "corporateAction") return false;
   const norm = (t.corporateAction ?? "").replace(/[^a-z0-9]/gi, "").toLowerCase();
   return norm.startsWith("split") || norm.startsWith("consolidat") || norm.startsWith("subdiv");
-}
-
-/** A group entirely of split lines. */
-export function isSplitGroup(g: TradeGroupPreview | TradeGroupRow): boolean {
-  return g.trades.length > 0 && g.trades.every(isSplit);
 }
 
 /** A rights-issue line — renders as an inventory receipt at a user-entered
@@ -104,82 +61,52 @@ export function isRightIssue(t: TradeLine): boolean {
   return norm.startsWith("right");
 }
 
-/** A group entirely of rights-issue lines. */
-export function isRightIssueGroup(g: TradeGroupPreview | TradeGroupRow): boolean {
-  return g.trades.length > 0 && g.trades.every(isRightIssue);
+/** A merger / amalgamation line — renders as the holding replaced by the
+ *  merged-into company's shares (old : new ratio, cost carried). */
+export function isMerger(t: TradeLine): boolean {
+  if (t.action !== "corporateAction") return false;
+  const norm = (t.corporateAction ?? "").replace(/[^a-z0-9]/gi, "").toLowerCase();
+  return norm.startsWith("merg") || norm.startsWith("amalgam");
 }
 
-/** Whether the group has a plain sell line — which produces a separate
- *  capital-gains voucher and so needs the STCG/LTCG/capital ledgers. */
-export function hasSell(g: TradeGroupPreview | TradeGroupRow): boolean {
-  return g.trades.some((t) => t.action === "sell");
+/** A group created by the Corporate Actions screen (its inputs live there). */
+export function isCorporateActionGroup(g: TradeGroupRow): boolean {
+  return g.sourceKind === "corporateAction";
 }
 
-/** Whether the group carries a corporate action still pending its voucher
- *  review (any corporate action the app can't yet render: not bonus, not
- *  de-merge, not split, not rights issue). */
-export function hasPendingCorporateAction(g: TradeGroupPreview | TradeGroupRow): boolean {
-  return g.trades.some(
-    (t) =>
-      t.action === "corporateAction" &&
-      !isBonus(t) &&
-      !isDemerger(t) &&
-      !isSplit(t) &&
-      !isRightIssue(t)
-  );
+/** Whether the group carries a corporate action other than a bonus that came
+ *  from an old transaction report (no input screen any more — never pushable);
+ *  mirrors the backend's `ca_pending`. Corporate-action-module groups render. */
+export function hasPendingCorporateAction(g: TradeGroupRow): boolean {
+  return !isCorporateActionGroup(g) && g.trades.some((t) => t.action === "corporateAction" && !isBonus(t));
 }
 
-/** Everything a group needs before it can become a voucher. Every group needs a
- *  **godown** (it identifies the demat + broker holding the stock) and its
- *  inventory ledger(s). A **bonus** group is a zero-cost receipt (+ capital
- *  ledger); a **demerger** needs its parent stock + cost %; a **split** its
- *  ratio; a **rights issue** its rate + suspense ledger. */
-export function isReady(g: TradeGroupRow): boolean {
-  const need = neededInventoryLedgers(g);
-  const invOk = (!need.shares || !!g.sharesLedgerGuid) && (!need.etf || !!g.etfLedgerGuid);
-  const godownOk = !!g.godown;
-  if (isBonusGroup(g)) {
-    return !!g.company && invOk && godownOk && !!g.capitalLedgerGuid;
-  }
-  if (isDemergerGroup(g)) {
-    return (
-      !!g.company &&
-      !!g.sharesLedgerGuid &&
-      (!need.etf || !!g.etfLedgerGuid) &&
-      godownOk &&
-      !!g.parentStockItem &&
-      g.demergerCostBps != null
-    );
-  }
-  if (isSplitGroup(g)) {
-    return !!g.company && invOk && godownOk && g.splitRatioFrom != null && g.splitRatioTo != null;
-  }
-  if (isRightIssueGroup(g)) {
-    return (
-      !!g.company && invOk && godownOk && !!g.suspenseLedgerGuid && g.rightIssueRate != null
-    );
-  }
-  // A plain sell books a separate capital-gains voucher, needing the investor's
-  // capital ledger plus the short- and long-term capital-gains income ledgers.
-  const cgOk =
-    !hasSell(g) ||
-    (!!g.capitalLedgerGuid && !!g.stcgLedgerGuid && !!g.ltcgLedgerGuid);
-  return (
-    !!g.company &&
-    !!g.brokerLedgerGuid &&
-    invOk &&
-    cgOk &&
-    g.charges.every((c) => !!c.ledgerGuid)
-  );
-}
-
-/** The lifecycle status of a group — the single source of truth behind the
- *  Review status pill and the `status:` filter. */
-export type TradeStatus = "deleted" | "pushed" | "pending" | "ready" | "needsLedgers";
-
-export function tradeStatus(g: TradeGroupRow): TradeStatus {
+/** A group's status comes from the auto-classify + review system (backend
+ *  `trades::classify::group_status`, delivered with `tradeReviewItems`). This
+ *  falls back to the lifecycle facts when a group's review item isn't loaded. */
+export function tradeStatus(g: TradeGroupRow, item?: TradeReviewItem): TradeStatus {
+  if (item) return item.status;
   if (g.deleted) return "deleted";
   if (g.tallyVoucherId) return "pushed";
-  if (hasPendingCorporateAction(g)) return "pending";
-  return isReady(g) ? "ready" : "needsLedgers";
+  return "unclassified";
 }
+
+export const STATUS_LABEL: Record<TradeStatus, string> = {
+  unclassified: "new",
+  toAssign: "to assign",
+  toReview: "to review",
+  reviewed: "reviewed",
+  pushed: "pushed",
+  deleted: "deleted",
+};
+
+export const STATUS_PILL: Record<TradeStatus, string> = {
+  unclassified: "pill pill-new",
+  toAssign: "pill pill-conflict",
+  toReview: "pill pill-dup",
+  reviewed: "pill pill-contra",
+  pushed: "pill pill-new",
+  deleted: "pill pill-dup",
+};
+
+export type { TradeStatus };

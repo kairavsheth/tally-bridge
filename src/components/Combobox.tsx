@@ -41,6 +41,10 @@ export function Combobox(props: {
   disabled?: boolean;
   emptyText?: string;
   autoFocus?: boolean;
+  /** Offer a "create new" row at the end of the list (e.g. "Create stock
+   *  item…"); picking it calls `onCreate` with the text typed so far. */
+  createLabel?: string;
+  onCreate?: (typed: string) => void;
 }) {
   const { options, value, onChange } = props;
   const [open, setOpen] = useState(false);
@@ -122,6 +126,18 @@ export function Combobox(props: {
     setPos(null);
   };
 
+  const canCreate = !!props.onCreate;
+  /** The highlight index of the create row (just past the options). */
+  const createIdx = canCreate ? filtered.length : -1;
+  const lastIdx = filtered.length - (canCreate ? 0 : 1);
+
+  const create = () => {
+    const typed = dirty ? query.trim() : "";
+    close();
+    inputRef.current?.blur();
+    props.onCreate?.(typed);
+  };
+
   const choose = (o: ComboOption) => {
     onChange(o.value);
     close();
@@ -151,7 +167,7 @@ export function Combobox(props: {
     switch (e.key) {
       case "ArrowDown":
         e.preventDefault();
-        setHi((h) => (h < 0 ? 0 : Math.min(filtered.length - 1, h + 1)));
+        setHi((h) => (h < 0 ? 0 : Math.min(lastIdx, h + 1)));
         break;
       case "ArrowUp":
         e.preventDefault();
@@ -160,6 +176,7 @@ export function Combobox(props: {
       case "Enter":
         e.preventDefault();
         if (hi >= 0 && filtered[hi]) choose(filtered[hi]);
+        else if (hi === createIdx) create();
         break;
       case "Escape":
         e.preventDefault();
@@ -208,7 +225,7 @@ export function Combobox(props: {
             ...(pos.top != null ? { top: `${pos.top}px` } : { bottom: `${pos.bottom}px` }),
           }}
         >
-          {filtered.length === 0 && (
+          {filtered.length === 0 && !canCreate && (
             <li class="combobox-empty">{props.emptyText ?? "No matches"}</li>
           )}
           {filtered.map((o, i) => (
@@ -227,6 +244,23 @@ export function Combobox(props: {
               {o.hint && <span class="combobox-hint">{o.hint}</span>}
             </li>
           ))}
+          {canCreate && (
+            <li
+              role="option"
+              aria-selected={false}
+              class={`combobox-option combobox-create${hi === createIdx ? " hi" : ""}`}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                create();
+              }}
+              onMouseEnter={() => setHi(createIdx)}
+            >
+              <span class="combobox-label">
+                ＋ {props.createLabel ?? "Create"}
+                {dirty && query.trim() ? ` “${query.trim()}”` : ""}…
+              </span>
+            </li>
+          )}
         </ul>
       )}
     </div>

@@ -27,6 +27,14 @@ const MIGRATIONS: &[&str] = &[
     include_str!("sql/0017_trade_split.sql"),
     include_str!("sql/0018_trade_right_issue.sql"),
     include_str!("sql/0019_trade_capital_gains.sql"),
+    include_str!("sql/0020_assignment_learner.sql"),
+    include_str!("sql/0021_learn_undo.sql"),
+    include_str!("sql/0022_charge_deductible_by_user.sql"),
+    include_str!("sql/0023_trade_import_rebuild.sql"),
+    include_str!("sql/0024_corporate_actions.sql"),
+    include_str!("sql/0025_trade_dividend_ledger.sql"),
+    include_str!("sql/0026_ca_tickers.sql"),
+    include_str!("sql/0027_group_roles.sql"),
 ];
 
 pub fn apply(conn: &Connection) -> Result<()> {

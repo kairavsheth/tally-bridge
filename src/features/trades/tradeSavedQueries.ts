@@ -1,4 +1,4 @@
-// Recent + starred queries for the Review Trades filter — the trade analogue of
+// Recent + starred queries for the Classify Trades filter — the trade analogue of
 // the Day Book's `savedQueries`. The generic ranking/identity helpers
 // (`queryKey`, `savedSuggestions`, `isStarred`) are shared with the Day Book;
 // only the persistence keys and the chip-label formatting differ (a query is

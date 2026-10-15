@@ -31,11 +31,13 @@ pub async fn push_summary(
     store::push_summary(conn, cutoff)
 }
 
-/// The account group (parent) of a ledger from the cache, if known.
-fn ledger_parent(conn: &rusqlite::Connection, guid: Option<&str>) -> Result<Option<String>> {
+/// Whether a ledger is "money" (cash, or a non-OD bank) per its cached group
+/// roles — the voucher-type input. Unknown ledgers are not money.
+fn ledger_is_money(conn: &rusqlite::Connection, guid: Option<&str>) -> Result<bool> {
     match guid {
-        Some(g) => Ok(cache::ledger_by_guid(conn, g)?.and_then(|l| l.parent)),
-        None => Ok(None),
+        Some(g) => Ok(cache::ledger_by_guid(conn, g)?
+            .is_some_and(|l| crate::group_roles::is_money(l.is_bank, l.is_od, l.is_cash))),
+        None => Ok(false),
     }
 }
 
@@ -76,11 +78,10 @@ pub async fn push_vouchers(
         let entries = store::entries_to_push(conn, Some(cutoff))?;
         let mut pending = Vec::with_capacity(entries.len());
         for e in &entries {
-            // The voucher type depends on both ledgers' account groups.
-            let debit_parent = ledger_parent(conn, e.debit_ledger_guid.as_deref())?;
-            let credit_parent = ledger_parent(conn, e.credit_ledger_guid.as_deref())?;
-            let rendered =
-                vouchers::render_tally_message(e, debit_parent.as_deref(), credit_parent.as_deref())?;
+            // The voucher type depends on both ledgers' group roles.
+            let debit_money = ledger_is_money(conn, e.debit_ledger_guid.as_deref())?;
+            let credit_money = ledger_is_money(conn, e.credit_ledger_guid.as_deref())?;
+            let rendered = vouchers::render_tally_message(e, debit_money, credit_money)?;
             pending.push(Pending {
                 entry_id: e.id,
                 company: e.company.clone(),

@@ -1,4 +1,5 @@
-//! Tally master commands: companies and (bank-filtered) ledgers.
+//! Tally master commands: companies, ledgers, stock items, godowns — each
+//! master tagged with the group roles it plays (see `group_roles`).
 //!
 //! Masters are served from the encrypted-DB cache and refreshed from Tally on
 //! demand or when stale (TTL). If Tally is unreachable the cache is still
@@ -12,6 +13,7 @@ use crate::db::{
     store,
 };
 use crate::error::{Error, Result};
+use crate::group_roles::RoleKind;
 use crate::models::{
     CompanyList, LedgerList, TallyCompany, TallyConnection, TallyLedger, TallyMasterList,
     TallyMasterRef,
@@ -122,7 +124,10 @@ pub async fn fetch_companies(state: State<'_, AppState>, refresh: bool) -> Resul
     }
 }
 
-/// Ledgers for a company. `bank_only` filters to Bank / Bank-OD groups.
+/// Ledgers for a company. `bank_only` filters to the Bank / Bank-OD roles.
+/// Each ledger carries the group roles it plays (Settings → Tally groups);
+/// the account groups are refreshed with the ledgers so a role picked at a
+/// group covers its subgroups.
 #[tauri::command]
 pub async fn fetch_ledgers(
     state: State<'_, AppState>,
@@ -133,10 +138,12 @@ pub async fn fetch_ledgers(
     let cached = read_cached_ledgers(&state, &company, bank_only)?;
     let (cache_vec, fetched_at) = cached.unwrap_or((Vec::new(), None));
     let stale = cache::is_stale(fetched_at, DEFAULT_TTL_SECS);
+    let active_roles = active_roles(&state, RoleKind::Ledger)?;
 
     if !refresh && !cache_vec.is_empty() && !stale {
         return Ok(LedgerList {
             ledgers: cache_vec,
+            active_roles,
             stale: false,
             from_cache: true,
             fetched_at,
@@ -146,14 +153,18 @@ pub async fn fetch_ledgers(
 
     match state.tally.fetch_ledgers(&company).await {
         Ok(fresh) => {
+            // Groups first, so the ledgers are classified against the new tree.
+            // A failed group fetch keeps the old tree (immediate parents still
+            // classify).
+            if let Ok(groups) = state.tally.fetch_account_groups(&company).await {
+                write_cached_groups(&state, &company, RoleKind::Ledger, &groups)?;
+            }
             write_cached_ledgers(&state, &company, &fresh)?;
-            let ledgers = if bank_only {
-                fresh.into_iter().filter(|l| l.is_bank).collect()
-            } else {
-                fresh
-            };
+            // Re-read: roles/flags are derived by the cache.
+            let (ledgers, _) = read_cached_ledgers(&state, &company, bank_only)?.unwrap_or_default();
             Ok(LedgerList {
                 ledgers,
+                active_roles,
                 stale: false,
                 from_cache: false,
                 fetched_at: Some(now()),
@@ -168,6 +179,7 @@ pub async fn fetch_ledgers(
             } else {
                 Ok(LedgerList {
                     ledgers: cache_vec,
+                    active_roles,
                     stale: true,
                     from_cache: true,
                     fetched_at,
@@ -206,6 +218,7 @@ enum MasterKind {
 
 /// The cache-or-fetch dance shared by both master kinds (same policy as
 /// companies/ledgers: fresh cache wins, else fetch, else stale cache + warn).
+/// Stock items come with their stock groups (roles: Shares / ETF).
 async fn fetch_masters(
     state: &State<'_, AppState>,
     company: &str,
@@ -216,10 +229,15 @@ async fn fetch_masters(
     let cached = read_cached_masters(state, company, kind)?;
     let (cache_vec, fetched_at) = cached.unwrap_or((Vec::new(), None));
     let stale = cache::is_stale(fetched_at, DEFAULT_TTL_SECS);
+    let active_roles = match kind {
+        MasterKind::StockItems => active_roles(state, RoleKind::Stock)?,
+        MasterKind::Godowns => Vec::new(),
+    };
 
     if !refresh && !cache_vec.is_empty() && !stale {
         return Ok(TallyMasterList {
             items: cache_vec,
+            active_roles,
             stale: false,
             from_cache: true,
             fetched_at,
@@ -233,9 +251,16 @@ async fn fetch_masters(
     };
     match fresh {
         Ok(fresh) => {
+            if matches!(kind, MasterKind::StockItems) {
+                if let Ok(groups) = state.tally.fetch_stock_groups(company).await {
+                    write_cached_groups(state, company, RoleKind::Stock, &groups)?;
+                }
+            }
             write_cached_masters(state, company, kind, &fresh)?;
+            let (items, _) = read_cached_masters(state, company, kind)?.unwrap_or_default();
             Ok(TallyMasterList {
-                items: fresh,
+                items,
+                active_roles,
                 stale: false,
                 from_cache: false,
                 fetched_at: Some(now()),
@@ -250,6 +275,7 @@ async fn fetch_masters(
             } else {
                 Ok(TallyMasterList {
                     items: cache_vec,
+                    active_roles,
                     stale: true,
                     from_cache: true,
                     fetched_at,
@@ -258,6 +284,28 @@ async fn fetch_masters(
             }
         }
     }
+}
+
+/// The group roles that filter pickers of this kind (configured or guessed).
+fn active_roles(state: &State<'_, AppState>, kind: RoleKind) -> Result<Vec<String>> {
+    let guard = state.db.lock().unwrap();
+    match guard.as_ref() {
+        Some(conn) => Ok(cache::load_group_roles(conn)?.active_roles(kind)),
+        None => Ok(Vec::new()),
+    }
+}
+
+pub(crate) fn write_cached_groups(
+    state: &State<'_, AppState>,
+    company: &str,
+    kind: RoleKind,
+    groups: &[TallyMasterRef],
+) -> Result<()> {
+    let guard = state.db.lock().unwrap();
+    if let Some(conn) = guard.as_ref() {
+        cache::upsert_groups(conn, company, kind, groups)?;
+    }
+    Ok(())
 }
 
 // --- cache access (lock held only briefly, never across an await) ----------

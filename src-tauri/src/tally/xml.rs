@@ -9,7 +9,8 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 
 use crate::error::{Error, Result};
-use crate::models::{LinkGroupKind, TallyCompany, TallyLedger};
+use crate::group_roles;
+use crate::models::{TallyCompany, TallyLedger};
 
 /// XML tag names for the LINKEDCOMPANY/LINKEDLEDGER UDFs added via TDL.
 /// **Not yet verified against the live TDL** — if Tally rejects these (or
@@ -95,7 +96,9 @@ pub fn ledgers_request(company: &str) -> String {
 }
 
 /// Envelope requesting a name-only master collection of a company (stock
-/// items, godowns). Same shape as the ledgers request, NAME + GUID only.
+/// items, godowns, groups). Same shape as the ledgers request: NAME + GUID +
+/// PARENT (the group a stock item / group sits under — what the user's group
+/// roles classify by; see [`group_roles`]).
 /// **Not yet verified against a live Tally** (the ledgers/companies requests
 /// are) — if Tally returns nothing, check the `<TYPE>` object name first.
 fn masters_request(company: &str, id: &str, object_type: &str) -> String {
@@ -119,6 +122,7 @@ fn masters_request(company: &str, id: &str, object_type: &str) -> String {
             <TYPE>{object_type}</TYPE>
             <NATIVEMETHOD>NAME</NATIVEMETHOD>
             <NATIVEMETHOD>GUID</NATIVEMETHOD>
+            <NATIVEMETHOD>PARENT</NATIVEMETHOD>
           </COLLECTION>
         </TDLMESSAGE>
       </TDL>
@@ -135,6 +139,233 @@ pub fn stock_items_request(company: &str) -> String {
 
 pub fn godowns_request(company: &str) -> String {
     masters_request(company, "TB List of Godowns", "Godown")
+}
+
+/// Stock groups of a company (the new-stock-item group picker). **Verified
+/// against a live Tally** (`StockGroup` collection → `<STOCKGROUP NAME=…>`).
+pub fn stock_groups_request(company: &str) -> String {
+    masters_request(company, "TB List of StockGroups", "StockGroup")
+}
+
+/// Account groups of a company with their parent group — the tree a ledger
+/// role picked at a group extends down through (subgroups). Parsed with
+/// `parse_masters(xml, "GROUP")`.
+pub fn account_groups_request(company: &str) -> String {
+    masters_request(company, "TB List of Groups", "Group")
+}
+
+/// CREATE a stock item shaped like the user's existing investment stock items
+/// — **taken from a live Tally export** of every company's Shares / ETF items,
+/// which are all identical apart from the group: `Nos`, batch-wise with a
+/// manufacturing date (the batch name + `MFDON` the FIFO relies on), Avg. Cost
+/// / Avg. Price, GST "Applicable" (`&#4;` is Tally's own marker for the
+/// built-in value, exported that way), goods. Plus the NSE / BSE ticker UDFs
+/// of the Tally Bridge TDL.
+pub fn create_stock_item_envelope(company: &str, name: &str, group: &str, nse: &str, bse: &str) -> String {
+    format!(
+        r#"<ENVELOPE>
+  <HEADER>
+    <TALLYREQUEST>Import Data</TALLYREQUEST>
+  </HEADER>
+  <BODY>
+    <IMPORTDATA>
+      <REQUESTDESC>
+        <REPORTNAME>All Masters</REPORTNAME>
+        <STATICVARIABLES>
+          <SVCURRENTCOMPANY>{company}</SVCURRENTCOMPANY>
+        </STATICVARIABLES>
+      </REQUESTDESC>
+      <REQUESTDATA>
+        <TALLYMESSAGE xmlns:UDF="TallyUDF">
+          <STOCKITEM NAME="{name}" ACTION="Create">
+            <NAME.LIST TYPE="String">
+              <NAME>{name}</NAME>
+            </NAME.LIST>
+            <PARENT>{group}</PARENT>
+            <GSTAPPLICABLE>&#4; Applicable</GSTAPPLICABLE>
+            <GSTTYPEOFSUPPLY>Goods</GSTTYPEOFSUPPLY>
+            <COSTINGMETHOD>Avg. Cost</COSTINGMETHOD>
+            <VALUATIONMETHOD>Avg. Price</VALUATIONMETHOD>
+            <BASEUNITS>Nos</BASEUNITS>
+            <ISCOSTCENTRESON>No</ISCOSTCENTRESON>
+            <ISBATCHWISEON>Yes</ISBATCHWISEON>
+            <ISPERISHABLEON>No</ISPERISHABLEON>
+            <HASMFGDATE>Yes</HASMFGDATE>
+            <IGNORENEGATIVESTOCK>No</IGNORENEGATIVESTOCK>
+            <IGNOREBATCHES>No</IGNOREBATCHES>
+            <IGNOREGODOWNS>No</IGNOREGODOWNS>
+            <DENOMINATOR> 1</DENOMINATOR>
+            {nse}
+            {bse}
+          </STOCKITEM>
+        </TALLYMESSAGE>
+      </REQUESTDATA>
+    </IMPORTDATA>
+  </BODY>
+</ENVELOPE>"#,
+        company = escape(company),
+        name = escape(name),
+        group = escape(group),
+        nse = udf_xml(NSE_UDF, NSE_UDF_INDEX, nse),
+        bse = udf_xml(BSE_UDF, BSE_UDF_INDEX, bse),
+    )
+}
+
+/// The user-defined fields holding a stock item's NSE and BSE tickers, added
+/// by the Tally Bridge TDL (`tdl/TallyBridgeTickers.txt`). Tally exports a UDF
+/// as `<UDF:TBNSE.LIST …><UDF:TBNSE …>RELIANCE</UDF:TBNSE></UDF:TBNSE.LIST>`;
+/// `local_name` drops the `UDF:` prefix, so the parser keys on the bare names.
+pub const NSE_UDF: &str = "TBNSE";
+pub const BSE_UDF: &str = "TBBSE";
+/// Their UDF indexes (must match the TDL) — needed to write them back.
+const NSE_UDF_INDEX: u32 = 28461;
+const BSE_UDF_INDEX: u32 = 28462;
+
+/// A stock item's ticker fields (blank → `None`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StockTickers {
+    pub name: String,
+    pub nse: Option<String>,
+    pub bse: Option<String>,
+}
+
+/// Envelope requesting every stock item of a company with its NSE/BSE ticker
+/// fields. **Not yet verified against a live Tally** — same collection shape as
+/// the verified holdings request, fetching the UDFs as methods the way the
+/// ledger request fetches LINKEDCOMPANY.
+pub fn stock_tickers_request(company: &str) -> String {
+    format!(
+        r#"<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>TB StockItem Tickers</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+        <SVCURRENTCOMPANY>{company}</SVCURRENTCOMPANY>
+      </STATICVARIABLES>
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION NAME="TB StockItem Tickers" ISMODIFY="No">
+            <TYPE>StockItem</TYPE>
+            <NATIVEMETHOD>Name</NATIVEMETHOD>
+            <NATIVEMETHOD>{NSE_UDF}</NATIVEMETHOD>
+            <NATIVEMETHOD>{BSE_UDF}</NATIVEMETHOD>
+          </COLLECTION>
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>"#,
+        company = escape(company)
+    )
+}
+
+/// Parse the stock-item tickers response: every stock item, tickers trimmed
+/// and upper-cased.
+pub fn parse_stock_tickers(xml: &str) -> Result<Vec<StockTickers>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut out = Vec::new();
+    let mut in_item = false;
+    let mut attr_name: Option<String> = None;
+    let mut cur = StockTickers { name: String::new(), nse: None, bse: None };
+    let mut field: Option<String> = None;
+    let mut buf = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Err(e) => return Err(Error::Tally(format!("malformed stock-item tickers XML: {e}"))),
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(e)) => {
+                let t = local_name(e.name().as_ref());
+                if t == "STOCKITEM" {
+                    in_item = true;
+                    attr_name = attr(&e, "NAME");
+                    cur = StockTickers { name: String::new(), nse: None, bse: None };
+                } else if in_item {
+                    field = Some(t);
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if let Some(f) = field.as_deref() {
+                    let val = t.unescape().unwrap_or_default().trim().to_string();
+                    if !val.is_empty() {
+                        match f {
+                            "NAME" if cur.name.is_empty() => cur.name = val,
+                            f if f == NSE_UDF => cur.nse = Some(val.to_ascii_uppercase()),
+                            f if f == BSE_UDF => cur.bse = Some(val.to_ascii_uppercase()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let t = local_name(e.name().as_ref());
+                if t == "STOCKITEM" {
+                    if cur.name.is_empty() {
+                        cur.name = attr_name.take().unwrap_or_default();
+                    }
+                    if !cur.name.is_empty() {
+                        out.push(std::mem::replace(&mut cur, StockTickers { name: String::new(), nse: None, bse: None }));
+                    }
+                    in_item = false;
+                }
+                field = None;
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(out)
+}
+
+/// One UDF value in Tally's import shape (the shape it exports).
+fn udf_xml(tag: &str, index: u32, value: &str) -> String {
+    format!(
+        "<UDF:{tag}.LIST DESC=\"`{tag}`\" ISLIST=\"YES\" TYPE=\"String\" INDEX=\"{index}\"><UDF:{tag} DESC=\"`{tag}`\">{}</UDF:{tag}></UDF:{tag}.LIST>",
+        escape(value)
+    )
+}
+
+/// ALTER a stock item's NSE/BSE ticker fields (blank clears one). **Not yet
+/// verified against a live Tally** — the UDFs are written in the shape Tally
+/// exports them.
+pub fn alter_stock_tickers_envelope(company: &str, stock_item: &str, nse: &str, bse: &str) -> String {
+    format!(
+        r#"<ENVELOPE>
+  <HEADER>
+    <TALLYREQUEST>Import Data</TALLYREQUEST>
+  </HEADER>
+  <BODY>
+    <IMPORTDATA>
+      <REQUESTDESC>
+        <REPORTNAME>All Masters</REPORTNAME>
+        <STATICVARIABLES>
+          <SVCURRENTCOMPANY>{company}</SVCURRENTCOMPANY>
+        </STATICVARIABLES>
+      </REQUESTDESC>
+      <REQUESTDATA>
+        <TALLYMESSAGE xmlns:UDF="TallyUDF">
+          <STOCKITEM NAME="{item}" ACTION="Alter">
+            {nse}
+            {bse}
+          </STOCKITEM>
+        </TALLYMESSAGE>
+      </REQUESTDATA>
+    </IMPORTDATA>
+  </BODY>
+</ENVELOPE>"#,
+        company = escape(company),
+        item = escape(stock_item),
+        nse = udf_xml(NSE_UDF, NSE_UDF_INDEX, nse),
+        bse = udf_xml(BSE_UDF, BSE_UDF_INDEX, bse),
+    )
 }
 
 /// Envelope requesting **every stock item's batch allocations, company-wide,
@@ -310,6 +541,7 @@ pub fn parse_masters(xml: &str, tag: &str) -> Result<Vec<crate::models::TallyMas
     let mut cur_name: Option<String> = None;
     let mut attr_name: Option<String> = None;
     let mut cur_guid: Option<String> = None;
+    let mut cur_parent: Option<String> = None;
     let mut field: Option<String> = None;
     let mut in_object = false;
     let mut buf = Vec::new();
@@ -324,6 +556,7 @@ pub fn parse_masters(xml: &str, tag: &str) -> Result<Vec<crate::models::TallyMas
                     in_object = true;
                     cur_name = None;
                     cur_guid = None;
+                    cur_parent = None;
                     attr_name = attr(&e, "NAME");
                 } else if in_object {
                     field = Some(t);
@@ -335,6 +568,14 @@ pub fn parse_masters(xml: &str, tag: &str) -> Result<Vec<crate::models::TallyMas
                     match f {
                         "NAME" if cur_name.is_none() => cur_name = Some(val),
                         "GUID" => cur_guid = Some(val),
+                        // Tally marks a top-level group's parent "&#4; Primary";
+                        // keep only a real group name.
+                        "PARENT" => {
+                            let p = val.trim_matches(|c: char| c.is_control() || c.is_whitespace());
+                            if !p.is_empty() && !p.eq_ignore_ascii_case("primary") {
+                                cur_parent = Some(p.to_string());
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -344,7 +585,12 @@ pub fn parse_masters(xml: &str, tag: &str) -> Result<Vec<crate::models::TallyMas
                 if t == tag {
                     let name = cur_name.take().or_else(|| attr_name.take()).unwrap_or_default();
                     if !name.is_empty() {
-                        items.push(crate::models::TallyMasterRef { name, guid: cur_guid.take() });
+                        items.push(crate::models::TallyMasterRef {
+                            name,
+                            guid: cur_guid.take(),
+                            parent: cur_parent.take(),
+                            roles: Vec::new(),
+                        });
                     }
                     in_object = false;
                 }
@@ -413,7 +659,8 @@ pub fn parse_companies(xml: &str) -> Result<Vec<TallyCompany>> {
 }
 
 /// Parse a ledgers-collection response. Bank-account number is pulled from
-/// the nested `<BANKDETAILS>`; `is_bank` is decided from the parent group.
+/// the nested `<BANKDETAILS>`; the bank/cash/link flags are provisional (see
+/// [`group_roles`]).
 pub fn parse_ledgers(xml: &str) -> Result<Vec<TallyLedger>> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
@@ -485,19 +732,28 @@ pub fn parse_ledgers(xml: &str) -> Result<Vec<TallyLedger>> {
                     let name = name.take().or_else(|| ledger_name_attr.take());
                     if let (Some(name), Some(guid)) = (name, guid.take()) {
                         let parent = parent.take();
-                        let is_bank = parent.as_deref().is_some_and(is_bank_group);
-                        let is_cash = parent.as_deref().is_some_and(is_cash_group);
-                        let link_group = parent.as_deref().and_then(link_group_kind);
+                        // Provisional (built-in guesses only): the cache
+                        // re-derives these from the user's group roles and the
+                        // company's group tree (`db::cache::reclassify`).
+                        let roles = group_roles::roles_of(
+                            &group_roles::GroupRoles::default(),
+                            &group_roles::GroupTree::default(),
+                            group_roles::RoleKind::Ledger,
+                            parent.as_deref(),
+                        );
+                        let flags = group_roles::ledger_flags(&roles);
                         ledgers.push(TallyLedger {
                             guid,
                             name,
                             parent,
-                            is_bank,
-                            is_cash,
+                            is_bank: flags.is_bank,
+                            is_od: flags.is_od,
+                            is_cash: flags.is_cash,
+                            roles: roles.iter().map(|r| r.to_string()).collect(),
                             bank_account_no: bank_account.take(),
                             opening_balance: opening.take(),
                             closing_balance: closing.take(),
-                            link_group,
+                            link_group: flags.link_group,
                             linked_company: linked_company.take(),
                             linked_ledger: linked_ledger.take(),
                         });
@@ -511,62 +767,6 @@ pub fn parse_ledgers(xml: &str) -> Result<Vec<TallyLedger>> {
         buf.clear();
     }
     Ok(ledgers)
-}
-
-/// True if an account group is a bank or bank-OD group.
-pub fn is_bank_group(parent: &str) -> bool {
-    let p = parent.to_lowercase();
-    p.contains("bank") // "Bank Accounts", "Bank OD A/c", "Bank OCC A/c"
-}
-
-/// True if an account group is a Cash-in-Hand group (Tally's default cash
-/// group). Cash ledgers are own-money, so a bank↔cash movement is a contra,
-/// not a normal external classification.
-pub fn is_cash_group(parent: &str) -> bool {
-    let n = normalize_group(parent);
-    n == "cashinhand" || n == "cash"
-}
-
-/// True if an account group is an overdraft / cash-credit (OD) group. Such
-/// accounts carry a credit balance, and their statements print the opening
-/// balance with the opposite sign to a regular account.
-pub fn is_od_group(parent: &str) -> bool {
-    let p = parent.to_lowercase();
-    p.contains("overdraft")
-        || p.contains("cash credit")
-        || p.contains("occ")
-        || p.contains("od a/c")
-        || p.contains("od account")
-        || p.contains("bank od")
-        || p.contains("o/d")
-}
-
-/// True if an account group is for family/personal intercompany loan
-/// ledgers (parent named, modulo punctuation/case, "Family Loans").
-pub fn is_family_loans_group(parent: &str) -> bool {
-    normalize_group(parent) == "familyloans"
-}
-
-/// True if an account group is for supplementary/add-on card ledgers
-/// (parent named, modulo punctuation/case, "Add-on Cards").
-pub fn is_addon_cards_group(parent: &str) -> bool {
-    let n = normalize_group(parent);
-    n == "addoncards" || n == "addoncard"
-}
-
-/// The intercompany-linkable group a ledger's parent belongs to, if any.
-pub fn link_group_kind(parent: &str) -> Option<LinkGroupKind> {
-    if is_family_loans_group(parent) {
-        Some(LinkGroupKind::FamilyLoan)
-    } else if is_addon_cards_group(parent) {
-        Some(LinkGroupKind::AddonCard)
-    } else {
-        None
-    }
-}
-
-fn normalize_group(s: &str) -> String {
-    s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase()
 }
 
 /// ALTER a ledger's LINKEDCOMPANY/LINKEDLEDGER UDFs (set them, or clear with
@@ -700,16 +900,8 @@ fn attr(e: &quick_xml::events::BytesStart, want: &str) -> Option<String> {
     })
 }
 
-/// A "money" account for voucher-type purposes: Cash-in-Hand, or a Bank
-/// account that is **not** an overdraft. An OD/OCC account carries a credit
-/// (liability) balance and is treated like an external head here — moving funds
-/// against it is a Receipt/Payment/Journal, never a Contra.
-fn is_money_group(parent: Option<&str>) -> bool {
-    parent.is_some_and(|p| is_cash_group(p) || (is_bank_group(p) && !is_od_group(p)))
-}
-
-/// The Tally voucher type for a double entry, from each ledger's account group
-/// (the debit = "To" side, the credit = "From" side):
+/// The Tally voucher type for a double entry, from whether each side is a
+/// *money* ledger (the debit = "To" side, the credit = "From" side):
 ///
 /// | debit  | credit | voucher |
 /// |--------|--------|---------|
@@ -718,10 +910,10 @@ fn is_money_group(parent: Option<&str>) -> bool {
 /// | other  | money  | Payment |
 /// | other  | other  | Journal |
 ///
-/// where *money* = Cash or Bank (not OD). This is the full Cash/Bank/OD/Loan/
-/// External matrix: OD, Family-Loan, Add-on and external heads are all "other".
-pub fn voucher_type(debit_parent: Option<&str>, credit_parent: Option<&str>) -> &'static str {
-    match (is_money_group(debit_parent), is_money_group(credit_parent)) {
+/// where *money* = Cash or Bank (not OD) — see [`group_roles::is_money`]. OD,
+/// Family-Loan, Add-on and external heads are all "other".
+pub fn voucher_type(debit_money: bool, credit_money: bool) -> &'static str {
+    match (debit_money, credit_money) {
         (true, true) => "Contra",
         (true, false) => "Receipt",
         (false, true) => "Payment",
@@ -816,6 +1008,7 @@ pub fn import_vouchers_envelope(company: &str, tally_messages: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::LinkGroupKind;
 
     #[test]
     fn parses_master_collections() {
@@ -836,6 +1029,73 @@ mod tests {
         let g = parse_masters(xml, "GODOWN").unwrap();
         assert_eq!(g.len(), 1);
         assert_eq!(g[0].name, "NJ India Invest Pvt Ltd");
+    }
+
+    #[test]
+    fn parses_live_stock_item_shape_with_company_scoped_guids() {
+        // Verified against a live Tally: the name sits under
+        // LANGUAGENAME.LIST/NAME.LIST/NAME (and the NAME attribute), and every
+        // master GUID is "{company GUID}-{master id}" — so GUIDs never match
+        // across companies (the assignment learner relies on this).
+        let xml = r#"<ENVELOPE><BODY><DATA>
+   <COLLECTION ISMSTDEPTYPE="Yes" MSTDEPTYPE="512">
+    <STOCKITEM NAME="ITC Hotels Ltd." RESERVEDNAME="">
+     <GUID TYPE="String">1f13d647-7005-41f6-ab20-dfd12638ff00-00000111</GUID>
+     <LANGUAGENAME.LIST>
+      <NAME.LIST TYPE="String">
+       <NAME>ITC Hotels Ltd.</NAME>
+      </NAME.LIST>
+      <LANGUAGEID TYPE="Number"> 1033</LANGUAGEID>
+     </LANGUAGENAME.LIST>
+    </STOCKITEM>
+   </COLLECTION></DATA></BODY></ENVELOPE>"#;
+        let items = parse_masters(xml, "STOCKITEM").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "ITC Hotels Ltd.");
+        assert_eq!(items[0].guid.as_deref(), Some("1f13d647-7005-41f6-ab20-dfd12638ff00-00000111"));
+    }
+
+    #[test]
+    fn creates_stock_items_in_the_existing_shape() {
+        let x = create_stock_item_envelope("Navin Hasmukhlal Desai", "Larsen & Toubro Ltd.", "Shares", "LT", "LT");
+        assert!(x.contains(r#"<STOCKITEM NAME="Larsen &amp; Toubro Ltd." ACTION="Create">"#));
+        assert!(x.contains("<PARENT>Shares</PARENT>"));
+        assert!(x.contains("<BASEUNITS>Nos</BASEUNITS>"));
+        assert!(x.contains("<ISBATCHWISEON>Yes</ISBATCHWISEON>") && x.contains("<HASMFGDATE>Yes</HASMFGDATE>"));
+        assert!(x.contains(r#"<UDF:TBNSE DESC="`TBNSE`">LT</UDF:TBNSE>"#));
+        assert!(stock_groups_request("C").contains("<TYPE>StockGroup</TYPE>"));
+    }
+
+    #[test]
+    fn parses_and_writes_stock_item_tickers() {
+        // A UDF comes back namespaced and wrapped in a .LIST; a blank field is
+        // simply absent.
+        let xml = r#"<ENVELOPE><BODY><DATA><COLLECTION>
+ <STOCKITEM NAME="Larsen &amp; Toubro Ltd" RESERVEDNAME="">
+  <NAME>Larsen &amp; Toubro Ltd</NAME>
+  <UDF:TBNSE.LIST DESC="`TBNSE`" ISLIST="YES" TYPE="String" INDEX="28461">
+   <UDF:TBNSE DESC="`TBNSE`"> lt </UDF:TBNSE>
+  </UDF:TBNSE.LIST>
+  <UDF:TBBSE.LIST DESC="`TBBSE`" ISLIST="YES" TYPE="String" INDEX="28462">
+   <UDF:TBBSE DESC="`TBBSE`">LT</UDF:TBBSE>
+  </UDF:TBBSE.LIST>
+ </STOCKITEM>
+ <STOCKITEM NAME="ITC Ltd"><NAME>ITC Ltd</NAME></STOCKITEM>
+</COLLECTION></DATA></BODY></ENVELOPE>"#;
+        let items = parse_stock_tickers(xml).unwrap();
+        assert_eq!(
+            items,
+            vec![
+                StockTickers { name: "Larsen & Toubro Ltd".into(), nse: Some("LT".into()), bse: Some("LT".into()) },
+                StockTickers { name: "ITC Ltd".into(), nse: None, bse: None },
+            ]
+        );
+        let req = stock_tickers_request("A & B");
+        assert!(req.contains("<NATIVEMETHOD>TBNSE</NATIVEMETHOD>") && req.contains("A &amp; B"));
+        let alter = alter_stock_tickers_envelope("Co", "M&M Ltd", "M&M", "");
+        assert!(alter.contains(r#"<STOCKITEM NAME="M&amp;M Ltd" ACTION="Alter">"#));
+        assert!(alter.contains(r#"<UDF:TBNSE DESC="`TBNSE`">M&amp;M</UDF:TBNSE>"#));
+        assert!(alter.contains(r#"INDEX="28462"><UDF:TBBSE DESC="`TBBSE`"></UDF:TBBSE>"#));
     }
 
     #[test]
@@ -965,41 +1225,11 @@ mod tests {
     }
 
     #[test]
-    fn bank_group_detection() {
-        assert!(is_bank_group("Bank Accounts"));
-        assert!(is_bank_group("Bank OD A/c"));
-        assert!(is_bank_group("Bank OCC A/c"));
-        assert!(!is_bank_group("Sundry Debtors"));
-    }
-
-    #[test]
-    fn od_group_detection() {
-        assert!(is_od_group("Bank OD A/c"));
-        assert!(is_od_group("Bank OCC A/c"));
-        assert!(is_od_group("Bank Overdraft"));
-        assert!(!is_od_group("Bank Accounts"));
-        assert!(!is_od_group("Sundry Debtors"));
-    }
-
-    #[test]
     fn amount_parsing_signed_paise() {
         assert_eq!(parse_amount("251.84"), Some(25184));
         assert_eq!(parse_amount("-1,462.16"), Some(-146216));
         assert_eq!(parse_amount("1000"), Some(100000));
         assert_eq!(parse_amount(""), None);
-    }
-
-    #[test]
-    fn link_group_detection() {
-        assert!(is_family_loans_group("Family Loans"));
-        assert!(is_family_loans_group("family-loans"));
-        assert!(is_addon_cards_group("Add-on Cards"));
-        assert!(is_addon_cards_group("Addon Card"));
-        assert!(!is_family_loans_group("Sundry Debtors"));
-        assert!(!is_addon_cards_group("Bank Accounts"));
-        assert_eq!(link_group_kind("Family Loans"), Some(LinkGroupKind::FamilyLoan));
-        assert_eq!(link_group_kind("Add-on Cards"), Some(LinkGroupKind::AddonCard));
-        assert_eq!(link_group_kind("Sales Accounts"), None);
     }
 
     #[test]
@@ -1041,34 +1271,10 @@ mod tests {
 
     #[test]
     fn voucher_type_matrix() {
-        let cash = Some("Cash-in-Hand");
-        let bank = Some("Bank Accounts");
-        let od = Some("Bank OD A/c");
-        let loan = Some("Family Loans");
-        let ext = Some("Indirect Expenses");
-
-        // money <-> money = Contra (cash/bank either side).
-        assert_eq!(voucher_type(cash, bank), "Contra");
-        assert_eq!(voucher_type(bank, cash), "Contra");
-        assert_eq!(voucher_type(bank, bank), "Contra");
-
-        // money debit, other credit = Receipt (funds in).
-        assert_eq!(voucher_type(bank, od), "Receipt");
-        assert_eq!(voucher_type(cash, loan), "Receipt");
-        assert_eq!(voucher_type(bank, ext), "Receipt");
-
-        // other debit, money credit = Payment (funds out).
-        assert_eq!(voucher_type(od, bank), "Payment");
-        assert_eq!(voucher_type(loan, cash), "Payment");
-        assert_eq!(voucher_type(ext, bank), "Payment");
-
-        // neither is money = Journal (incl. anything touching OD on both sides).
-        assert_eq!(voucher_type(od, ext), "Journal");
-        assert_eq!(voucher_type(ext, od), "Journal");
-        assert_eq!(voucher_type(loan, ext), "Journal");
-        assert_eq!(voucher_type(od, loan), "Journal");
-        // Missing parents default to "other".
-        assert_eq!(voucher_type(None, None), "Journal");
+        assert_eq!(voucher_type(true, true), "Contra");
+        assert_eq!(voucher_type(true, false), "Receipt");
+        assert_eq!(voucher_type(false, true), "Payment");
+        assert_eq!(voucher_type(false, false), "Journal");
     }
 
     #[test]

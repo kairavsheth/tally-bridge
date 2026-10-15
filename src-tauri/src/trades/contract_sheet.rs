@@ -117,6 +117,7 @@ fn parse_sheet(sheet: &Sheet, out: &mut ParsedTradeFile) {
     let mut lines: Vec<TradeLine> = Vec::new();
     let mut group_charges: Vec<TradeCharge> = Vec::new();
     let mut net_obligation = None;
+    let mut obligation = None;
 
     for row in rows.iter().skip(header_row + 1) {
         let label = row.first().cloned().unwrap_or_default();
@@ -128,6 +129,10 @@ fn parse_sheet(sheet: &Sheet, out: &mut ParsedTradeFile) {
             if let Some(paise) = row.iter().skip(1).rev().find_map(|c| value::parse_paise(c)) {
                 if charges::is_net_label(&label) {
                     net_obligation = Some(paise);
+                    continue;
+                }
+                if charges::is_obligation_label(&label) {
+                    obligation = Some(paise);
                     continue;
                 }
                 if charges::is_total_label(&label) {
@@ -207,10 +212,10 @@ fn parse_sheet(sheet: &Sheet, out: &mut ParsedTradeFile) {
         demat: ucc,
         trade_date,
         contract_no,
-        source_kind: "contractNote".into(),
         trades: lines,
         charges: group_charges,
         net_obligation,
+        obligation,
     });
 }
 
@@ -308,6 +313,7 @@ mod tests {
         );
         assert_eq!(g.charges.iter().map(|c| c.amount).sum::<i64>(), 1 + 108 + 20 + 3200 + 3 + 200);
         assert_eq!(g.net_obligation, Some(-83_832));
+        assert_eq!(g.obligation, Some(-80_300));
     }
 
     #[test]

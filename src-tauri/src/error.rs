@@ -22,6 +22,10 @@ pub enum Error {
     #[error("Tally rejected the request: {0}")]
     Tally(String),
 
+    /// The corporate-actions market-data API (BharatStock) failed or refused.
+    #[error("market data: {0}")]
+    MarketData(String),
+
     #[error("authentication error: {0}")]
     Auth(String),
 

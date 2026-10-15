@@ -127,19 +127,10 @@ pub fn known_accounts(
 /// for a cash withdrawal/deposit. Usually one; several are possible.
 pub fn cash_ledgers_for_company(conn: &Connection, company: &str) -> Result<Vec<(String, String)>> {
     let mut stmt = conn.prepare(
-        "SELECT guid, name, parent FROM tally_ledgers WHERE company = ?1 ORDER BY name",
+        "SELECT guid, name FROM tally_ledgers WHERE company = ?1 AND is_cash = 1 ORDER BY name",
     )?;
-    let rows = stmt.query_map([company], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (guid, name, parent) = row?;
-        if parent.as_deref().is_some_and(crate::tally::xml::is_cash_group) {
-            out.push((guid, name));
-        }
-    }
-    Ok(out)
+    let rows = stmt.query_map([company], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 /// The company's first Cash-in-Hand ledger, if any — used by the import preview
@@ -1469,16 +1460,13 @@ fn clause_predicate(c: &FilterClause) -> Result<(String, Vec<SqlValue>)> {
 /// the same way the predicate does — by GUID, or by name (contains).
 fn ledger_value_is_bankish(conn: &Connection, value: &str) -> Result<bool> {
     let mut stmt = conn
-        .prepare("SELECT is_bank, parent FROM tally_ledgers WHERE guid = ?1 OR name LIKE ?2")?;
+        .prepare("SELECT is_bank, link_group FROM tally_ledgers WHERE guid = ?1 OR name LIKE ?2")?;
     let rows = stmt.query_map(params![value, format!("%{value}%")], |r| {
         Ok((r.get::<_, i64>(0)? != 0, r.get::<_, Option<String>>(1)?))
     })?;
     for row in rows {
-        let (is_bank, parent) = row?;
-        if is_bank {
-            return Ok(true);
-        }
-        if parent.as_deref().is_some_and(crate::tally::xml::is_addon_cards_group) {
+        let (is_bank, link_group) = row?;
+        if is_bank || link_group.as_deref() == Some(crate::models::LinkGroupKind::AddonCard.as_str()) {
             return Ok(true);
         }
     }
@@ -2574,19 +2562,16 @@ pub fn convert_to_cross_posting(
 /// True if `guid` is a ledger of `company` that is an external head — i.e. not
 /// a bank/bank-OD ledger and not a Family Loans / Add-on Cards ledger.
 fn ledger_is_external(conn: &Connection, guid: &str, company: &str) -> Result<bool> {
-    let row: Option<(bool, Option<String>, Option<String>)> = conn
+    let row: Option<(bool, Option<String>, bool)> = conn
         .query_row(
-            "SELECT is_bank, link_group, parent FROM tally_ledgers WHERE guid = ?1 AND company = ?2",
+            "SELECT is_bank, link_group, is_cash FROM tally_ledgers WHERE guid = ?1 AND company = ?2",
             params![guid, company],
-            |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)),
+            |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)? != 0)),
         )
         .optional()?;
     // External = not bank/bank-OD, not linkable (Family Loans / Add-on Cards),
-    // and not Cash-in-Hand (cash is a contra counterpart, never an external head).
-    Ok(match row {
-        Some((false, None, parent)) => !parent.as_deref().is_some_and(crate::tally::xml::is_cash_group),
-        _ => false,
-    })
+    // and not cash (cash is a contra counterpart, never an external head).
+    Ok(matches!(row, Some((false, None, false))))
 }
 
 /// Undo a cross-posting: reopen the source entry's pair side and delete the
@@ -3220,6 +3205,8 @@ mod tests {
             parent: Some("Bank Accounts".into()),
             is_bank: true,
             is_cash: false,
+            is_od: false,
+            roles: vec![],
             bank_account_no: Some(acct.into()),
             opening_balance: None,
             closing_balance: None,
@@ -3246,6 +3233,8 @@ mod tests {
                 parent: Some("Bank OD A/c".into()),
                 is_bank: true,
                 is_cash: false,
+                is_od: false,
+                roles: vec![],
                 bank_account_no: Some("9988776655443322".into()),
                 opening_balance: None,
                 closing_balance: None,
@@ -3540,6 +3529,8 @@ mod tests {
             parent: Some("Bank OD A/c".into()),
             is_bank: true,
             is_cash: false,
+            is_od: false,
+            roles: vec![],
             bank_account_no: Some("9988776655443322".into()),
             opening_balance: None,
             closing_balance: None,
@@ -3687,6 +3678,8 @@ mod tests {
             parent: Some("Bank Accounts".into()),
             is_bank: true,
             is_cash: false,
+            is_od: false,
+            roles: vec![],
             bank_account_no: Some(acct.into()),
             opening_balance: None,
             closing_balance: None,
@@ -3859,6 +3852,8 @@ mod tests {
                     parent: Some("Bank Accounts".into()),
                     is_bank: true,
                     is_cash: false,
+                    is_od: false,
+                    roles: vec![],
                     bank_account_no: Some("1000000001111".into()),
                     opening_balance: None,
                     closing_balance: None,
@@ -3872,6 +3867,8 @@ mod tests {
                     parent: Some("Cash-in-Hand".into()),
                     is_bank: false,
                     is_cash: true,
+                    is_od: false,
+                    roles: vec![],
                     bank_account_no: None,
                     opening_balance: None,
                     closing_balance: None,
@@ -3892,6 +3889,8 @@ mod tests {
             parent: Some("Cash-in-Hand".into()),
             is_bank: false,
             is_cash: true,
+            is_od: false,
+            roles: vec![],
             bank_account_no: None,
             opening_balance: None,
             closing_balance: None,
@@ -3909,6 +3908,8 @@ mod tests {
                     parent: Some("Bank Accounts".into()),
                     is_bank: true,
                     is_cash: false,
+                    is_od: false,
+                    roles: vec![],
                     bank_account_no: Some("1000000001111".into()),
                     opening_balance: None,
                     closing_balance: None,
@@ -4055,6 +4056,8 @@ mod tests {
                 parent: Some(parent.into()),
                 is_bank,
                 is_cash: false,
+                is_od: false,
+                roles: vec![],
                 bank_account_no: None,
                 opening_balance: None,
                 closing_balance: None,
@@ -4552,7 +4555,9 @@ mod tests {
             name: name.into(),
             parent: Some(parent.into()),
             is_bank,
-            is_cash: crate::tally::xml::is_cash_group(parent),
+            is_cash: crate::group_roles::guess_cash(parent),
+            is_od: false,
+            roles: vec![],
             bank_account_no: is_bank.then(|| "1000000001111".to_string()),
             opening_balance: None,
             closing_balance: None,

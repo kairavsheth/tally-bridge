@@ -1,6 +1,6 @@
 [package]
 name = "tally-bridge"
-version = "0.1.0"
+version = "0.1.3"
 description = "Import bank statement CSVs, classify transactions, and create Tally vouchers via the local XML API"
 edition = "2021"
 rust-version = "1.77"
@@ -34,8 +34,10 @@ pdf-extract = "0.12"
 # Encrypted local storage: SQLCipher + OpenSSL both bundled, no system dependencies.
 rusqlite = { version = "0.32", features = ["bundled-sqlcipher", "bundled-sqlcipher-vendored-openssl", "chrono"] }
 
-# Tally local XML API over HTTP (no TLS needed for localhost).
-reqwest = { version = "0.12", default-features = false }
+# Tally local XML API over HTTP (no TLS needed for localhost), plus the
+# corporate-actions market-data API (BharatStock, HTTPS) — rustls keeps TLS
+# pure Rust (no system OpenSSL), with the bundled webpki roots.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 
 # Async sleep for the launch-and-retry when Tally isn't running; `rt` for
 # `spawn_blocking`, used to shell out to the user's PDF→markdown converter
