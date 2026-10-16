@@ -286,6 +286,7 @@ CREATE TABLE trade_groups (
     net_obligation INTEGER,
     narration TEXT,
     tally_voucher_id TEXT,
+    push_override_comment TEXT,         -- why it was pushed past a holdings-report mismatch
     deleted INTEGER NOT NULL DEFAULT 0,
     deleted_comment TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -466,3 +467,34 @@ CREATE TABLE ca_api_usage (
     exhausted INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (key_id, day)
 );
+
+-- The voucher(s) currently booked in Tally for a pushed group, one row per
+-- REMOTEID. `fingerprint` is the SHA-256 of the GUID-canonical render: a
+-- re-render that differs means the FIFO allocation (or another booked value)
+-- changed and the voucher must be re-booked (ALTERed via its REMOTEID).
+CREATE TABLE trade_booked_vouchers (
+    group_id INTEGER NOT NULL REFERENCES trade_groups(id),
+    remote_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    xml TEXT NOT NULL,
+    booked_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (group_id, remote_id)
+);
+
+-- Holdings reports (broker / depository statements of holdings) the push
+-- matches quantities against, one active report per company + godown.
+CREATE TABLE trade_holding_reports (
+    id INTEGER PRIMARY KEY,
+    company TEXT NOT NULL,                  -- company GUID
+    godown_guid TEXT NOT NULL,
+    godown TEXT NOT NULL,                   -- display label
+    file_name TEXT NOT NULL,
+    file_hash TEXT NOT NULL,
+    as_of TEXT NOT NULL,                    -- the date the holdings are as of
+    report TEXT NOT NULL,                   -- JSON ParsedHoldingReport
+    qty_column INTEGER NOT NULL,
+    mappings TEXT NOT NULL DEFAULT '{}',    -- JSON {rowIndex: {guid, name}} (user-mapped rows)
+    uploaded_at TEXT NOT NULL DEFAULT (datetime('now')),
+    active INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX idx_trade_holding_reports_active ON trade_holding_reports(company, godown_guid, active);

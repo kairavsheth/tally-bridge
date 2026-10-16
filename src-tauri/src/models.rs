@@ -160,21 +160,80 @@ pub struct StockBatchBalance {
     pub value: i64,
 }
 
-/// One row of the trade push's **Stock Summary** tab: the projected holding of
-/// a stock item in a godown after this app's pending trades are pushed.
+/// One row of the trade push's **Stock Summary** tab: a stock item's holding
+/// in a godown — Tally's current quantity, the FIFO replay's projection at the
+/// holdings report's date, and the report's quantity it must match.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HoldingRow {
     pub stock_item: String,
+    pub stock_item_guid: Option<String>,
     pub godown: String,
-    /// Closing qty per Tally's batch report.
+    pub godown_guid: Option<String>,
+    /// Quantity in Tally now (live batch snapshot).
     pub tally_qty: i64,
-    /// Sum of pending buy quantities for this item/godown.
-    pub net_buy: i64,
-    /// Sum of pending sell quantities.
-    pub net_sell: i64,
-    /// `tally_qty + net_buy − net_sell` — compared against the broker holding.
+    /// Net movement of the still-pending groups up to `as_of`.
+    pub pending_qty: i64,
+    /// Replayed holding at the close of `as_of` (every voucher, pushed and
+    /// pending, over the snapshot) — what Tally will hold once pushed.
     pub projected: i64,
+    /// The holdings report's quantity (None = no report for the godown, or
+    /// the stock isn't in it).
+    pub report_qty: Option<i64>,
+    /// The report's date (None = no report for the godown).
+    pub as_of: Option<NaiveDate>,
+    /// matched | mismatch | noReport
+    pub status: String,
+    /// The override comment the user gave for this row (echoed back).
+    pub override_comment: Option<String>,
+    /// The instrument class deciding the holding period (`trades::holding_period`).
+    pub instrument_class: String,
+    pub class_overridden: bool,
+}
+
+/// A user's override of a holdings mismatch for one (godown, stock item):
+/// the groups touching it may push; the comment is stored on each of them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HoldingOverride {
+    /// Company GUID.
+    pub company: String,
+    pub godown: String,
+    pub stock_item: String,
+    pub comment: String,
+}
+
+/// One row of an uploaded holdings report, with the stock item it maps to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HoldingsReportRow {
+    pub index: usize,
+    pub isin: Option<String>,
+    pub symbol: Option<String>,
+    pub name: Option<String>,
+    pub qty: i64,
+    pub stock_item_guid: Option<String>,
+    pub stock_item: Option<String>,
+    /// isin | ticker | name | user — how the row was mapped (None = unmapped).
+    pub mapped_by: Option<String>,
+}
+
+/// An uploaded holdings report (one active per company + godown).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HoldingsReportInfo {
+    pub id: i64,
+    pub company: String,
+    pub godown_guid: String,
+    pub godown: String,
+    pub file_name: String,
+    pub as_of: NaiveDate,
+    pub uploaded_at: String,
+    pub headers: Vec<String>,
+    /// Quantity-like columns the user can switch to.
+    pub qty_columns: Vec<usize>,
+    pub qty_column: usize,
+    pub rows: Vec<HoldingsReportRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1117,6 +1176,10 @@ pub struct TradeGroupRow {
     pub net_obligation: Option<i64>,
     pub narration: Option<String>,
     pub tally_voucher_id: Option<String>,
+    /// Why the group was pushed past a holdings-report mismatch (set by the
+    /// push; displayed wherever the group is).
+    #[serde(default)]
+    pub push_override_comment: Option<String>,
     pub deleted: bool,
     pub deleted_comment: Option<String>,
     pub file_name: String,
@@ -1667,7 +1730,7 @@ pub struct VoucherLine {
 }
 
 /// A trade group rendered for preview (or flagged blocked with the reason).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TradeVoucherPreview {
     pub group_id: i64,
@@ -1682,6 +1745,25 @@ pub struct TradeVoucherPreview {
     /// alongside its trade voucher (shown as its own card on the push screen).
     #[serde(default)]
     pub capital_gains: bool,
+    /// An already-pushed voucher whose replayed allocation changed: the push
+    /// re-books (ALTERs) it.
+    #[serde(default)]
+    pub rebook: bool,
+    /// The holdings it moves all match the report (or are overridden).
+    #[serde(default)]
+    pub verified: bool,
+    /// Why not verified (the mismatching holdings).
+    #[serde(default)]
+    pub verify_reason: Option<String>,
+    /// Overrides applied to it in this push ("SBIN in NJ: reason").
+    #[serde(default)]
+    pub overrides: Vec<String>,
+    /// The override comment stored when it was pushed earlier.
+    #[serde(default)]
+    pub push_override_comment: Option<String>,
+    /// Included in the next push.
+    #[serde(default)]
+    pub will_push: bool,
 }
 
 /// One company's trade-push readiness: its projected holdings (Stock Summary
@@ -1690,15 +1772,27 @@ pub struct TradeVoucherPreview {
 #[serde(rename_all = "camelCase")]
 pub struct TradeCompanyPush {
     pub company: String,
+    /// The replay start: Tally's batch snapshot is taken as of this date and
+    /// every group dated on/after it (pushed ones too) is replayed FIFO.
+    pub replay_from: NaiveDate,
     pub holdings: Vec<HoldingRow>,
+    /// Godowns the replayed groups book into (the ones needing a report).
+    pub godowns: Vec<TallyMasterRef>,
+    pub reports: Vec<HoldingsReportInfo>,
     pub vouchers: Vec<TradeVoucherPreview>,
+    /// Pending groups the next push creates.
     pub ready_groups: i64,
+    /// Pushed groups the next push re-books.
+    pub rebook_groups: i64,
+    /// Pending groups that can't render (missing inputs, short stock …).
     pub blocked_groups: i64,
+    /// Renderable pending groups held back by an unmatched holding.
+    pub unverified_groups: i64,
     pub blockers: Vec<String>,
-    /// Tally holdings could not be fetched (offline); FIFO/projection is
-    /// computed from an empty baseline, so sells will look short.
+    /// Replay consistency notes (Tally stock movements Tally Bridge didn't make).
+    pub warnings: Vec<String>,
+    /// Tally holdings could not be fetched (offline): nothing can push.
     pub holdings_unavailable: bool,
-    /// At least one ready group and nothing that must block the whole company.
     pub ready_to_push: bool,
 }
 
@@ -1716,6 +1810,9 @@ pub struct TradePushSummary {
 #[serde(rename_all = "camelCase")]
 pub struct TradeVoucherResult {
     pub group_id: i64,
+    /// A re-booking (ALTER) of an already-pushed group.
+    #[serde(default)]
+    pub rebook: bool,
     pub ok: bool,
     pub tally_response: Option<String>,
     pub error: Option<String>,

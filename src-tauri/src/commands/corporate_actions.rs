@@ -235,9 +235,9 @@ pub async fn fetch_corporate_actions(app: AppHandle, state: State<'_, AppState>)
         let fetched = async {
             let live = state.tally.live_masters(company, MasterSet::ALL).await?;
             let tickers = state.tally.fetch_stock_tickers(company).await?;
-            let first = state.tally.fetch_stock_holdings_live(&live.company, first_d).await?;
-            let then = state.tally.fetch_stock_holdings_live(&live.company, then_d).await?;
-            let now = state.tally.fetch_stock_holdings_live(&live.company, now_d).await?;
+            let first = state.tally.fetch_stock_holdings_live(&live, first_d).await?;
+            let then = state.tally.fetch_stock_holdings_live(&live, then_d).await?;
+            let now = state.tally.fetch_stock_holdings_live(&live, now_d).await?;
             Ok::<_, Error>((live, tickers, first, then, now))
         }
         .await;
@@ -589,7 +589,7 @@ pub async fn fetch_corporate_actions(app: AppHandle, state: State<'_, AppState>)
                 let Some(live) = lives.get(company) else { continue };
                 let key = (company.clone(), d);
                 if !snaps.contains_key(&key) {
-                    match state.tally.fetch_stock_holdings_live(&live.company, d).await {
+                    match state.tally.fetch_stock_holdings_live(live, d).await {
                         Ok(rows) => {
                             snaps.insert(key.clone(), rows);
                         }

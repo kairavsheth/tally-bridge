@@ -6,8 +6,11 @@
 //! (buys debit / sells credit, one `INVENTORYALLOCATIONS.LIST` per line), and
 //! every charge debits its own expense ledger. Each inventory line carries a
 //! `BATCHALLOCATIONS.LIST`: a **buy** creates a new batch `"{YYYYMMDD} Pur"`
-//! (trade date), a **sell** draws from existing batches **FIFO** (the plan is
-//! computed live from Tally by `trades::holdings`, never persisted).
+//! (trade date; `"{YYYYMMDD}a Pur"`, `"…b Pur"` … when the stock receives lots
+//! at several costs that day in that godown), a **sell** draws from existing
+//! batches **FIFO** — every batch name, draw and corporate-action lot comes
+//! from the company's replay (`trades::holdings::FifoPlan`), recomputed live
+//! from Tally on every load, never persisted.
 //!
 //! Sign convention in Tally's XML: positive = credit, negative = debit
 //! (`ISDEEMEDPOSITIVE` = Yes on debits). The voucher balances by construction:
@@ -27,7 +30,8 @@ use crate::models::{
     BatchAlloc, InventoryPreview, StockBatchBalance, TradeGroupRow, TradeVoucherPreview, VoucherLine,
 };
 use crate::tally::xml::escape;
-use crate::trades::holdings::FifoPlan;
+use crate::trades::holding_period;
+use crate::trades::holdings::{acquisition_date, FifoPlan};
 
 /// A batch line inside an inventory allocation.
 struct Batch {
@@ -165,7 +169,10 @@ fn build_entries(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Vec<Entry>> {
                     addl_amount: -addl,
                     addl_details: details,
                     batches: vec![Batch {
-                        name: batch_name.clone(),
+                        name: fifo
+                            .receipt_batch(group.id, t.id)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| batch_name.clone()),
                         mfdon: Some(group.trade_date),
                         godown: godown.to_string(),
                         rate: t.rate,
@@ -297,28 +304,25 @@ fn is_bonus_group(group: &TradeGroupRow) -> bool {
             .all(|t| crate::trades::is_bonus_line(&t.action, t.corporate_action.as_deref()))
 }
 
-/// Render the `<TALLYMESSAGE>` block for one trade group. `fifo` covers the
-/// sell allocations; `tally` (the live batch holdings) is the source a demerger
-/// splits the parent's lots from.
-pub fn render_trade_message(
-    group: &TradeGroupRow,
-    fifo: &FifoPlan,
-    tally: &[StockBatchBalance],
-) -> Result<String> {
+/// Render the `<TALLYMESSAGE>` block for one trade group. `fifo` is the
+/// company's replay: sell allocations, receipt batch names, and the lots a
+/// demerger / split / merger acts on.
+pub fn render_trade_message(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<String> {
+    let lots = fifo.ca_lots(group.id);
     if is_bonus_group(group) {
-        return render_bonus_message(group);
+        return render_bonus_message(group, fifo);
     }
     if is_demerger_group(group) {
-        return render_demerger_message(group, tally);
+        return render_demerger_message(group, lots);
     }
     if is_split_group(group) {
-        return Ok(render_reallocation(group.id, &build_split(group, tally)?));
+        return Ok(render_reallocation(group.id, &build_split(group, lots)?));
     }
     if is_merger_group(group) {
-        return Ok(render_reallocation(group.id, &build_merger(group, tally)?));
+        return Ok(render_reallocation(group.id, &build_merger(group, lots)?));
     }
     if is_right_issue_group(group) || is_ipo_group(group) {
-        return render_right_issue_message(group);
+        return render_right_issue_message(group, fifo);
     }
     if is_buyback_group(group) {
         let entries = build_buyback(group, fifo)?;
@@ -352,11 +356,8 @@ pub fn render_trade_message(
 
 /// Build the structured preview for one group: its ledger lines when ready, or
 /// `blocked` + the reason when it can't be pushed.
-pub fn preview(
-    group: &TradeGroupRow,
-    fifo: &FifoPlan,
-    tally: &[StockBatchBalance],
-) -> TradeVoucherPreview {
+pub fn preview(group: &TradeGroupRow, fifo: &FifoPlan) -> TradeVoucherPreview {
+    let tally = fifo.ca_lots(group.id);
     let base = TradeVoucherPreview {
         group_id: group.id,
         date: group.trade_date,
@@ -367,9 +368,10 @@ pub fn preview(
         block_reason: None,
         lines: Vec::new(),
         capital_gains: false,
+        ..Default::default()
     };
     if is_bonus_group(group) {
-        return match build_bonus(group) {
+        return match build_bonus(group, fifo) {
             Ok(b) => TradeVoucherPreview { lines: bonus_lines(&b), ..base },
             Err(e) => TradeVoucherPreview { blocked: true, block_reason: Some(e.to_string()), ..base },
         };
@@ -399,7 +401,7 @@ pub fn preview(
         };
     }
     if is_right_issue_group(group) || is_ipo_group(group) {
-        return match build_right_issue(group) {
+        return match build_right_issue(group, fifo) {
             Ok(entries) => TradeVoucherPreview { lines: entries.iter().map(entry_to_line).collect(), ..base },
             Err(e) => TradeVoucherPreview { blocked: true, block_reason: Some(e.to_string()), ..base },
         };
@@ -448,11 +450,14 @@ struct Bonus {
     qty: i64,
     godown: String,
     capital_ledger: String,
+    /// `"{YYYYMMDD} Bonus"`, date-suffixed when several bonus lots of the
+    /// stock land in the godown that day.
+    batch: String,
 }
 
 /// Validate a bonus group and gather its render inputs, or return the reason it
 /// can't be pushed (surfaced as the group's block reason).
-fn build_bonus(group: &TradeGroupRow) -> Result<Bonus> {
+fn build_bonus(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Bonus> {
     let qty: i64 = group.trades.iter().map(|t| t.quantity).sum();
     if qty <= 0 {
         return Err(Error::InvalidInput("bonus group has no quantity".into()));
@@ -477,12 +482,16 @@ fn build_bonus(group: &TradeGroupRow) -> Result<Bonus> {
     let capital_ledger = non_blank(group.capital_ledger_name.as_deref())
         .ok_or_else(|| Error::InvalidInput("assign the capital ledger before pushing".into()))?
         .to_string();
-    Ok(Bonus { date: group.trade_date, inv_ledger, stock_item, qty, godown, capital_ledger })
+    let batch = fifo
+        .receipt_batch(group.id, t0.id)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{} Bonus", group.trade_date.format("%Y%m%d")));
+    Ok(Bonus { date: group.trade_date, inv_ledger, stock_item, qty, godown, capital_ledger, batch })
 }
 
 /// Render a bonus group as its zero-cost stock-receipt Journal voucher.
-fn render_bonus_message(group: &TradeGroupRow) -> Result<String> {
-    let b = build_bonus(group)?;
+fn render_bonus_message(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<String> {
+    let b = build_bonus(group, fifo)?;
     let narration = narration_of(group);
     let remote_id = format!("TALLYBRIDGE-TRADE-{}", group.id);
     let ymd = b.date.format("%Y%m%d");
@@ -517,7 +526,7 @@ fn render_bonus_message(group: &TradeGroupRow) -> Result<String> {
     xml.push_str("  <BATCHALLOCATIONS.LIST>\n");
     xml.push_str(&format!("   <MFDON>{ymd}</MFDON>\n"));
     xml.push_str(&format!("   <GODOWNNAME>{}</GODOWNNAME>\n", escape(&b.godown)));
-    xml.push_str(&format!("   <BATCHNAME>{ymd} Bonus</BATCHNAME>\n"));
+    xml.push_str(&format!("   <BATCHNAME>{}</BATCHNAME>\n", escape(&b.batch)));
     xml.push_str(&format!("   <ACTUALQTY> {} Nos</ACTUALQTY>\n", b.qty));
     xml.push_str(&format!("   <BILLEDQTY> {} Nos</BILLEDQTY>\n", b.qty));
     xml.push_str("  </BATCHALLOCATIONS.LIST>\n");
@@ -541,7 +550,7 @@ fn bonus_lines(b: &Bonus) -> Vec<VoucherLine> {
         qty: b.qty,
         rate: 0,
         batches: vec![BatchAlloc {
-            batch: format!("{} Bonus", b.date.format("%Y%m%d")),
+            batch: b.batch.clone(),
             mfdon: Some(b.date),
             godown: b.godown.clone(),
             qty: b.qty,
@@ -620,7 +629,8 @@ fn apply_bps(cost: i64, bps: i64) -> i64 {
     (cost * bps + 5000) / 10_000
 }
 
-/// Validate a demerger group against the live Tally lots and build its split.
+/// Validate a demerger group and build its split over `tally` — the parent's
+/// lots the replay hands it (`FifoPlan::ca_lots`).
 fn build_demerger(group: &TradeGroupRow, tally: &[StockBatchBalance]) -> Result<Demerger> {
     let parent_item = non_blank(group.parent_stock_item.as_deref()).ok_or_else(|| {
         Error::InvalidInput("assign the parent stock item (the security being demerged) before pushing".into())
@@ -650,16 +660,13 @@ fn build_demerger(group: &TradeGroupRow, tally: &[StockBatchBalance]) -> Result<
     let demerged_ledger =
         inventory_ledger(group, head.isin.as_deref(), &head.symbol, head.security_name.as_deref())?;
 
-    // The parent's current Tally lots in this godown (demat), name match
-    // ignoring case/spacing — a demerger only affects the demat it's reported for.
-    let want = norm_item(parent_item);
-    let lots: Vec<&StockBatchBalance> = tally
-        .iter()
-        .filter(|b| norm_item(&b.stock_item) == want && b.qty > 0 && b.godown.as_deref() == Some(godown))
-        .collect();
+    // The parent's lots held in this godown (demat) on the demerger date, as
+    // the company's FIFO replay consumes them — a demerger only affects the
+    // demat it's reported for.
+    let lots: Vec<&StockBatchBalance> = tally.iter().filter(|b| b.qty > 0).collect();
     if lots.is_empty() {
         return Err(Error::InvalidInput(format!(
-            "no Tally lots found for the parent stock \"{parent_item}\" in godown \"{godown}\" — check the stock item, godown, and that Tally is reachable"
+            "no lots of the parent stock \"{parent_item}\" are held in godown \"{godown}\" on the demerger date — check the stock item, godown, and that Tally is reachable"
         )));
     }
     // A wholly zero-cost parent (e.g. bonus shares) is fine: it demerges into
@@ -743,10 +750,6 @@ fn inventory_ledger<'a>(
         non_blank(group.shares_ledger_name.as_deref())
             .ok_or_else(|| Error::InvalidInput("assign the Shares ledger before pushing".into()))
     }
-}
-
-fn norm_item(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
 /// Render a demerger group's Journal voucher (cost reallocation across batches).
@@ -926,14 +929,11 @@ fn build_split(group: &TradeGroupRow, tally: &[StockBatchBalance]) -> Result<Dem
     let godown = non_blank(group.godown.as_deref())
         .ok_or_else(|| Error::InvalidInput("assign the godown (demat) before pushing".into()))?;
 
-    let want = norm_item(item);
-    let lots: Vec<&StockBatchBalance> = tally
-        .iter()
-        .filter(|b| norm_item(&b.stock_item) == want && b.qty > 0 && b.godown.as_deref() == Some(godown))
-        .collect();
+    // The lots held in this godown on the split date, as the replay consumes them.
+    let lots: Vec<&StockBatchBalance> = tally.iter().filter(|b| b.qty > 0).collect();
     if lots.is_empty() {
         return Err(Error::InvalidInput(format!(
-            "no Tally lots found for \"{item}\" in godown \"{godown}\" — check the stock item, godown, and that Tally is reachable"
+            "no lots of \"{item}\" are held in godown \"{godown}\" on the split date — check the stock item, godown, and that Tally is reachable"
         )));
     }
     // A wholly zero-cost holding (bonus shares) is fine: it re-scales into
@@ -1030,14 +1030,11 @@ fn build_merger(group: &TradeGroupRow, tally: &[StockBatchBalance]) -> Result<De
     let old_ledger = inventory_ledger(group, None, old_item, None)?;
     let new_ledger = inventory_ledger(group, head.isin.as_deref(), &head.symbol, head.security_name.as_deref())?;
 
-    let want = norm_item(old_item);
-    let lots: Vec<&StockBatchBalance> = tally
-        .iter()
-        .filter(|b| norm_item(&b.stock_item) == want && b.qty > 0 && b.godown.as_deref() == Some(godown))
-        .collect();
+    // The merging company's lots held in this godown on the merger date.
+    let lots: Vec<&StockBatchBalance> = tally.iter().filter(|b| b.qty > 0).collect();
     if lots.is_empty() {
         return Err(Error::InvalidInput(format!(
-            "no Tally lots found for \"{old_item}\" in godown \"{godown}\" — check the stock item, godown, and that Tally is reachable"
+            "no lots of \"{old_item}\" are held in godown \"{godown}\" on the merger date — check the stock item, godown, and that Tally is reachable"
         )));
     }
     let total_old: i64 = lots.iter().map(|l| l.qty).sum();
@@ -1125,7 +1122,7 @@ fn is_ipo_group(group: &TradeGroupRow) -> bool {
 /// rate, balanced by the suspense / paid-from ledger credited. The report's
 /// printed rate is the *market* rate, not the subscription cost, so the rate
 /// is a required input (`right_issue_rate`, 1e-4 rupees).
-fn build_right_issue(group: &TradeGroupRow) -> Result<Vec<Entry>> {
+fn build_right_issue(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Vec<Entry>> {
     let ipo = is_ipo_group(group);
     let what = if ipo { "IPO allotment" } else { "rights issue" };
     let qty: i64 = group.trades.iter().map(|t| t.quantity).sum();
@@ -1159,7 +1156,9 @@ fn build_right_issue(group: &TradeGroupRow) -> Result<Vec<Entry>> {
         .to_string();
 
     let amount = value_paise(qty, rate);
-    let batch = format!("{} {}", group.trade_date.format("%Y%m%d"), if ipo { "IPO" } else { "Right Issue" });
+    let batch = fifo.receipt_batch(group.id, t0.id).map(str::to_string).unwrap_or_else(|| {
+        format!("{} {}", group.trade_date.format("%Y%m%d"), if ipo { "IPO" } else { "Right Issue" })
+    });
     Ok(vec![
         Entry {
             ledger: inv_ledger,
@@ -1188,8 +1187,8 @@ fn build_right_issue(group: &TradeGroupRow) -> Result<Vec<Entry>> {
 
 /// Render a rights-issue / IPO group's Journal voucher (shares Dr, suspense /
 /// paid-from Cr).
-fn render_right_issue_message(group: &TradeGroupRow) -> Result<String> {
-    let entries = build_right_issue(group)?;
+fn render_right_issue_message(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<String> {
+    let entries = build_right_issue(group, fifo)?;
     let narration = narration_of(group);
     let remote_id = format!("TALLYBRIDGE-TRADE-{}", group.id);
 
@@ -1228,7 +1227,8 @@ fn is_buyback_group(group: &TradeGroupRow) -> bool {
 ///   income ledger — the consideration (qty × buyback price);
 /// - Cr the Shares/ETF ledger with the shares going out **at cost** (FIFO
 ///   batches, each at its stored cost), Dr the STCG / LTCG ledger with that
-///   cost as the loss, per batch by holding period (> 365 days = long-term).
+///   cost as the loss, per batch by holding period (long-term when held more
+///   than the instrument class's months — `trades::holding_period`).
 ///
 /// Balances by construction (proceeds both sides, cost both sides).
 fn build_buyback(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Vec<Entry>> {
@@ -1257,16 +1257,17 @@ fn build_buyback(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Vec<Entry>> {
     for t in &group.trades {
         proceeds += value_paise(t.quantity, t.rate);
         let ledger = inventory_ledger(group, t.isin.as_deref(), &t.symbol, t.security_name.as_deref())?;
+        let class = fifo.instrument_class(&t.stock_item, t.isin.as_deref(), &t.symbol, t.security_name.as_deref());
         let mut batches = Vec::new();
         let mut cost = 0i64;
         for d in fifo.line_draws(group.id, t.id) {
-            let acq = batch_acquired(&d.batch, d.mfdon).ok_or_else(|| {
+            let acq = acquisition_date(&d.batch, d.mfdon).ok_or_else(|| {
                 Error::InvalidInput(format!(
                     "batch \"{}\" carries no acquisition date — can't classify the loss as long- or short-term",
                     d.batch
                 ))
             })?;
-            if (group.trade_date - acq).num_days() > 365 {
+            if holding_period::is_long_term(class, acq, group.trade_date) {
                 ltcg += d.cost;
             } else {
                 stcg += d.cost;
@@ -1347,17 +1348,6 @@ fn render_journal(group: &TradeGroupRow, entries: &[Entry], party: Option<&str>)
 
 // --- Capital-gains voucher --------------------------------------------------
 
-/// Acquisition date for a consumed batch: the `YYYYMMDD` prefix of the batch
-/// name (our buy/split/demerger batches carry the *original* acquisition date
-/// there, so a demerged/split lot keeps its true holding period), falling back
-/// to the batch's `MFDON`.
-fn batch_acquired(batch: &str, mfdon: Option<NaiveDate>) -> Option<NaiveDate> {
-    batch
-        .get(..8)
-        .and_then(|s| NaiveDate::parse_from_str(s, "%Y%m%d").ok())
-        .or(mfdon)
-}
-
 /// The narration for a group's capital-gains voucher.
 fn cg_narration(group: &TradeGroupRow) -> String {
     match &group.contract_no {
@@ -1371,8 +1361,9 @@ fn cg_narration(group: &TradeGroupRow) -> String {
 /// group). Errs (blocking the whole group) when it can't be rendered.
 ///
 /// Per consumed batch: gain = sale value − stored cost − deductible charges
-/// (apportioned by quantity). Classified LTCG (held > 365 days) or STCG by the
-/// batch's acquisition date vs the trade date. The Shares/ETF ledger is debited
+/// (apportioned by quantity). Classified LTCG or STCG by the batch's
+/// acquisition date vs the trade date under the instrument class's
+/// calendar-month rule (`trades::holding_period::is_long_term`). The Shares/ETF ledger is debited
 /// for the gain-over-cost, the ledger to capitalise deductible expenses (the
 /// intermediate ledger in `capital_ledger_*`) credited for the deductible
 /// charges, and the STCG/LTCG income ledgers credited for the gains — balancing
@@ -1407,6 +1398,7 @@ fn build_capital_gains(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Option<
         let ledger =
             inventory_ledger(group, t.isin.as_deref(), &t.symbol, t.security_name.as_deref())?;
         let draws = fifo.line_draws(group.id, t.id);
+        let class = fifo.instrument_class(&t.stock_item, t.isin.as_deref(), &t.symbol, t.security_name.as_deref());
         // The line's deductible charges, apportioned across its draws by qty.
         let line_ded = split.line_deductible_total(group, t.id);
         let weights: Vec<i64> = draws.iter().map(|d| d.qty).collect();
@@ -1415,13 +1407,13 @@ fn build_capital_gains(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Option<
             let sale = value_paise(d.qty, t.rate);
             let gross = sale - d.cost; // gain before the deductible charges
             let net = gross - ded; // the taxable capital gain
-            let acq = batch_acquired(&d.batch, d.mfdon).ok_or_else(|| {
+            let acq = acquisition_date(&d.batch, d.mfdon).ok_or_else(|| {
                 Error::InvalidInput(format!(
                     "batch \"{}\" carries no acquisition date — can't classify it as LTCG or STCG",
                     d.batch
                 ))
             })?;
-            let is_ltcg = (group.trade_date - acq).num_days() > 365;
+            let is_ltcg = holding_period::is_long_term(class, acq, group.trade_date);
             match dr_buckets.iter_mut().find(|(l, _)| *l == ledger) {
                 Some((_, g)) => *g += gross,
                 None => dr_buckets.push((ledger.to_string(), gross)),
@@ -1510,14 +1502,10 @@ pub struct RenderedVoucher {
 /// a separate capital-gains voucher when it has sells. Errs (blocking the whole
 /// group) if any of them can't render, so a sell voucher is never pushed without
 /// its CG voucher.
-pub fn render_messages(
-    group: &TradeGroupRow,
-    fifo: &FifoPlan,
-    tally: &[StockBatchBalance],
-) -> Result<Vec<RenderedVoucher>> {
+pub fn render_messages(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Vec<RenderedVoucher>> {
     let mut out = vec![RenderedVoucher {
         remote_id: format!("TALLYBRIDGE-TRADE-{}", group.id),
-        xml: render_trade_message(group, fifo, tally)?,
+        xml: render_trade_message(group, fifo)?,
     }];
     if let Some(entries) = build_capital_gains(group, fifo)? {
         out.push(RenderedVoucher {
@@ -1531,12 +1519,8 @@ pub fn render_messages(
 /// Preview(s) for a group: its trade voucher, plus a capital-gains voucher
 /// preview when it has sells. If the CG voucher can't render, the trade preview
 /// is blocked with that reason (so the whole group won't push).
-pub fn previews(
-    group: &TradeGroupRow,
-    fifo: &FifoPlan,
-    tally: &[StockBatchBalance],
-) -> Vec<TradeVoucherPreview> {
-    let main = preview(group, fifo, tally);
+pub fn previews(group: &TradeGroupRow, fifo: &FifoPlan) -> Vec<TradeVoucherPreview> {
+    let main = preview(group, fifo);
     if main.blocked {
         return vec![main];
     }
@@ -1552,6 +1536,7 @@ pub fn previews(
                 block_reason: None,
                 lines: entries.iter().map(entry_to_line).collect(),
                 capital_gains: true,
+                ..Default::default()
             };
             vec![main, cg]
         }
@@ -1726,6 +1711,7 @@ mod tests {
             net_obligation: None,
             narration: None,
             tally_voucher_id: None,
+            push_override_comment: None,
             deleted: false,
             deleted_comment: None,
             file_name: "f".into(),
@@ -1781,7 +1767,7 @@ mod tests {
         );
         let tally = vec![bal("SBIN", "NJ India Invest Pvt Ltd", "20200518", "2020-05-18", 100)];
         let fifo = fifo_allocate(&tally, std::slice::from_ref(&g));
-        let xml = render_trade_message(&g, &fifo, &[]).unwrap();
+        let xml = render_trade_message(&g, &fifo).unwrap();
 
         assert!(xml.contains("REMOTEID=\"TALLYBRIDGE-TRADE-1\""));
         assert!(xml.contains("<DATE>20250526</DATE>"));
@@ -1815,7 +1801,7 @@ mod tests {
         );
         let tally = vec![bal("SBIN", "NJ India Invest Pvt Ltd", "20200518", "2020-05-18", 100)];
         let fifo = fifo_allocate(&tally, std::slice::from_ref(&g));
-        let xml = render_trade_message(&g, &fifo, &[]).unwrap();
+        let xml = render_trade_message(&g, &fifo).unwrap();
         // The credit line is positive (Cr) in Tally's convention, unlike the
         // STT debit line right above it.
         assert!(xml.contains("<LEDGERNAME>Exps - (Trading) STT</LEDGERNAME>\n <ISDEEMEDPOSITIVE>Yes"));
@@ -1834,7 +1820,7 @@ mod tests {
             Some("Exps - (Trading) STT"),
         )]);
         let fifo = fifo_allocate(&[], std::slice::from_ref(&g));
-        let xml = render_trade_message(&g, &fifo, &[]).unwrap();
+        let xml = render_trade_message(&g, &fifo).unwrap();
         assert!(xml.contains("<BATCHNAME>20250526 Pur</BATCHNAME>"));
         assert!(xml.contains("<MFDON>20250526</MFDON>"));
         // Shares debited (buy), broker credited (payable).
@@ -1855,7 +1841,7 @@ mod tests {
             vec![charge("STT", 3_200, Some("Exps - (Trading) STT"))],
         );
         let fifo = fifo_allocate(&[], std::slice::from_ref(&g));
-        let xml = render_trade_message(&g, &fifo, &[]).unwrap();
+        let xml = render_trade_message(&g, &fifo).unwrap();
 
         // Both inventory ledgers appear, each with its own stock item.
         assert!(xml.contains("<LEDGERNAME>Shares</LEDGERNAME>"));
@@ -1868,7 +1854,7 @@ mod tests {
         assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
 
         // The preview mirrors it: one Shares line and one ETF line.
-        let p = preview(&g, &fifo, &[]);
+        let p = preview(&g, &fifo);
         assert!(p.lines.iter().any(|l| l.ledger == "Shares" && l.inventory.is_some()));
         assert!(p.lines.iter().any(|l| l.ledger == "ETF" && l.inventory.is_some()));
     }
@@ -1878,14 +1864,14 @@ mod tests {
         let mut g = group(vec![line_isin(1, "GOLDBEES", "INF204KB17I5", "buy", 100, 730_000)], vec![]);
         g.etf_ledger_name = None; // no ETF ledger assigned
         let fifo = fifo_allocate(&[], std::slice::from_ref(&g));
-        let err = render_trade_message(&g, &fifo, &[]).unwrap_err().to_string();
+        let err = render_trade_message(&g, &fifo).unwrap_err().to_string();
         assert!(err.contains("ETF ledger"), "{err}");
         // A pure-shares note is unaffected by the missing ETF ledger.
         let shares = group(vec![line_isin(1, "BAJAJHFL", "INE377Y01014", "buy", 10, 1_616_000)], vec![]);
         let mut shares = shares;
         shares.etf_ledger_name = None;
         let fifo2 = fifo_allocate(&[], std::slice::from_ref(&shares));
-        assert!(render_trade_message(&shares, &fifo2, &[]).is_ok());
+        assert!(render_trade_message(&shares, &fifo2).is_ok());
     }
 
     #[test]
@@ -1897,7 +1883,7 @@ mod tests {
             bal("SBIN", "NJ India Invest Pvt Ltd", "newlot", "2023-01-01", 100),
         ];
         let fifo = fifo_allocate(&tally, std::slice::from_ref(&g));
-        let xml = render_trade_message(&g, &fifo, &[]).unwrap();
+        let xml = render_trade_message(&g, &fifo).unwrap();
         assert!(xml.contains("<BATCHNAME>oldlot</BATCHNAME>"));
         assert!(xml.contains("<BATCHNAME>newlot</BATCHNAME>"));
         // Two batch amounts: 40*800=32000, 20*800=16000; inventory 48000 Cr.
@@ -1922,7 +1908,7 @@ mod tests {
             ],
         );
         let fifo = fifo_allocate(&[], std::slice::from_ref(&g));
-        let xml = render_trade_message(&g, &fifo, &[]).unwrap();
+        let xml = render_trade_message(&g, &fifo).unwrap();
 
         // Shares debited with base + folded cost; the base and the add-on split.
         assert!(xml.contains("<AMOUNT>-12425.97</AMOUNT>")); // Shares ledger Dr
@@ -1954,7 +1940,7 @@ mod tests {
             ],
         );
         let fifo = fifo_allocate(&[], std::slice::from_ref(&g));
-        let xml = render_trade_message(&g, &fifo, &[]).unwrap();
+        let xml = render_trade_message(&g, &fifo).unwrap();
         assert!(xml.contains("<ADDLAMOUNT>-22.00</ADDLAMOUNT>"));
         assert!(xml.contains("<ADDLAMOUNT>-26.00</ADDLAMOUNT>"));
         // Broker payable = 4000 base + 48 deductible + 4 STT = 4052.00.
@@ -2005,10 +1991,10 @@ mod tests {
 
         // A sell group surfaces the CG voucher as a second preview, and
         // render_messages yields both envelopes.
-        let previews = previews(&g, &fifo, &tally);
+        let previews = previews(&g, &fifo);
         assert_eq!(previews.len(), 2);
         assert!(previews.iter().any(|p| p.capital_gains));
-        assert_eq!(render_messages(&g, &fifo, &tally).unwrap().len(), 2);
+        assert_eq!(render_messages(&g, &fifo).unwrap().len(), 2);
     }
 
     #[test]
@@ -2066,10 +2052,10 @@ mod tests {
         g.stcg_ledger_name = None; // gain is short-term but no STCG ledger
         let tally = vec![bal_v("S1", "NJ India Invest Pvt Ltd", "20250501", "2025-05-01", 4, 1_242_597)];
         let fifo = fifo_allocate(&tally, std::slice::from_ref(&g));
-        let err = render_messages(&g, &fifo, &tally).unwrap_err().to_string();
+        let err = render_messages(&g, &fifo).unwrap_err().to_string();
         assert!(err.contains("STCG ledger"), "{err}");
         // The trade preview is blocked with the CG reason (so it won't push).
-        let previews = previews(&g, &fifo, &tally);
+        let previews = previews(&g, &fifo);
         assert!(previews.iter().all(|p| p.blocked));
     }
 
@@ -2082,7 +2068,7 @@ mod tests {
         )]);
         let tally = vec![bal("SBIN", "NJ India Invest Pvt Ltd", "b", "2020-05-18", 100)];
         let fifo = fifo_allocate(&tally, std::slice::from_ref(&g));
-        let p = preview(&g, &fifo, &[]);
+        let p = preview(&g, &fifo);
         assert!(!p.blocked);
         let party = p.lines.iter().find(|l| l.is_party).unwrap();
         assert!(party.amount < 0); // broker debited
@@ -2094,10 +2080,10 @@ mod tests {
 
         // A short holding blocks the group with a reason (nothing rendered).
         let fifo_short = fifo_allocate(&[], std::slice::from_ref(&g));
-        let blocked = preview(&g, &fifo_short, &[]);
+        let blocked = preview(&g, &fifo_short);
         assert!(blocked.blocked);
         assert!(blocked.block_reason.unwrap().contains("batch stock"));
-        assert!(render_trade_message(&g, &fifo_short, &[]).is_err());
+        assert!(render_trade_message(&g, &fifo_short).is_err());
     }
 
     /// A non-bonus corporate action with a custom printed kind.
@@ -2119,7 +2105,7 @@ mod tests {
             ],
             vec![],
         );
-        let xml = render_trade_message(&g, &FifoPlan::default(), &[]).unwrap();
+        let xml = render_trade_message(&g, &FifoPlan::default()).unwrap();
 
         assert!(xml.contains("REMOTEID=\"TALLYBRIDGE-TRADE-1\""));
         assert!(xml.contains("<DATE>20250526</DATE>"));
@@ -2140,7 +2126,7 @@ mod tests {
         assert!(xml.contains("<AMOUNT>0.01</AMOUNT>"));
 
         // The preview mirrors it: a receipt line plus two capital lines.
-        let p = preview(&g, &FifoPlan::default(), &[]);
+        let p = preview(&g, &FifoPlan::default());
         assert!(!p.blocked);
         assert_eq!(p.lines.len(), 3);
         assert!(p.lines[0].inventory.as_ref().unwrap().batches[0].batch.ends_with("Bonus"));
@@ -2150,9 +2136,9 @@ mod tests {
     fn bonus_without_a_capital_ledger_is_blocked() {
         let mut g = group(vec![ca_line(1, "RELIANCE", "INE002A01018", "BONUS", 5)], vec![]);
         g.capital_ledger_name = None;
-        let err = render_trade_message(&g, &FifoPlan::default(), &[]).unwrap_err().to_string();
+        let err = render_trade_message(&g, &FifoPlan::default()).unwrap_err().to_string();
         assert!(err.contains("capital ledger"), "{err}");
-        assert!(preview(&g, &FifoPlan::default(), &[]).blocked);
+        assert!(preview(&g, &FifoPlan::default()).blocked);
     }
 
     #[test]
@@ -2168,7 +2154,7 @@ mod tests {
             bal_val("ITC Ltd", "20200710 Pur", "2020-07-10", 10, 195171),
             bal_val("ITC Ltd", "20100812 Bonus", "2010-08-12", 280, 0),
         ];
-        let xml = render_trade_message(&g, &FifoPlan::default(), &tally).unwrap();
+        let xml = render_trade_message(&g, &fifo_allocate(&tally, std::slice::from_ref(&g))).unwrap();
 
         // Same stock item throughout; single Shares ledger; balances to zero.
         assert!(xml.contains("<STOCKITEMNAME>ITC Ltd</STOCKITEMNAME>"));
@@ -2184,7 +2170,7 @@ mod tests {
         // Zero-cost bonus lot: 280 → 1400, no rate/amount.
         assert!(xml.contains("<ACTUALQTY> 1400 Nos</ACTUALQTY>"));
 
-        let p = preview(&g, &FifoPlan::default(), &tally);
+        let p = preview(&g, &fifo_allocate(&tally, std::slice::from_ref(&g)));
         assert!(!p.blocked, "{:?}", p.block_reason);
     }
 
@@ -2204,7 +2190,7 @@ mod tests {
             bal_val("HDFC Ltd", "20210101 Pur", "2021-01-01", 17, 400_000),
             bal_val("ITC Ltd", "20200710 Pur", "2020-07-10", 10, 195_171),
         ];
-        let xml = render_trade_message(&g, &FifoPlan::default(), &tally).unwrap();
+        let xml = render_trade_message(&g, &fifo_allocate(&tally, std::slice::from_ref(&g))).unwrap();
         assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
         assert!(xml.contains("<STOCKITEMNAME>HDFC Bank Ltd</STOCKITEMNAME>"));
         assert!(xml.contains("<STOCKITEMNAME>HDFC Ltd</STOCKITEMNAME>"));
@@ -2213,12 +2199,12 @@ mod tests {
         assert!(xml.contains("<ACTUALQTY> 15 Nos</ACTUALQTY>"));
         assert!(xml.contains("<ACTUALQTY> 5 Nos</ACTUALQTY>"));
         assert!(xml.contains("<AMOUNT>-10000.00</AMOUNT>")); // first lot's cost re-received
-        let p = preview(&g, &FifoPlan::default(), &tally);
+        let p = preview(&g, &fifo_allocate(&tally, std::slice::from_ref(&g)));
         assert!(!p.blocked, "{:?}", p.block_reason);
         assert!(p.narration.contains("Merger of HDFC Ltd into HDFC Bank Ltd"));
 
         g.parent_stock_item = None;
-        assert!(preview(&g, &FifoPlan::default(), &tally).blocked);
+        assert!(preview(&g, &fifo_allocate(&tally, std::slice::from_ref(&g))).blocked);
     }
 
     #[test]
@@ -2236,7 +2222,7 @@ mod tests {
             bal_val("Infosys Ltd", "20241201 Pur", "2024-12-01", 4, 600_000),
         ];
         let fifo = crate::trades::holdings::fifo_allocate(&tally, std::slice::from_ref(&g));
-        let xml = render_trade_message(&g, &fifo, &tally).unwrap();
+        let xml = render_trade_message(&g, &fifo).unwrap();
         assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
         assert!(xml.contains("<PARTYLEDGERNAME>HDFC Bank</PARTYLEDGERNAME>"));
         assert!(xml.contains("<AMOUNT>-22200.00</AMOUNT>")); // proceeds received (Dr)
@@ -2247,19 +2233,19 @@ mod tests {
         assert!(xml.contains("<AMOUNT>-3000.00</AMOUNT>")); // STCG loss
         assert!(xml.contains("<BATCHNAME>20190101 Pur</BATCHNAME>"));
         // No separate capital-gains voucher.
-        assert_eq!(render_messages(&g, &fifo, &tally).unwrap().len(), 1);
-        let p = previews(&g, &fifo, &tally);
+        assert_eq!(render_messages(&g, &fifo).unwrap().len(), 1);
+        let p = previews(&g, &fifo);
         assert_eq!(p.len(), 1);
         assert!(!p[0].blocked, "{:?}", p[0].block_reason);
 
         g.dividend_ledger_name = None;
-        assert!(preview(&g, &fifo, &tally).block_reason.unwrap().contains("dividend income"));
+        assert!(preview(&g, &fifo).block_reason.unwrap().contains("dividend income"));
     }
 
     #[test]
     fn split_without_a_ratio_is_blocked() {
         let g = group(vec![ca_line(1, "ITC Ltd", "INE154A01025", "SPLIT", 0)], vec![]);
-        let err = render_trade_message(&g, &FifoPlan::default(), &[]).unwrap_err().to_string();
+        let err = render_trade_message(&g, &FifoPlan::default()).unwrap_err().to_string();
         assert!(err.contains("split ratio"), "{err}");
     }
 
@@ -2270,13 +2256,13 @@ mod tests {
         // transfer) pend.
         let ca = group(vec![ca_line(1, "TATACONSUM", "INE192A01025", "Off market", 4)], vec![]);
         assert!(matches!(
-            render_trade_message(&ca, &empty_fifo, &[]),
+            render_trade_message(&ca, &empty_fifo),
             Err(Error::NotImplemented(_))
         ));
 
         // A charge without its expense ledger cannot render.
         let g = group(vec![line(1, "SBIN", "buy", 50, 7_950_000)], vec![charge("STT", 4_000, None)]);
-        assert!(render_trade_message(&g, &empty_fifo, &[]).is_err());
+        assert!(render_trade_message(&g, &empty_fifo).is_err());
     }
 
     fn bal_val(item: &str, batch: &str, acquired: &str, qty: i64, value: i64) -> StockBatchBalance {
@@ -2307,7 +2293,7 @@ mod tests {
             bal_val("ITC Ltd", "20200710 Pur", "2020-07-10", 10, 195171),
             bal_val("ITC Ltd", "20100812 Bonus", "2010-08-12", 280, 0),
         ];
-        let xml = render_trade_message(&g, &FifoPlan::default(), &tally).unwrap();
+        let xml = render_trade_message(&g, &fifo_allocate(&tally, std::slice::from_ref(&g))).unwrap();
 
         assert!(xml.contains("<DATE>20250113</DATE>"));
         // Purchased lot: ITC Hotels gets 1 @ ₹263.68 (13.51%), ITC keeps ₹1688.03.
@@ -2329,7 +2315,7 @@ mod tests {
         assert!(xml.contains("<ACTUALQTY> 28 Nos</ACTUALQTY>"));
 
         // Preview mirrors it and isn't blocked.
-        let p = preview(&g, &FifoPlan::default(), &tally);
+        let p = preview(&g, &fifo_allocate(&tally, std::slice::from_ref(&g)));
         assert!(!p.blocked, "{:?}", p.block_reason);
         assert!(p.lines.iter().any(|l| l.ledger == "Shares" && l.inventory.is_some()));
     }
@@ -2348,7 +2334,7 @@ mod tests {
             bal_val("ITC Ltd", "20200710 Bonus", "2020-07-10", 10, 0),
             bal_val("ITC Ltd", "20100812 Bonus", "2010-08-12", 280, 0),
         ];
-        let xml = render_trade_message(&g, &FifoPlan::default(), &tally).unwrap();
+        let xml = render_trade_message(&g, &fifo_allocate(&tally, std::slice::from_ref(&g))).unwrap();
 
         // The demerged shares still move (quantity), but no cost anywhere.
         assert!(xml.contains("<STOCKITEMNAME>ITC Hotels Ltd</STOCKITEMNAME>"));
@@ -2358,7 +2344,7 @@ mod tests {
         assert!(xml.contains("<AMOUNT>0.01</AMOUNT>"));
         assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
 
-        let p = preview(&g, &FifoPlan::default(), &tally);
+        let p = preview(&g, &fifo_allocate(&tally, std::slice::from_ref(&g)));
         assert!(!p.blocked, "{:?}", p.block_reason);
     }
 
@@ -2366,13 +2352,51 @@ mod tests {
     fn demerger_is_blocked_without_parent_or_ratio_or_lots() {
         let mut g = group(vec![ca_line(1, "ITC Hotels Ltd", "INE379A01028", "DE-MERGE", 29)], vec![]);
         // No parent stock item / ratio yet.
-        assert!(render_trade_message(&g, &FifoPlan::default(), &[]).unwrap_err().to_string().contains("parent stock"));
+        assert!(render_trade_message(&g, &FifoPlan::default()).unwrap_err().to_string().contains("parent stock"));
         g.parent_stock_item = Some("ITC Ltd".into());
-        assert!(render_trade_message(&g, &FifoPlan::default(), &[]).unwrap_err().to_string().contains("cost %"));
+        assert!(render_trade_message(&g, &FifoPlan::default()).unwrap_err().to_string().contains("cost %"));
         g.demerger_cost_bps = Some(1351);
-        // Ratio set but no Tally lots for the parent → blocked.
-        let err = render_trade_message(&g, &FifoPlan::default(), &[]).unwrap_err().to_string();
-        assert!(err.contains("no Tally lots"), "{err}");
+        // Ratio set but no lots of the parent held → blocked.
+        let err = render_trade_message(&g, &FifoPlan::default()).unwrap_err().to_string();
+        assert!(err.contains("no lots of the parent stock"), "{err}");
+    }
+
+    #[test]
+    fn same_day_buys_at_different_rates_get_their_own_batches() {
+        let g = group(
+            vec![line(1, "SBIN", "buy", 10, 8_000_000), line(2, "SBIN", "buy", 5, 8_100_000)],
+            vec![],
+        );
+        let fifo = fifo_allocate(&[], std::slice::from_ref(&g));
+        let xml = render_trade_message(&g, &fifo).unwrap();
+        assert!(xml.contains("<BATCHNAME>20250526a Pur</BATCHNAME>"), "{xml}");
+        assert!(xml.contains("<BATCHNAME>20250526b Pur</BATCHNAME>"), "{xml}");
+    }
+
+    #[test]
+    fn holding_period_is_calendar_months_not_365_days() {
+        // Bought 2024-03-01, sold 2025-03-01: 365 days but exactly 12 months
+        // (not *more than*) → STCG. Sold 2025-03-02 → LTCG.
+        let tally = vec![bal_v("SBIN", "NJ India Invest Pvt Ltd", "20240301 Pur", "2024-03-01", 10, 500_000)];
+        let mut g = group(vec![line(1, "SBIN", "sell", 10, 600_000)], vec![]);
+        g.trade_date = NaiveDate::from_ymd_opt(2025, 3, 1).unwrap();
+        let fifo = fifo_allocate(&tally, std::slice::from_ref(&g));
+        let cg = &render_messages(&g, &fifo).unwrap()[1].xml;
+        assert!(cg.contains("STCG") && !cg.contains("LTCG"), "{cg}");
+        g.trade_date = NaiveDate::from_ymd_opt(2025, 3, 2).unwrap();
+        let fifo = fifo_allocate(&tally, std::slice::from_ref(&g));
+        let cg = &render_messages(&g, &fifo).unwrap()[1].xml;
+        assert!(cg.contains("LTCG") && !cg.contains("STCG"), "{cg}");
+    }
+
+    #[test]
+    fn a_debt_etf_bought_after_april_2023_is_always_short_term() {
+        let tally = vec![bal_v("LIQUIDBEES", "NJ India Invest Pvt Ltd", "20230501 Pur", "2023-05-01", 10, 500_000)];
+        let mut g = group(vec![line_isin(1, "LIQUIDBEES", "INF732E01037", "sell", 10, 600_000)], vec![]);
+        g.trade_date = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let fifo = fifo_allocate(&tally, std::slice::from_ref(&g));
+        let cg = &render_messages(&g, &fifo).unwrap()[1].xml;
+        assert!(cg.contains("STCG") && !cg.contains("LTCG"), "{cg}");
     }
 
     #[test]
@@ -2383,7 +2407,7 @@ mod tests {
         let mut g = group(vec![ca_line(1, "TATACONSUM", "INE192A01025", "RIGHT ISSUE", 20)], vec![]);
         g.right_issue_rate = Some(1_500_000); // ₹150.00 in 1e-4 rupees
         g.suspense_ledger_name = Some("Suspense A/c".into());
-        let xml = render_trade_message(&g, &FifoPlan::default(), &[]).unwrap();
+        let xml = render_trade_message(&g, &FifoPlan::default()).unwrap();
 
         assert!(xml.contains("REMOTEID=\"TALLYBRIDGE-TRADE-1\""));
         assert!(xml.contains("<DATE>20250526</DATE>"));
@@ -2401,7 +2425,7 @@ mod tests {
         assert!(xml.contains("<AMOUNT>3000.00</AMOUNT>")); // suspense Cr
         assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
 
-        let p = preview(&g, &FifoPlan::default(), &[]);
+        let p = preview(&g, &FifoPlan::default());
         assert!(!p.blocked, "{:?}", p.block_reason);
         assert!(p.lines.iter().any(|l| l.ledger == "Shares" && l.inventory.is_some()));
     }
@@ -2412,13 +2436,13 @@ mod tests {
         // paid-from (bank) ledger Cr ₹3600.
         let mut g = group(vec![ca_line(1, "NEWCO", "INE0ABC01011", "IPO", 50)], vec![]);
         g.source_kind = "ipo".into();
-        let err = render_trade_message(&g, &FifoPlan::default(), &[]).unwrap_err().to_string();
+        let err = render_trade_message(&g, &FifoPlan::default()).unwrap_err().to_string();
         assert!(err.contains("IPO allotment rate"), "{err}");
         g.right_issue_rate = Some(720_000);
-        let err = render_trade_message(&g, &FifoPlan::default(), &[]).unwrap_err().to_string();
+        let err = render_trade_message(&g, &FifoPlan::default()).unwrap_err().to_string();
         assert!(err.contains("paid from"), "{err}");
         g.suspense_ledger_name = Some("HDFC Bank".into());
-        let xml = render_trade_message(&g, &FifoPlan::default(), &[]).unwrap();
+        let xml = render_trade_message(&g, &FifoPlan::default()).unwrap();
         assert!(!xml.contains("<PARTYLEDGERNAME>"));
         assert!(xml.contains("<BATCHNAME>20250526 IPO</BATCHNAME>"));
         assert!(xml.contains("<RATE>72.00/Nos</RATE>"));
@@ -2426,20 +2450,20 @@ mod tests {
         assert!(xml.contains("<AMOUNT>-3600.00</AMOUNT>"));
         assert!(xml.contains("<AMOUNT>3600.00</AMOUNT>"));
         assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
-        assert!(!preview(&g, &FifoPlan::default(), &[]).blocked);
+        assert!(!preview(&g, &FifoPlan::default()).blocked);
     }
 
     #[test]
     fn right_issue_is_blocked_without_rate_or_suspense() {
         let mut g = group(vec![ca_line(1, "TATACONSUM", "INE192A01025", "RIGHT ISSUE", 20)], vec![]);
         // No subscription rate yet.
-        let err = render_trade_message(&g, &FifoPlan::default(), &[]).unwrap_err().to_string();
+        let err = render_trade_message(&g, &FifoPlan::default()).unwrap_err().to_string();
         assert!(err.contains("subscription rate"), "{err}");
         g.right_issue_rate = Some(1_500_000);
         // Rate set but no suspense ledger → blocked.
-        let err = render_trade_message(&g, &FifoPlan::default(), &[]).unwrap_err().to_string();
+        let err = render_trade_message(&g, &FifoPlan::default()).unwrap_err().to_string();
         assert!(err.contains("suspense ledger"), "{err}");
-        assert!(preview(&g, &FifoPlan::default(), &[]).blocked);
+        assert!(preview(&g, &FifoPlan::default()).blocked);
     }
 
     #[test]

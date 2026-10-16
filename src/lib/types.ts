@@ -738,6 +738,8 @@ export interface TradeGroupRow {
   netObligation: number | null;
   narration: string | null;
   tallyVoucherId: string | null;
+  /** Why the group was pushed past a holdings-report mismatch. */
+  pushOverrideComment?: string | null;
   deleted: boolean;
   deletedComment: string | null;
   fileName: string;
@@ -841,13 +843,59 @@ export interface PushSummary {
 
 // --- Push Trades to Tally --------------------------------------------------
 
+/** Instrument class deciding the capital-gains holding period. */
+export type InstrumentClass = "equity" | "equityFund" | "nonEquityFund" | "specifiedFund";
+
 export interface HoldingRow {
   stockItem: string;
+  stockItemGuid: string | null;
   godown: string;
+  godownGuid: string | null;
+  /** Quantity in Tally now. */
   tallyQty: number;
-  netBuy: number;
-  netSell: number;
+  /** Net movement of the pending groups up to `asOf`. */
+  pendingQty: number;
+  /** FIFO-replayed holding at the close of `asOf` (pushed + pending). */
   projected: number;
+  reportQty: number | null;
+  asOf: string | null; // ISO date
+  status: "matched" | "mismatch" | "noReport";
+  overrideComment: string | null;
+  instrumentClass: InstrumentClass;
+  classOverridden: boolean;
+}
+
+/** An override of a holdings mismatch (comment required). */
+export interface HoldingOverride {
+  company: string;
+  godown: string;
+  stockItem: string;
+  comment: string;
+}
+
+export interface HoldingsReportRow {
+  index: number;
+  isin: string | null;
+  symbol: string | null;
+  name: string | null;
+  qty: number;
+  stockItemGuid: string | null;
+  stockItem: string | null;
+  mappedBy: "isin" | "ticker" | "name" | "user" | null;
+}
+
+export interface HoldingsReportInfo {
+  id: number;
+  company: string;
+  godownGuid: string;
+  godown: string;
+  fileName: string;
+  asOf: string; // ISO date
+  uploadedAt: string;
+  headers: string[];
+  qtyColumns: number[];
+  qtyColumn: number;
+  rows: HoldingsReportRow[];
 }
 
 export interface BatchAlloc {
@@ -883,15 +931,34 @@ export interface TradeVoucherPreview {
   lines: VoucherLine[];
   /** True for the separate capital-gains voucher a sell group produces. */
   capitalGains: boolean;
+  /** An already-pushed voucher whose FIFO allocation changed: re-booked. */
+  rebook: boolean;
+  /** Every holding it moves matches the report (or is overridden). */
+  verified: boolean;
+  verifyReason: string | null;
+  /** Overrides applied in this push. */
+  overrides: string[];
+  /** The override comment stored when it was pushed earlier. */
+  pushOverrideComment: string | null;
+  /** Included in the next push. */
+  willPush: boolean;
 }
 
 export interface TradeCompanyPush {
   company: string;
+  /** Replay start: Tally's snapshot date; every group on/after it is replayed. */
+  replayFrom: string;
   holdings: HoldingRow[];
+  /** Godowns the replayed groups book into (each needs a holdings report). */
+  godowns: TallyMasterRef[];
+  reports: HoldingsReportInfo[];
   vouchers: TradeVoucherPreview[];
   readyGroups: number;
+  rebookGroups: number;
   blockedGroups: number;
+  unverifiedGroups: number;
   blockers: string[];
+  warnings: string[];
   holdingsUnavailable: boolean;
   readyToPush: boolean;
 }
@@ -903,6 +970,8 @@ export interface TradePushSummary {
 
 export interface TradeVoucherResult {
   groupId: number;
+  /** A re-booking (ALTER) of an already-pushed group. */
+  rebook: boolean;
   ok: boolean;
   tallyResponse: string | null;
   error: string | null;

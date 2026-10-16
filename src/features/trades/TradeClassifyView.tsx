@@ -1164,7 +1164,14 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
               </div>
             </>
           ) : locked ? (
-            <span class="hints review-state">Pushed (voucher {g.tallyVoucherId}) — read-only.</span>
+            <span class="hints review-state">
+              Pushed (voucher {g.tallyVoucherId}) — read-only.
+              {g.pushOverrideComment && (
+                <span class="push-override-note" title="Pushed past a holdings-report mismatch">
+                  {" "}Holdings override: {g.pushOverrideComment}
+                </span>
+              )}
+            </span>
           ) : mode === "view" ? (
             <>
               <div class="btn-group">

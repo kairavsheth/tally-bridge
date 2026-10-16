@@ -1,47 +1,63 @@
-//! Push Trades to Tally: the per-company overview (Stock Summary + Voucher
-//! Preview tabs) and the per-company voucher creation.
+//! Push Trades to Tally: per company, an **accurate FIFO replay** of every
+//! trade voucher, a **holdings-report quantity gate**, and a chronological
+//! push that creates the new vouchers and **re-books** the already-pushed
+//! ones whose allocation the new ones change.
 //!
-//! Batch-wise holdings are fetched **live** from Tally on every call and the
-//! FIFO allocation is recomputed from them — nothing about batches is stored,
-//! because adding a missing earlier trade re-orders the allocation. The push
-//! posts one voucher per envelope and stamps `tally_voucher_id` + a
-//! `trade_voucher_log` row immediately after each success (durable, resumable),
-//! mirroring `commands::vouchers::push_vouchers`.
+//! - **Replay** (`trades::holdings`): the replay starts at `D`, the earliest
+//!   pending group's date. Tally's batch snapshot is fetched as of `D` (every
+//!   voucher before it, ours and the user's) and **every** active group dated
+//!   on/after `D` — pushed and pending — is replayed in date order. So an
+//!   earlier trade imported late re-orders the consumption of everything after
+//!   it.
+//! - **Re-booking**: each pushed group in the window is re-rendered against
+//!   the replay. Its *fingerprint* (SHA-256 of a GUID-canonical render — names
+//!   swapped for GUIDs, so a master rename alone doesn't count) is compared to
+//!   the one stored when it was booked (`trade_booked_vouchers`; groups pushed
+//!   before that table fall back to their last pushed XML in the log). A
+//!   difference re-books it: the same stable REMOTEID is posted again, which
+//!   Tally applies as an ALTER.
+//! - **Holdings gate**: the user uploads a holdings report per godown (demat)
+//!   (`trades::holding_report`). Each holding the replay moves is compared —
+//!   quantity only — with the report at the report's date. A group pushes
+//!   only when every holding it moves matches (and it is dated on/before the
+//!   report), or the user **overrides** that holding with a reason (friction:
+//!   a required comment + a danger confirm on the screen); the reason is stored
+//!   on every group pushed under it (`trade_groups.push_override_comment`).
+//! - **Partial push**: the push set is the verified groups only, replayed
+//!   *without* the held-back ones — so nothing pushed ever draws on a batch a
+//!   held-back group would create. A pushed voucher needing a re-book that
+//!   isn't itself verified pulls back the pending groups that caused it.
+//!   Vouchers post in date order and the run stops at the first failure (later
+//!   allocations depend on earlier ones); every success is acknowledged
+//!   immediately, so a re-run resumes.
 //!
 //! Groups store every Tally reference by GUID. Each call re-fetches the
 //! company's current masters live (`TallyClient::live_masters`) and works on a
-//! **name-resolved copy** of each group ([`resolve_group`]): every ledger /
-//! stock item / godown name is the one Tally has *now*, which is also how the
-//! live holdings name them — so renames in Tally never break FIFO matching or a
-//! voucher. A reference whose GUID is gone from Tally blocks its group.
+//! **name-resolved copy** of each group ([`resolve_group`]). A reference whose
+//! GUID is gone from Tally blocks its group.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use chrono::NaiveDate;
+use sha2::{Digest, Sha256};
 use tauri::State;
 
 use crate::db::{cache, trades as tdb};
 use crate::error::{Error, Result};
 use crate::models::{
-    StockBatchBalance, TradeCompanyPush, TradeGroupRow, TradePushSummary, TradeVoucherResult,
+    HoldingOverride, HoldingRow, HoldingsReportInfo, HoldingsReportRow, StockBatchBalance, TallyMasterRef,
+    TradeCompanyPush, TradeGroupRow, TradePushSummary, TradeVoucherPreview, TradeVoucherResult,
 };
 use crate::state::AppState;
 use crate::tally::{LiveMasters, MasterSet};
-use crate::trades::holdings::{fifo_allocate, project_holdings, FifoPlan};
-use crate::vouchers::trade;
+use crate::trades::holding_period::{self, InstrumentClass};
+use crate::trades::holdings::{fifo_allocate, norm_item, FifoPlan};
+use crate::vouchers::trade::{self, RenderedVoucher};
 
-/// Snapshot the pending groups per company (GUID) under a brief lock (never
-/// held across a Tally await).
-fn pending_by_company(state: &AppState) -> Result<Vec<(String, Vec<TradeGroupRow>)>> {
+fn with_db<T>(state: &AppState, f: impl FnOnce(&rusqlite::Connection) -> Result<T>) -> Result<T> {
     let guard = state.db.lock().unwrap();
-    let conn = guard
-        .as_ref()
-        .ok_or_else(|| Error::Auth("database is locked; unlock before pushing".into()))?;
-    let mut out = Vec::new();
-    for company in tdb::companies_with_pending(conn)? {
-        let groups = tdb::groups_to_push(conn, &company)?;
-        out.push((company, groups));
-    }
-    Ok(out)
+    let conn = guard.as_ref().ok_or_else(|| Error::Auth("database is locked; unlock before pushing".into()))?;
+    f(conn)
 }
 
 /// Fetch a company's current masters live and refresh the cache (and with it
@@ -115,212 +131,829 @@ pub fn resolve_group(g: &TradeGroupRow, live: &LiveMasters) -> (TradeGroupRow, V
     (r, errors)
 }
 
-/// Resolve every group of a company against the live snapshot: the resolved
-/// copies plus, per group id, why it can't push (a reference gone from Tally).
-fn resolve_groups(groups: &[TradeGroupRow], live: &LiveMasters) -> (Vec<TradeGroupRow>, HashMap<i64, String>) {
-    let mut resolved = Vec::with_capacity(groups.len());
-    let mut broken = HashMap::new();
-    for g in groups {
+/// `g` with every master name replaced by its GUID — rendered against the same
+/// replay it yields a voucher whose bytes change only when what is *booked*
+/// changes (amounts, quantities, batches), not when a master is renamed.
+fn canonical_group(g: &TradeGroupRow) -> TradeGroupRow {
+    let mut c = g.clone();
+    c.broker_ledger_name = c.broker_ledger_guid.clone();
+    c.shares_ledger_name = c.shares_ledger_guid.clone();
+    c.etf_ledger_name = c.etf_ledger_guid.clone();
+    c.capital_ledger_name = c.capital_ledger_guid.clone();
+    c.suspense_ledger_name = c.suspense_ledger_guid.clone();
+    c.stcg_ledger_name = c.stcg_ledger_guid.clone();
+    c.ltcg_ledger_name = c.ltcg_ledger_guid.clone();
+    c.dividend_ledger_name = c.dividend_ledger_guid.clone();
+    c.godown = c.godown_guid.clone();
+    c.parent_stock_item = c.parent_stock_item_guid.clone();
+    for ch in &mut c.charges {
+        ch.ledger_name = ch.ledger_guid.clone();
+    }
+    for t in &mut c.trades {
+        t.stock_item = t.stock_item_guid.clone().unwrap_or_default();
+    }
+    c
+}
+
+fn sha256_hex(s: &str) -> String {
+    Sha256::digest(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A group's rendered vouchers with each one's canonical fingerprint.
+struct Rendered {
+    vouchers: Vec<(RenderedVoucher, String)>,
+}
+
+fn render(g: &TradeGroupRow, plan: &FifoPlan) -> Result<Rendered> {
+    let real = trade::render_messages(g, plan)?;
+    let canon = trade::render_messages(&canonical_group(g), plan)?;
+    let fps: HashMap<String, String> = canon.into_iter().map(|v| (v.remote_id, sha256_hex(&v.xml))).collect();
+    Ok(Rendered {
+        vouchers: real
+            .into_iter()
+            .map(|v| {
+                let fp = fps.get(&v.remote_id).cloned().unwrap_or_default();
+                (v, fp)
+            })
+            .collect(),
+    })
+}
+
+// --- Inputs ------------------------------------------------------------------
+
+/// What one company's push is computed from (DB side).
+struct CompanyData {
+    company: String,
+    replay_from: NaiveDate,
+    /// The replay window: every active group dated on/after `replay_from`.
+    groups: Vec<TradeGroupRow>,
+    /// Pushed group id -> booked (remote id, fingerprint).
+    booked: HashMap<i64, Vec<(String, String)>>,
+    /// (pushed group id, remote id) -> last pushed XML, for groups pushed
+    /// before booked vouchers were recorded.
+    legacy_xml: HashMap<(i64, String), String>,
+    reports: Vec<tdb::StoredHoldingReport>,
+    /// Stock item GUID -> instrument class override.
+    classes: HashMap<String, InstrumentClass>,
+    /// ISIN -> stock item GUID (from assigned trade lines).
+    isin_items: HashMap<String, String>,
+    /// Stock item GUID -> (NSE, BSE) tickers.
+    tickers: Vec<(String, Option<String>, Option<String>)>,
+}
+
+/// The Tally side: live masters, the batch snapshot as of the replay start,
+/// and the current snapshot (for the "Tally now" column + consistency).
+struct TallyData {
+    live: LiveMasters,
+    snapshot: Vec<StockBatchBalance>,
+    current: Vec<StockBatchBalance>,
+}
+
+fn trade_rid(id: i64) -> String {
+    format!("TALLYBRIDGE-TRADE-{id}")
+}
+
+fn load_classes(conn: &rusqlite::Connection) -> Result<HashMap<String, InstrumentClass>> {
+    let raw: HashMap<String, String> = crate::db::store::get_setting(conn, holding_period::CLASSES_KEY)?
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    Ok(raw.into_iter().filter_map(|(k, v)| Some((k, InstrumentClass::parse(&v)?))).collect())
+}
+
+/// Load a company's push inputs; `None` when it has nothing pending.
+fn load_company(conn: &rusqlite::Connection, company: &str) -> Result<Option<CompanyData>> {
+    let pending = tdb::groups_to_push(conn, company)?;
+    let Some(replay_from) = pending.iter().map(|g| g.trade_date).min() else {
+        return Ok(None);
+    };
+    let groups = tdb::groups_for_replay(conn, company, replay_from)?;
+    let mut booked = HashMap::new();
+    let mut legacy_xml = HashMap::new();
+    for g in groups.iter().filter(|g| g.tally_voucher_id.is_some()) {
+        let b = tdb::booked_vouchers(conn, g.id)?;
+        if b.is_empty() {
+            for rid in [trade_rid(g.id), format!("{}-CG", trade_rid(g.id))] {
+                if let Some(xml) = tdb::last_pushed_xml(conn, g.id, &rid)? {
+                    legacy_xml.insert((g.id, rid), xml);
+                }
+            }
+        }
+        booked.insert(g.id, b);
+    }
+    let mut stmt =
+        conn.prepare("SELECT stock_item_guid, nse, bse FROM ca_stock_items WHERE company = ?1")?;
+    let tickers = stmt
+        .query_map([company], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(Some(CompanyData {
+        company: company.to_string(),
+        replay_from,
+        groups,
+        booked,
+        legacy_xml,
+        reports: tdb::holding_reports(conn, company)?,
+        classes: load_classes(conn)?,
+        isin_items: tdb::isin_stock_items(conn, company)?,
+        tickers,
+    }))
+}
+
+async fn load_tally(state: &AppState, data: &CompanyData) -> Result<TallyData> {
+    let live = live_masters(state, &data.company).await?;
+    let snapshot = state.tally.fetch_stock_holdings_live(&live, data.replay_from).await?;
+    // "Now" = the opening of the day after today / the last trade (so every
+    // voucher dated up to then counts).
+    let last = data.groups.iter().map(|g| g.trade_date).max().unwrap_or(data.replay_from);
+    let now = chrono::Local::now().date_naive().max(last).succ_opt().unwrap_or(last);
+    let current = state.tally.fetch_stock_holdings_live(&live, now).await?;
+    Ok(TallyData { live, snapshot, current })
+}
+
+// --- Analysis (pure) ---------------------------------------------------------
+
+/// One group's place in the next push.
+struct PushItem {
+    group_id: i64,
+    date: NaiveDate,
+    rebook: bool,
+    vouchers: Vec<(RenderedVoucher, String)>,
+    /// "SBIN in NJ: reason" — stored on the group once pushed.
+    override_notes: Vec<String>,
+}
+
+struct Analysis {
+    push: TradeCompanyPush,
+    items: Vec<PushItem>,
+}
+
+/// The verification state of one holding (display item, godown).
+struct KeyState {
+    matched: bool,
+    as_of: Option<NaiveDate>,
+    override_comment: Option<String>,
+    reason: String,
+}
+
+fn hkey(item: &str, godown: &str) -> (String, String) {
+    (norm_item(item), godown.to_string())
+}
+
+/// Map the report's rows to stock items: the user's mapping, else the ISIN
+/// (as assigned on trade lines), else an NSE/BSE ticker, else the stock item
+/// name equal to the row's symbol / name.
+fn map_report_rows(r: &tdb::StoredHoldingReport, data: &CompanyData, live: &LiveMasters) -> Vec<HoldingsReportRow> {
+    let by_name: HashMap<String, &TallyMasterRef> =
+        live.stock_item_list.iter().map(|m| (norm_item(&m.name), m)).collect();
+    let name_of = |guid: &str| live.stock_item(guid).ok().map(str::to_string);
+    r.report
+        .holdings(r.qty_column)
+        .into_iter()
+        .map(|h| {
+            let mut mapped: Option<(String, String, &str)> = None;
+            if let Some((guid, label)) = r.mappings.get(&h.index) {
+                mapped = Some((guid.clone(), name_of(guid).unwrap_or_else(|| label.clone()), "user"));
+            }
+            if mapped.is_none() {
+                if let Some(guid) = h.isin.as_deref().and_then(|i| data.isin_items.get(&i.to_ascii_uppercase())) {
+                    if let Some(n) = name_of(guid) {
+                        mapped = Some((guid.clone(), n, "isin"));
+                    }
+                }
+            }
+            if mapped.is_none() {
+                if let Some(sym) = h.symbol.as_deref().map(|s| s.trim().to_ascii_uppercase()) {
+                    let hit = data.tickers.iter().find(|(_, nse, bse)| {
+                        nse.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(&sym))
+                            || bse.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(&sym))
+                    });
+                    if let Some((guid, _, _)) = hit {
+                        if let Some(n) = name_of(guid) {
+                            mapped = Some((guid.clone(), n, "ticker"));
+                        }
+                    }
+                }
+            }
+            if mapped.is_none() {
+                for cand in [h.symbol.as_deref(), h.name.as_deref()].into_iter().flatten() {
+                    if let Some(m) = by_name.get(&norm_item(cand)) {
+                        mapped = Some((m.guid.clone(), m.name.clone(), "name"));
+                        break;
+                    }
+                }
+            }
+            HoldingsReportRow {
+                index: h.index,
+                isin: h.isin,
+                symbol: h.symbol,
+                name: h.name,
+                qty: h.qty,
+                stock_item_guid: mapped.as_ref().map(|m| m.0.clone()),
+                stock_item: mapped.as_ref().map(|m| m.1.clone()),
+                mapped_by: mapped.map(|m| m.2.to_string()),
+            }
+        })
+        .collect()
+}
+
+/// The push status of one company — pure over its DB and Tally inputs.
+fn analyse(data: &CompanyData, tally: &TallyData, overrides: &[HoldingOverride]) -> Analysis {
+    let live = &tally.live;
+    let mut blockers = Vec::new();
+    let mut warnings = Vec::new();
+
+    // 1. Resolve every group in the window to current names.
+    let mut resolved = Vec::with_capacity(data.groups.len());
+    let mut broken: HashMap<i64, String> = HashMap::new();
+    for g in &data.groups {
         let (r, errors) = resolve_group(g, live);
         if !errors.is_empty() {
             broken.insert(g.id, errors.join("; "));
         }
         resolved.push(r);
     }
-    (resolved, broken)
-}
+    let pending: HashSet<i64> = resolved.iter().filter(|g| g.tally_voucher_id.is_none()).map(|g| g.id).collect();
+    let by_id: HashMap<i64, &TradeGroupRow> = resolved.iter().map(|g| (g.id, g)).collect();
+    let class_names: HashMap<String, InstrumentClass> = data
+        .classes
+        .iter()
+        .filter_map(|(guid, c)| Some((live.stock_item(guid).ok()?.to_string(), *c)))
+        .collect();
+    let replay = |ids: &dyn Fn(i64) -> bool| -> FifoPlan {
+        let subset: Vec<TradeGroupRow> = resolved.iter().filter(|g| ids(g.id)).cloned().collect();
+        let mut p = fifo_allocate(&tally.snapshot, &subset);
+        p.set_instrument_classes(class_names.clone());
+        p
+    };
 
-/// Build one company's push status from its (name-resolved) pending groups and
-/// (optional) live Tally holdings. `tally` is `None` when the holdings fetch
-/// failed — sells then look short (blocked); buys still render.
-fn company_push(
-    company: String,
-    groups: &[TradeGroupRow],
-    broken: &HashMap<i64, String>,
-    tally: Option<&[StockBatchBalance]>,
-) -> TradeCompanyPush {
-    let holdings_unavailable = tally.is_none();
-    let tally = tally.unwrap_or(&[]);
-    let fifo = fifo_allocate(tally, groups);
-    let holdings = project_holdings(tally, groups);
+    // 2. The full replay (every group) — the projection the report must match.
+    let full = replay(&|_| true);
 
-    // A group can yield two previews (its trade voucher + a capital-gains
-    // voucher); ready/blocked counts are still per *group*.
-    let mut vouchers: Vec<_> = groups.iter().flat_map(|g| trade::previews(g, &fifo, tally)).collect();
-    for v in &mut vouchers {
-        if let Some(reason) = broken.get(&v.group_id) {
-            v.blocked = true;
-            v.block_reason = Some(reason.clone());
+    // Consistency: replaying only what we pushed must give what Tally holds
+    // now; a gap means stock entries Tally Bridge didn't make on/after D.
+    let pushed_only = replay(&|id| !pending.contains(&id));
+    let mut current: HashMap<(String, String), (String, i64)> = HashMap::new();
+    for b in &tally.current {
+        if let Some(gd) = b.godown.as_deref() {
+            let e = current.entry(hkey(&b.stock_item, gd)).or_insert_with(|| (b.stock_item.clone(), 0));
+            e.1 += b.qty;
         }
     }
-    let blocked_ids: std::collections::HashSet<i64> =
-        vouchers.iter().filter(|v| v.blocked).map(|v| v.group_id).collect();
-    let ready_ids: std::collections::HashSet<i64> = vouchers
-        .iter()
-        .filter(|v| !v.blocked && !blocked_ids.contains(&v.group_id))
-        .map(|v| v.group_id)
-        .collect();
-    let ready_groups = ready_ids.len() as i64;
-    let blocked_groups = blocked_ids.len() as i64;
-    let blockers: Vec<String> = vouchers
-        .iter()
-        .filter(|v| v.blocked)
-        .map(|v| {
-            format!(
-                "{} {}: {}",
-                v.investor,
-                v.date,
-                v.block_reason.as_deref().unwrap_or("blocked")
-            )
-        })
-        .collect();
+    let tally_now = |item: &str, godown: &str| current.get(&hkey(item, godown)).map(|e| e.1).unwrap_or(0);
+    {
+        let mut keys: HashSet<(String, String)> = pushed_only.keys().into_iter().collect();
+        keys.extend(current.iter().map(|(k, (item, _))| (item.clone(), k.1.clone())));
+        let mut keys: Vec<_> = keys.into_iter().collect();
+        keys.sort();
+        let mut seen = HashSet::new();
+        for (item, godown) in keys {
+            if !seen.insert(hkey(&item, &godown)) {
+                continue;
+            }
+            let expect = pushed_only.qty_at(&item, &godown, None, |_| true);
+            let now = tally_now(&item, &godown);
+            if expect != now {
+                warnings.push(format!(
+                    "{item} in {godown}: Tally holds {now} but Tally Bridge's own vouchers since {} account for \
+                     {expect} — a stock entry on/after that date was made or edited outside Tally Bridge, and \
+                     the FIFO replay can't see it",
+                    data.replay_from.format("%d-%m-%Y")
+                ));
+            }
+        }
+    }
 
-    TradeCompanyPush {
-        company,
-        holdings,
-        vouchers,
-        ready_groups,
-        blocked_groups,
-        blockers,
-        holdings_unavailable,
-        ready_to_push: ready_groups > 0,
+    // 3. Holdings comparison over the godowns the replayed groups book into
+    //    (pending ones, and pushed ones that may need a re-book).
+    let mut godowns: Vec<TallyMasterRef> = Vec::new();
+    for g in &resolved {
+        if let (Some(name), Some(guid)) = (g.godown.as_deref(), g.godown_guid.as_deref()) {
+            if !godowns.iter().any(|m| m.guid == guid) {
+                godowns.push(TallyMasterRef { name: name.to_string(), guid: guid.to_string(), ..Default::default() });
+            }
+        }
+    }
+    godowns.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut reports = Vec::new();
+    // godown name -> (as_of, item key -> (item, report qty))
+    type ReportQty = HashMap<(String, String), (String, i64)>;
+    let mut report_qty: HashMap<String, (NaiveDate, ReportQty)> = HashMap::new();
+    for r in &data.reports {
+        let godown = live.godown(&r.godown_guid).map(str::to_string).unwrap_or_else(|_| r.godown.clone());
+        let rows = map_report_rows(r, data, live);
+        let mut q: HashMap<(String, String), (String, i64)> = HashMap::new();
+        for row in &rows {
+            if let Some(item) = row.stock_item.as_deref() {
+                q.entry(hkey(item, &godown)).or_insert_with(|| (item.to_string(), 0)).1 += row.qty;
+            }
+        }
+        report_qty.insert(godown.clone(), (r.as_of, q));
+        reports.push(HoldingsReportInfo {
+            id: r.id,
+            company: r.company.clone(),
+            godown_guid: r.godown_guid.clone(),
+            godown,
+            file_name: r.file_name.clone(),
+            as_of: r.as_of,
+            uploaded_at: r.uploaded_at.clone(),
+            headers: r.report.headers.clone(),
+            qty_columns: r.report.qty_columns.clone(),
+            qty_column: r.qty_column,
+            rows,
+        });
+    }
+    let override_of = |item: &str, godown: &str| -> Option<String> {
+        overrides
+            .iter()
+            .find(|o| o.company == data.company && o.godown == godown && norm_item(&o.stock_item) == norm_item(item))
+            .map(|o| o.comment.trim().to_string())
+            .filter(|c| !c.is_empty())
+    };
+
+    let godown_names: HashSet<&str> = godowns.iter().map(|m| m.name.as_str()).collect();
+    let mut row_keys: Vec<(String, String)> =
+        full.keys().into_iter().filter(|(_, gd)| godown_names.contains(gd.as_str())).collect();
+    for (gd, (_, q)) in &report_qty {
+        if godown_names.contains(gd.as_str()) {
+            for (item, _) in q.values() {
+                if !row_keys.iter().any(|(i, g)| g == gd && norm_item(i) == norm_item(item)) {
+                    row_keys.push((item.clone(), gd.clone()));
+                }
+            }
+        }
+    }
+    row_keys.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+    let item_guid: HashMap<String, String> =
+        live.stock_item_list.iter().map(|m| (norm_item(&m.name), m.guid.clone())).collect();
+    let godown_guid: HashMap<&str, &str> = godowns.iter().map(|m| (m.name.as_str(), m.guid.as_str())).collect();
+
+    let mut key_state: HashMap<(String, String), KeyState> = HashMap::new();
+    let mut holdings = Vec::new();
+    for (item, godown) in row_keys {
+        let report = report_qty.get(&godown);
+        let as_of = report.map(|r| r.0);
+        let projected = full.qty_at(&item, &godown, as_of, |_| true);
+        let without_pending = full.qty_at(&item, &godown, as_of, |id| !pending.contains(&id));
+        let rq = report.map(|r| r.1.get(&hkey(&item, &godown)).map(|e| e.1).unwrap_or(0));
+        let now = tally_now(&item, &godown);
+        if now == 0 && projected == 0 && rq.unwrap_or(0) == 0 && full.baseline_qty(&item, &godown) == 0 {
+            // Nothing held, ever, and nothing in the report: but a group may
+            // still move it within the window (bought and sold) — verified.
+            key_state.insert(hkey(&item, &godown), KeyState {
+                matched: report.is_some(),
+                as_of,
+                override_comment: override_of(&item, &godown),
+                reason: format!("no holdings report for {godown}"),
+            });
+            continue;
+        }
+        let (status, reason) = match rq {
+            None => ("noReport", format!("no holdings report for {godown}")),
+            Some(q) if q == projected => ("matched", String::new()),
+            Some(q) => (
+                "mismatch",
+                format!("{item} in {godown}: projected {projected}, holdings report {q} (as of {})", as_of.unwrap()),
+            ),
+        };
+        let ov = if status == "matched" { None } else { override_of(&item, &godown) };
+        key_state.insert(hkey(&item, &godown), KeyState {
+            matched: status == "matched",
+            as_of,
+            override_comment: ov.clone(),
+            reason,
+        });
+        let class = full.instrument_class(&item, None, &item, None);
+        // A line's ISIN refines the default class.
+        let class = if full.has_class_override(&item) {
+            class
+        } else {
+            resolved
+                .iter()
+                .flat_map(|g| &g.trades)
+                .find(|t| norm_item(&t.stock_item) == norm_item(&item))
+                .map(|t| holding_period::default_class(t.isin.as_deref(), &t.symbol, t.security_name.as_deref()))
+                .unwrap_or(class)
+        };
+        holdings.push(HoldingRow {
+            stock_item_guid: item_guid.get(&norm_item(&item)).cloned(),
+            stock_item: item.clone(),
+            godown_guid: godown_guid.get(godown.as_str()).map(|s| s.to_string()),
+            godown,
+            tally_qty: now,
+            pending_qty: projected - without_pending,
+            projected,
+            report_qty: rq,
+            as_of,
+            status: status.to_string(),
+            override_comment: ov,
+            instrument_class: class.as_str().to_string(),
+            class_overridden: full.has_class_override(&item),
+        });
+    }
+
+    // Is a group verified? Every holding it moves matched (and the group dated
+    // within the report) or overridden.
+    let verify = |g: &TradeGroupRow, plan: &FifoPlan| -> (bool, Vec<String>, Vec<String>) {
+        let mut reasons = Vec::new();
+        let mut notes = Vec::new();
+        for (item, godown) in plan.touched(g.id) {
+            match key_state.get(&hkey(&item, &godown)) {
+                Some(KeyState { override_comment: Some(c), .. }) => notes.push(format!("{item} in {godown}: {c}")),
+                Some(KeyState { matched: true, as_of: Some(d), .. }) if g.trade_date <= *d => {}
+                Some(KeyState { matched: true, as_of: Some(d), .. }) => reasons.push(format!(
+                    "{item} in {godown}: dated after the holdings report (as of {d})"
+                )),
+                Some(s) => reasons.push(s.reason.clone()),
+                None => match override_of(&item, &godown) {
+                    Some(c) => notes.push(format!("{item} in {godown}: {c}")),
+                    None => reasons.push(format!("no holdings report for {godown}")),
+                },
+            }
+        }
+        reasons.dedup();
+        (reasons.is_empty(), reasons, notes)
+    };
+
+    // 4. The push set: verified, renderable pending groups — replayed without
+    //    the held-back ones, shrunk until every needed re-book is pushable.
+    let full_render: HashMap<i64, Result<Rendered>> =
+        resolved.iter().map(|g| (g.id, render(g, &full))).collect();
+    let mut cand: HashSet<i64> = pending
+        .iter()
+        .copied()
+        .filter(|id| !broken.contains_key(id) && full_render[id].is_ok() && verify(by_id[id], &full).0)
+        .collect();
+    let pushed_plan = &pushed_only;
+    let stale = |id: i64, r: &Rendered| -> bool {
+        let booked = &data.booked[&id];
+        if booked.is_empty() {
+            // Pushed before fingerprints were recorded: compare real XML.
+            r.vouchers.iter().any(|(v, _)| data.legacy_xml.get(&(id, v.remote_id.clone())) != Some(&v.xml))
+        } else {
+            r.vouchers.len() != booked.len()
+                || r.vouchers.iter().any(|(v, fp)| !booked.iter().any(|(rid, bfp)| *rid == v.remote_id && bfp == fp))
+        }
+    };
+    let (plan_s, rebooks, bad_rebooks) = loop {
+        let plan_s = replay(&|id| !pending.contains(&id) || cand.contains(&id));
+        let mut drop: HashSet<i64> = cand.iter().copied().filter(|id| render(by_id[id], &plan_s).is_err()).collect();
+        let mut rebooks = Vec::new();
+        let mut bad = Vec::new();
+        for g in resolved.iter().filter(|g| !pending.contains(&g.id)) {
+            match render(g, &plan_s) {
+                Ok(r) if !stale(g.id, &r) => {}
+                Ok(r) if !broken.contains_key(&g.id) && verify(g, &plan_s).0 => rebooks.push((g.id, r)),
+                other => {
+                    let why = match (&other, broken.get(&g.id)) {
+                        (_, Some(b)) => b.clone(),
+                        (Err(e), _) => e.to_string(),
+                        (Ok(_), _) => verify(g, &plan_s).1.join("; "),
+                    };
+                    bad.push((g.id, why));
+                }
+            }
+        }
+        for (bid, _) in &bad {
+            let b = by_id[bid];
+            // Already stale without any candidate? Then the candidates didn't
+            // cause it (it's reported, not pulled back on).
+            let caused = match render(b, pushed_plan) {
+                Ok(r) => !stale(*bid, &r),
+                Err(_) => false,
+            };
+            if !caused {
+                continue;
+            }
+            let keys: HashSet<(String, String)> = plan_s.touched(*bid).into_iter().collect();
+            let mut hit: Vec<i64> = cand
+                .iter()
+                .copied()
+                .filter(|c| by_id[c].trade_date <= b.trade_date && plan_s.touched(*c).iter().any(|k| keys.contains(k)))
+                .collect();
+            if hit.is_empty() {
+                // Linked through a chain we can't see: be conservative.
+                hit = cand.iter().copied().filter(|c| by_id[c].trade_date <= b.trade_date).collect();
+            }
+            drop.extend(hit);
+        }
+        if drop.is_empty() {
+            break (plan_s, rebooks, bad);
+        }
+        cand.retain(|id| !drop.contains(id));
+    };
+    for (id, why) in &bad_rebooks {
+        let g = by_id[id];
+        blockers.push(format!(
+            "{} {} (pushed): its booked voucher no longer matches the FIFO replay but can't be re-booked — {why}",
+            g.investor, g.trade_date
+        ));
+    }
+
+    // 5. Previews + the ordered push items.
+    let mut vouchers: Vec<TradeVoucherPreview> = Vec::new();
+    let mut items = Vec::new();
+    let (mut ready, mut blocked, mut unverified) = (0i64, 0i64, 0i64);
+    for g in resolved.iter().filter(|g| pending.contains(&g.id)) {
+        let in_push = cand.contains(&g.id);
+        let plan = if in_push { &plan_s } else { &full };
+        let (ok, reasons, notes) = verify(g, plan);
+        let mut previews = trade::previews(g, plan);
+        let is_blocked = broken.contains_key(&g.id) || previews.iter().any(|v| v.blocked);
+        for v in &mut previews {
+            if let Some(reason) = broken.get(&g.id) {
+                v.blocked = true;
+                v.block_reason = Some(reason.clone());
+            }
+            v.verified = ok;
+            v.verify_reason = (!ok).then(|| reasons.join("; "));
+            v.overrides = notes.clone();
+            v.will_push = in_push;
+        }
+        if is_blocked {
+            blocked += 1;
+            if let Some(v) = previews.iter().find(|v| v.blocked) {
+                blockers.push(format!("{} {}: {}", g.investor, g.trade_date, v.block_reason.as_deref().unwrap_or("blocked")));
+            }
+        } else if in_push {
+            ready += 1;
+        } else {
+            unverified += 1;
+        }
+        vouchers.extend(previews);
+        if in_push {
+            if let Ok(r) = render(g, &plan_s) {
+                items.push(PushItem { group_id: g.id, date: g.trade_date, rebook: false, vouchers: r.vouchers, override_notes: notes });
+            }
+        }
+    }
+    let rebook_groups = rebooks.len() as i64;
+    for (id, r) in rebooks {
+        let g = by_id[&id];
+        let (_, _, notes) = verify(g, &plan_s);
+        let mut previews = trade::previews(g, &plan_s);
+        for v in &mut previews {
+            v.rebook = true;
+            v.verified = true;
+            v.overrides = notes.clone();
+            v.push_override_comment = g.push_override_comment.clone();
+            v.will_push = true;
+        }
+        vouchers.extend(previews);
+        items.push(PushItem { group_id: id, date: g.trade_date, rebook: true, vouchers: r.vouchers, override_notes: notes });
+    }
+    vouchers.sort_by(|a, b| a.date.cmp(&b.date).then(a.group_id.cmp(&b.group_id)).then(a.capital_gains.cmp(&b.capital_gains)));
+    items.sort_by(|a, b| a.date.cmp(&b.date).then(a.group_id.cmp(&b.group_id)));
+
+    Analysis {
+        push: TradeCompanyPush {
+            company: data.company.clone(),
+            replay_from: data.replay_from,
+            holdings,
+            godowns,
+            reports,
+            vouchers,
+            ready_groups: ready,
+            rebook_groups,
+            blocked_groups: blocked,
+            unverified_groups: unverified,
+            blockers,
+            warnings,
+            holdings_unavailable: false,
+            ready_to_push: !items.is_empty(),
+        },
+        items,
     }
 }
 
-/// Overview for the Push Trades to Tally screen: per company with pending
-/// (active, unpushed) groups, the projected holdings and voucher previews.
-#[tauri::command]
-pub async fn trade_push_overview(state: State<'_, AppState>) -> Result<TradePushSummary> {
-    let pending = pending_by_company(&state)?;
-    let today = chrono::Local::now().date_naive();
-
-    let mut companies = Vec::with_capacity(pending.len());
-    let mut warnings = Vec::new();
-    for (company, groups) in pending {
-        let label = {
-            let guard = state.db.lock().unwrap();
-            guard.as_ref().map(|c| cache::company_label(c, &company)).unwrap_or_else(|| company.clone())
-        };
-        let live = match live_masters(&state, &company).await {
-            Ok(live) => live,
-            Err(e) => {
-                warnings.push(format!(
-                    "could not read {label} from Tally ({e}); its vouchers can't be previewed until it's reachable"
-                ));
-                continue;
-            }
-        };
-        let (resolved, broken) = resolve_groups(&groups, &live);
-        let tally = match state.tally.fetch_stock_holdings_live(&live.company, today).await {
-            Ok(rows) => Some(rows),
-            Err(e) => {
-                warnings.push(format!(
-                    "could not fetch stock holdings for {label} from Tally ({e}); sell vouchers \
-                     can't be verified until it's reachable"
-                ));
-                None
-            }
-        };
-        companies.push(company_push(company, &resolved, &broken, tally.as_deref()));
+/// A company whose Tally side couldn't be read: listed, nothing pushable.
+fn unavailable(data: &CompanyData, reason: String) -> TradeCompanyPush {
+    TradeCompanyPush {
+        company: data.company.clone(),
+        replay_from: data.replay_from,
+        holdings: Vec::new(),
+        godowns: Vec::new(),
+        reports: Vec::new(),
+        vouchers: Vec::new(),
+        ready_groups: 0,
+        rebook_groups: 0,
+        blocked_groups: data.groups.iter().filter(|g| g.tally_voucher_id.is_none()).count() as i64,
+        unverified_groups: 0,
+        blockers: vec![reason],
+        warnings: Vec::new(),
+        holdings_unavailable: true,
+        ready_to_push: false,
     }
+}
 
+fn check_overrides(overrides: &[HoldingOverride]) -> Result<()> {
+    if overrides.iter().any(|o| o.comment.trim().is_empty()) {
+        return Err(Error::InvalidInput("every holdings override needs a reason".into()));
+    }
+    Ok(())
+}
+
+// --- Commands ----------------------------------------------------------------
+
+/// Overview for the Push Trades to Tally screen: per company with pending
+/// groups, the holdings comparison, the reports, and the voucher previews —
+/// computed with the user's current (unsaved) holdings `overrides`.
+#[tauri::command]
+pub async fn trade_push_overview(
+    state: State<'_, AppState>,
+    overrides: Option<Vec<HoldingOverride>>,
+) -> Result<TradePushSummary> {
+    let overrides = overrides.unwrap_or_default();
+    check_overrides(&overrides)?;
+    let datas = with_db(&state, |conn| {
+        let mut out = Vec::new();
+        for company in tdb::companies_with_pending(conn)? {
+            if let Some(d) = load_company(conn, &company)? {
+                out.push(d);
+            }
+        }
+        Ok(out)
+    })?;
+
+    let mut companies = Vec::with_capacity(datas.len());
+    let mut warnings = Vec::new();
+    for data in datas {
+        let label = with_db(&state, |c| Ok(cache::company_label(c, &data.company)))?;
+        match load_tally(&state, &data).await {
+            Ok(tally) => companies.push(analyse(&data, &tally, &overrides).push),
+            Err(e) => {
+                warnings.push(format!("could not read {label} from Tally ({e}); its vouchers can't be pushed until it's reachable"));
+                companies.push(unavailable(&data, format!("Tally unreachable: {e}")));
+            }
+        }
+    }
     Ok(TradePushSummary { companies, warnings })
 }
 
-/// Create the ready trade-group vouchers for one company (GUID) in Tally,
-/// chronologically. Masters, holdings and FIFO are re-fetched and re-rendered
-/// here (never trusting a stale preview); blocked groups are skipped. Each
-/// success is acknowledged immediately (`tally_voucher_id` + a log row).
+/// Push one company (GUID): create the verified pending vouchers and re-book
+/// the pushed ones whose allocation changed, chronologically. Everything is
+/// re-fetched and re-computed here (never trusting a stale preview). Each
+/// success is acknowledged immediately; the run stops at the first failure.
 #[tauri::command]
 pub async fn push_trade_vouchers(
     state: State<'_, AppState>,
     company: String,
+    overrides: Option<Vec<HoldingOverride>>,
 ) -> Result<Vec<TradeVoucherResult>> {
-    // 1. Snapshot this company's pending groups.
-    let groups = {
-        let guard = state.db.lock().unwrap();
-        let conn = guard
-            .as_ref()
-            .ok_or_else(|| Error::Auth("database is locked; unlock before pushing".into()))?;
-        tdb::groups_to_push(conn, &company)?
-    };
-    if groups.is_empty() {
+    let overrides = overrides.unwrap_or_default();
+    check_overrides(&overrides)?;
+    let Some(data) = with_db(&state, |conn| load_company(conn, &company))? else {
         return Ok(Vec::new());
-    }
-
-    // 2. Current names from Tally by GUID, then live holdings -> FIFO (an
-    //    unreachable holdings report means sells are short and are skipped as
-    //    blocked; buys still push).
-    let live = live_masters(&state, &company).await?;
-    let (groups, broken) = resolve_groups(&groups, &live);
-    let today = chrono::Local::now().date_naive();
-    let tally = state.tally.fetch_stock_holdings_live(&live.company, today).await.unwrap_or_default();
-    let fifo: FifoPlan = fifo_allocate(&tally, &groups);
-
-    // 3. Render every ready group (skip blocked ones silently — the overview
-    //    already surfaces them). A sell group renders two envelopes (its trade
-    //    voucher + a capital-gains voucher), pushed together and marked only
-    //    once both succeed, so the group stays pending (and idempotently
-    //    re-pushes via its stable REMOTEIDs) if either fails.
-    let mut renderable = Vec::new();
-    for g in groups.iter().filter(|g| !broken.contains_key(&g.id)) {
-        if let Ok(vouchers) = trade::render_messages(g, &fifo, &tally) {
-            renderable.push((g.id, vouchers));
-        }
-    }
-    if renderable.is_empty() {
+    };
+    let tally = load_tally(&state, &data).await?;
+    let analysis = analyse(&data, &tally, &overrides);
+    if analysis.items.is_empty() {
         return Err(Error::InvalidInput(
-            "no trade group is ready to push for this company — resolve the blockers first".into(),
+            "nothing is ready to push for this company — match the holdings (or override) and resolve the blockers first"
+                .into(),
         ));
     }
 
-    // 4. Post per group, acknowledging immediately (durable). The trade
-    //    voucher's REMOTEID is stamped on the group once all its envelopes land.
-    let mut results = Vec::with_capacity(renderable.len());
-    for (group_id, vouchers) in renderable {
-        // The trade voucher is always first; its REMOTEID is what stamps the group.
-        let trade_remote_id = vouchers[0].remote_id.clone();
-        let mut group_ok = true;
+    let mut results = Vec::with_capacity(analysis.items.len());
+    for item in analysis.items {
+        let mut ok = true;
         let mut last_response = None;
         let mut error = None;
-        for v in &vouchers {
-            let outcome = state.tally.push_voucher(&live.company, &v.xml).await;
-            let guard = state.db.lock().unwrap();
-            let conn = guard.as_ref().ok_or_else(|| Error::Auth("database is locked".into()))?;
-            match outcome {
+        for (v, fingerprint) in &item.vouchers {
+            let outcome = state.tally.push_voucher(&tally.live.company, &v.xml).await;
+            let posted = with_db(&state, |conn| match outcome {
                 Ok(body) => {
                     let parsed = crate::tally::xml::parse_voucher_response(&body);
-                    let ok = parsed.is_ok();
-                    tdb::log_trade_voucher(conn, group_id, &v.xml, Some(&body), ok)?;
-                    last_response = Some(body);
-                    if let Err(e) = parsed {
-                        group_ok = false;
-                        error = Some(e.to_string());
-                        break;
+                    tdb::log_trade_voucher(conn, item.group_id, &v.xml, Some(&body), parsed.is_ok())?;
+                    if parsed.is_ok() {
+                        tdb::record_booked_voucher(conn, item.group_id, &v.remote_id, fingerprint, &v.xml)?;
                     }
+                    Ok((Some(body), parsed.err().map(|e| e.to_string())))
                 }
                 Err(e) => {
-                    tdb::log_trade_voucher(conn, group_id, &v.xml, None, false)?;
-                    group_ok = false;
-                    error = Some(e.to_string());
-                    break;
+                    tdb::log_trade_voucher(conn, item.group_id, &v.xml, None, false)?;
+                    Ok((None, Some(e.to_string())))
                 }
+            })?;
+            last_response = posted.0;
+            if let Some(e) = posted.1 {
+                ok = false;
+                error = Some(e);
+                break;
             }
         }
-        if group_ok {
-            let guard = state.db.lock().unwrap();
-            let conn = guard.as_ref().ok_or_else(|| Error::Auth("database is locked".into()))?;
-            tdb::mark_group_pushed(conn, group_id, &trade_remote_id)?;
+        if ok {
+            with_db(&state, |conn| {
+                if !item.rebook {
+                    tdb::mark_group_pushed(conn, item.group_id, &trade_rid(item.group_id))?;
+                }
+                if !item.override_notes.is_empty() {
+                    tdb::append_push_override(conn, item.group_id, &item.override_notes.join("\n"))?;
+                }
+                Ok(())
+            })?;
         }
         results.push(TradeVoucherResult {
-            group_id,
-            ok: group_ok,
+            group_id: item.group_id,
+            rebook: item.rebook,
+            ok,
             tally_response: last_response,
             error,
         });
+        if !ok {
+            break; // later allocations depend on this one
+        }
     }
-
     Ok(results)
+}
+
+/// Upload a holdings report for one company + godown (it replaces the
+/// godown's previous report). `as_of` is the date the holdings are as of.
+#[tauri::command]
+pub fn upload_trade_holdings_report(
+    state: State<'_, AppState>,
+    company: String,
+    godown_guid: String,
+    path: String,
+    as_of: NaiveDate,
+) -> Result<i64> {
+    let path = std::path::PathBuf::from(path);
+    let bytes = std::fs::read(&path)?;
+    let report = crate::trades::holding_report::parse(&path, &bytes)?;
+    let file_name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let hash = sha256_hex_bytes(&bytes);
+    with_db(&state, |conn| {
+        let (godowns, _) = cache::read_godowns(conn, &company)?;
+        let godown = godowns
+            .iter()
+            .find(|g| g.guid == godown_guid)
+            .map(|g| g.name.clone())
+            .ok_or_else(|| Error::InvalidInput("unknown godown — refresh the push screen".into()))?;
+        tdb::save_holding_report(conn, &company, &godown_guid, &godown, &file_name, &hash, as_of, &report)
+    })
+}
+
+fn sha256_hex_bytes(b: &[u8]) -> String {
+    Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Change a holdings report's quantity column / as-of date, or map one of
+/// its rows to a stock item (`stock_item_guid: None` clears the mapping).
+#[tauri::command]
+pub fn update_trade_holdings_report(
+    state: State<'_, AppState>,
+    id: i64,
+    qty_column: Option<usize>,
+    as_of: Option<NaiveDate>,
+    map_row: Option<usize>,
+    stock_item_guid: Option<String>,
+) -> Result<()> {
+    with_db(&state, |conn| {
+        let map = match map_row {
+            None => None,
+            Some(row) => Some((
+                row,
+                match stock_item_guid.as_deref().filter(|g| !g.is_empty()) {
+                    None => None,
+                    Some(guid) => {
+                        let name = cache::stock_item_name(conn, guid)?
+                            .ok_or_else(|| Error::InvalidInput("unknown stock item".into()))?;
+                        Some((guid.to_string(), name))
+                    }
+                },
+            )),
+        };
+        tdb::update_holding_report(conn, id, qty_column, as_of, map)
+    })
+}
+
+/// Retire a holdings report.
+#[tauri::command]
+pub fn remove_trade_holdings_report(state: State<'_, AppState>, id: i64) -> Result<()> {
+    with_db(&state, |conn| tdb::remove_holding_report(conn, id))
+}
+
+/// Set (or clear, `class: None`) a stock item's instrument class — the
+/// holding-period rule its capital gains use.
+#[tauri::command]
+pub fn set_trade_instrument_class(
+    state: State<'_, AppState>,
+    stock_item_guid: String,
+    class: Option<String>,
+) -> Result<()> {
+    with_db(&state, |conn| {
+        let mut raw: HashMap<String, String> = crate::db::store::get_setting(conn, holding_period::CLASSES_KEY)?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        match class.as_deref() {
+            Some(c) => {
+                InstrumentClass::parse(c).ok_or_else(|| Error::InvalidInput(format!("unknown instrument class {c}")))?;
+                raw.insert(stock_item_guid, c.to_string());
+            }
+            None => {
+                raw.remove(&stock_item_guid);
+            }
+        }
+        crate::db::store::set_setting(conn, holding_period::CLASSES_KEY, &serde_json::to_string(&raw).unwrap_or_default())
+    })
 }
 
 #[cfg(test)]
@@ -328,6 +961,7 @@ mod tests {
     use super::*;
     use crate::models::{TallyLedger, TallyMasterRef, TradeCharge, TradeLine};
     use crate::tally::LiveCompany;
+    use crate::trades::holding_report::ParsedHoldingReport;
 
     fn group() -> TradeGroupRow {
         serde_json::from_value(serde_json::json!({
@@ -350,35 +984,112 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn resolve_group_uses_current_names_and_flags_missing_guids() {
-        let live = LiveMasters::from_lists(
-            LiveCompany { guid: "c1".into(), name: "Acme".into() },
-            vec![
-                TallyLedger { guid: "c1-l1".into(), name: "NJ India Invest".into(), ..Default::default() },
-                TallyLedger { guid: "c1-l2".into(), name: "Brokerage".into(), ..Default::default() },
-            ],
-            vec![TallyMasterRef { guid: "c1-s1".into(), name: "State Bank of India".into(), ..Default::default() }],
-            vec![TallyMasterRef { guid: "c1-g1".into(), name: "NJ Demat".into(), ..Default::default() }],
-        );
-        let mut g = group();
-        g.trades.push(TradeLine {
-            id: 1,
-            isin: None,
+    fn line(id: i64, action: &str, qty: i64, rate: i64) -> TradeLine {
+        TradeLine {
+            id,
+            isin: Some("INE062A01020".into()),
             symbol: "SBIN".into(),
             security_name: None,
-            action: "buy".into(),
+            action: action.into(),
             corporate_action: None,
-            quantity: 1,
-            rate: 1,
-            amount: 1,
+            quantity: qty,
+            rate,
+            amount: (qty * rate + 50) / 100,
             exchange: None,
             order_no: None,
             trade_ref: None,
             stock_item_guid: Some("c1-s1".into()),
-            stock_item: "SBI (old)".into(),
+            stock_item: "SBIN".into(),
             dedupe_key: String::new(),
-        });
+        }
+    }
+
+    fn live() -> LiveMasters {
+        let l = |guid: &str, name: &str| TallyLedger { guid: guid.into(), name: name.into(), ..Default::default() };
+        LiveMasters::from_lists(
+            LiveCompany { guid: "c1".into(), name: "Acme".into() },
+            vec![
+                l("c1-l1", "NJ India Invest"),
+                l("c1-l2", "Brokerage"),
+                l("c1-sh", "Shares"),
+                l("c1-stcg", "STCG"),
+                l("c1-ltcg", "LTCG"),
+                l("c1-cap", "Capitalise"),
+            ],
+            vec![TallyMasterRef { guid: "c1-s1".into(), name: "State Bank of India".into(), ..Default::default() }],
+            vec![TallyMasterRef { guid: "c1-g1".into(), name: "NJ Demat".into(), ..Default::default() }],
+        )
+    }
+
+    /// A ready group of `trades` on `date` (pushed when `voucher` is set).
+    fn ready(id: i64, date: &str, trades: Vec<TradeLine>, voucher: bool) -> TradeGroupRow {
+        let mut g = group();
+        g.id = id;
+        g.trade_date = NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap();
+        g.shares_ledger_guid = Some("c1-sh".into());
+        g.stcg_ledger_guid = Some("c1-stcg".into());
+        g.ltcg_ledger_guid = Some("c1-ltcg".into());
+        g.capital_ledger_guid = Some("c1-cap".into());
+        g.trades = trades;
+        g.tally_voucher_id = voucher.then(|| trade_rid(id));
+        g
+    }
+
+    fn snapshot(qty: i64) -> Vec<StockBatchBalance> {
+        vec![StockBatchBalance {
+            stock_item: "State Bank of India".into(),
+            godown: Some("NJ Demat".into()),
+            batch: "20200101 Pur".into(),
+            acquired: NaiveDate::from_ymd_opt(2020, 1, 1),
+            qty,
+            rate: 0,
+            value: qty * 50_000,
+        }]
+    }
+
+    fn report(qty: i64, as_of: &str) -> tdb::StoredHoldingReport {
+        tdb::StoredHoldingReport {
+            id: 7,
+            company: "c1".into(),
+            godown_guid: "c1-g1".into(),
+            godown: "NJ Demat".into(),
+            file_name: "h.csv".into(),
+            as_of: NaiveDate::parse_from_str(as_of, "%Y-%m-%d").unwrap(),
+            report: ParsedHoldingReport {
+                headers: vec!["ISIN".into(), "Qty".into()],
+                rows: vec![vec!["INE062A01020".into(), qty.to_string()]],
+                isin_col: Some(0),
+                symbol_col: None,
+                name_col: None,
+                qty_columns: vec![1],
+                qty_col: 1,
+            },
+            qty_column: 1,
+            mappings: HashMap::new(),
+            uploaded_at: String::new(),
+        }
+    }
+
+    fn data(groups: Vec<TradeGroupRow>, reports: Vec<tdb::StoredHoldingReport>) -> CompanyData {
+        let replay_from = groups.iter().filter(|g| g.tally_voucher_id.is_none()).map(|g| g.trade_date).min().unwrap();
+        let booked = groups.iter().filter(|g| g.tally_voucher_id.is_some()).map(|g| (g.id, Vec::new())).collect();
+        CompanyData {
+            company: "c1".into(),
+            replay_from,
+            groups,
+            booked,
+            legacy_xml: HashMap::new(),
+            reports,
+            classes: HashMap::new(),
+            isin_items: [("INE062A01020".to_string(), "c1-s1".to_string())].into(),
+            tickers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn resolve_group_uses_current_names_and_flags_missing_guids() {
+        let mut g = group();
+        g.trades.push(TradeLine { stock_item: "SBI (old)".into(), ..line(1, "buy", 1, 1) });
         g.charges.push(TradeCharge {
             id: 1,
             kind: "brokerage".into(),
@@ -388,8 +1099,7 @@ mod tests {
             ledger_name: Some("old".into()),
             ..serde_json::from_value(serde_json::json!({"id":0,"kind":"","name":"","amount":0})).unwrap()
         });
-
-        let (r, errors) = resolve_group(&g, &live);
+        let (r, errors) = resolve_group(&g, &live());
         assert_eq!(r.broker_ledger_name.as_deref(), Some("NJ India Invest"));
         assert_eq!(r.godown.as_deref(), Some("NJ Demat"));
         assert_eq!(r.trades[0].stock_item, "State Bank of India");
@@ -397,5 +1107,87 @@ mod tests {
         // The Shares ledger was deleted in Tally: blanked + reported.
         assert!(r.shares_ledger_name.is_none());
         assert_eq!(errors.len(), 1, "{errors:?}");
+    }
+
+    #[test]
+    fn pushes_only_when_the_holdings_report_matches() {
+        let buy = ready(1, "2026-04-01", vec![line(1, "buy", 10, 8_000_000)], false);
+        let tally = TallyData { live: live(), snapshot: snapshot(5), current: snapshot(5) };
+        // No report: held back.
+        let a = analyse(&data(vec![buy.clone()], vec![]), &tally, &[]);
+        assert!(a.items.is_empty());
+        assert_eq!(a.push.unverified_groups, 1);
+        assert_eq!(a.push.holdings[0].status, "noReport");
+        // A mismatching report: held back, with the reason.
+        let a = analyse(&data(vec![buy.clone()], vec![report(12, "2026-04-02")]), &tally, &[]);
+        assert!(a.items.is_empty());
+        assert!(a.push.vouchers[0].verify_reason.as_deref().unwrap().contains("projected 15"), "{:?}", a.push.vouchers[0]);
+        // Matching: pushable.
+        let a = analyse(&data(vec![buy.clone()], vec![report(15, "2026-04-02")]), &tally, &[]);
+        assert_eq!(a.items.len(), 1);
+        assert_eq!(a.push.holdings[0].status, "matched");
+        // A mismatch overridden with a reason: pushable, the reason carried.
+        let ov = HoldingOverride {
+            company: "c1".into(),
+            godown: "NJ Demat".into(),
+            stock_item: "State Bank of India".into(),
+            comment: "pledged shares not in report".into(),
+        };
+        let a = analyse(&data(vec![buy], vec![report(12, "2026-04-02")]), &tally, &[ov]);
+        assert_eq!(a.items.len(), 1);
+        assert_eq!(a.items[0].override_notes, vec!["State Bank of India in NJ Demat: pledged shares not in report"]);
+    }
+
+    #[test]
+    fn a_late_earlier_trade_rebooks_the_pushed_sell_after_it() {
+        // Snapshot (as of the late buy's date) holds 5 from 2020; a sell of 5 on
+        // 2026-06-01 is already pushed (it drew the 2020 lot). A 2026-04-01 buy
+        // of 10 and a 2026-05-01 sell of 5 arrive late: the May sell now takes
+        // the 2020 lot and the pushed June sell must be re-booked onto the April
+        // batch.
+        let pushed_sell = ready(3, "2026-06-01", vec![line(3, "sell", 5, 9_000_000)], true);
+        let late_buy = ready(1, "2026-04-01", vec![line(1, "buy", 10, 8_000_000)], false);
+        let late_sell = ready(2, "2026-05-01", vec![line(2, "sell", 5, 8_500_000)], false);
+        let mut d = data(vec![late_buy, late_sell, pushed_sell.clone()], vec![report(5, "2026-06-30")]);
+        // What was booked for the June sell: rendered against the old world.
+        let old_plan = fifo_allocate(&snapshot(5), &[resolve_group(&pushed_sell, &live()).0]);
+        let old = render(&resolve_group(&pushed_sell, &live()).0, &old_plan).unwrap();
+        d.booked.insert(3, old.vouchers.iter().map(|(v, fp)| (v.remote_id.clone(), fp.clone())).collect());
+        let tally = TallyData { live: live(), snapshot: snapshot(5), current: snapshot(0) };
+
+        let a = analyse(&d, &tally, &[]);
+        assert!(a.push.warnings.is_empty(), "{:?}", a.push.warnings);
+        assert_eq!(a.push.rebook_groups, 1, "{:?}", a.push.blockers);
+        let order: Vec<(i64, bool)> = a.items.iter().map(|i| (i.group_id, i.rebook)).collect();
+        assert_eq!(order, vec![(1, false), (2, false), (3, true)]);
+        let june = &a.items[2].vouchers[0].0.xml;
+        assert!(june.contains("<BATCHNAME>20260401 Pur</BATCHNAME>"), "{june}");
+
+        // Unchanged since booking: no re-book.
+        let mut d2 = data(vec![pushed_sell.clone(), ready(4, "2026-07-01", vec![line(4, "buy", 1, 1_000_000)], false)], vec![report(1, "2026-07-02")]);
+        d2.replay_from = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        d2.booked.insert(3, old.vouchers.iter().map(|(v, fp)| (v.remote_id.clone(), fp.clone())).collect());
+        let a = analyse(&d2, &tally, &[]);
+        assert_eq!(a.push.rebook_groups, 0);
+    }
+
+    #[test]
+    fn a_held_back_group_is_left_out_of_the_push_replay() {
+        // The buy's holding mismatches (no override) so it's held back; the
+        // sell that needed it is then short in the push replay — also held.
+        let buy = ready(1, "2026-04-01", vec![line(1, "buy", 10, 8_000_000)], false);
+        let sell = ready(2, "2026-04-05", vec![line(2, "sell", 12, 8_500_000)], false);
+        let tally = TallyData { live: live(), snapshot: snapshot(5), current: snapshot(5) };
+        let a = analyse(&data(vec![buy, sell], vec![report(99, "2026-04-30")]), &tally, &[]);
+        assert!(a.items.is_empty());
+    }
+
+    #[test]
+    fn foreign_stock_entries_are_flagged() {
+        let buy = ready(1, "2026-04-01", vec![line(1, "buy", 10, 8_000_000)], false);
+        // Tally now shows 7, though nothing pushed since the snapshot (5).
+        let tally = TallyData { live: live(), snapshot: snapshot(5), current: snapshot(7) };
+        let a = analyse(&data(vec![buy], vec![]), &tally, &[]);
+        assert_eq!(a.push.warnings.len(), 1, "{:?}", a.push.warnings);
     }
 }

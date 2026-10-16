@@ -1,6 +1,20 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { tradePushOverview, pushTradeVouchers } from "../../lib/ipc";
+import { open } from "@tauri-apps/plugin-dialog";
+import {
+  tradePushOverview,
+  pushTradeVouchers,
+  uploadTradeHoldingsReport,
+  updateTradeHoldingsReport,
+  removeTradeHoldingsReport,
+  setTradeInstrumentClass,
+  fetchStockItems,
+} from "../../lib/ipc";
 import type {
+  HoldingOverride,
+  HoldingRow,
+  HoldingsReportInfo,
+  InstrumentClass,
+  TallyMasterRef,
   TradeCompanyPush,
   TradePushSummary,
   TradeVoucherPreview,
@@ -8,10 +22,20 @@ import type {
   VoucherLine,
 } from "../../lib/types";
 import { useDialogs } from "../../components/dialogs";
+import { Combobox } from "../../components/Combobox";
 import { companyHue } from "../classify/transactionType";
 import { companyName } from "../../lib/companies";
 
 type Tab = "summary" | "preview";
+
+const REPORT_EXTENSIONS = ["xlsx", "xls", "csv", "tsv", "txt"];
+
+const CLASS_LABELS: Record<InstrumentClass, string> = {
+  equity: "Equity share (12 m)",
+  equityFund: "Equity fund / ETF (12 m)",
+  nonEquityFund: "Other fund — gold, intl (36 m → 12 m from 23-Jul-24)",
+  specifiedFund: "Debt fund, Sec 50AA (always short-term from Apr-23)",
+};
 
 function rupees(paise: number): string {
   return (Math.abs(paise) / 100).toLocaleString("en-IN", {
@@ -44,6 +68,15 @@ function formatDate(iso: string | null): string {
   if (isNaN(d.getTime())) return iso;
   return d.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
 }
+
+function todayIso(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+const sameKey = (o: HoldingOverride, company: string, godown: string, item: string) =>
+  o.company === company && o.godown === godown && o.stockItem.toLowerCase() === item.toLowerCase();
 
 /** A company (GUID) as a colour-coded chip showing its name. */
 function CompanyChip({ company }: { company: string }) {
@@ -80,17 +113,36 @@ function VLine({ line }: { line: VoucherLine }) {
 }
 
 function VoucherPreviewCard({ v }: { v: TradeVoucherPreview }) {
+  const held = !v.blocked && !v.willPush;
   return (
-    <div class={"push-voucher" + (v.blocked ? " blocked" : "")}>
+    <div class={"push-voucher" + (v.blocked ? " blocked" : held ? " held" : v.rebook ? " rebook" : "")}>
       <div class="push-voucher-head">
         <strong>{v.investor}</strong> · {formatDate(v.date)}
         {v.contractNo && <span class="acct-tail"> · {v.contractNo}</span>}
         {v.capitalGains && <span class="pill pill-soft"> capital gains</span>}
+        {v.rebook && (
+          <span class="push-badge rebook" title="Already pushed — its FIFO allocation changed, so it is ALTERed in Tally">
+            re-book
+          </span>
+        )}
+        {!v.blocked && v.willPush && !v.rebook && <span class="push-badge ready">will push</span>}
+        {held && <span class="push-badge none">held back</span>}
       </div>
       {v.blocked ? (
         <div class="push-blocked">⚠ {v.blockReason ?? "blocked"}</div>
       ) : (
         <>
+          {held && v.verifyReason && <div class="push-held">Holdings not matched: {v.verifyReason}</div>}
+          {v.overrides.length > 0 && (
+            <ul class="push-overrides">
+              {v.overrides.map((o, i) => (
+                <li key={i}>Override — {o}</li>
+              ))}
+            </ul>
+          )}
+          {v.pushOverrideComment && (
+            <div class="push-overrides">Pushed earlier with override: {v.pushOverrideComment}</div>
+          )}
           <div class="push-narr">{v.narration}</div>
           {v.lines.map((l, i) => (
             <VLine key={i} line={l} />
@@ -101,7 +153,26 @@ function VoucherPreviewCard({ v }: { v: TradeVoucherPreview }) {
   );
 }
 
-function StockSummaryTable({ c }: { c: TradeCompanyPush }) {
+function StatusPill({ h }: { h: HoldingRow }) {
+  if (h.overrideComment) {
+    return (
+      <span class="push-badge override" title={h.overrideComment}>
+        overridden
+      </span>
+    );
+  }
+  if (h.status === "matched") return <span class="push-badge ready">matched</span>;
+  if (h.status === "mismatch") return <span class="push-badge blocked">mismatch</span>;
+  return <span class="push-badge none">no report</span>;
+}
+
+function StockSummaryTable(props: {
+  c: TradeCompanyPush;
+  onOverride: (h: HoldingRow) => void;
+  onClearOverride: (h: HoldingRow) => void;
+  onClass: (h: HoldingRow, cls: InstrumentClass | null) => void;
+}) {
+  const { c } = props;
   if (c.holdings.length === 0) {
     return <p class="push-empty">No holdings to project for this company.</p>;
   }
@@ -111,27 +182,234 @@ function StockSummaryTable({ c }: { c: TradeCompanyPush }) {
         <tr>
           <th>Stock item</th>
           <th>Godown</th>
-          <th class="num">Tally qty</th>
-          <th class="num">+ Buys</th>
-          <th class="num">− Sells</th>
+          <th class="num">Tally now</th>
+          <th class="num">Pending ±</th>
           <th class="num">Projected</th>
+          <th class="num">Report</th>
+          <th>Status</th>
+          <th>Holding-period class</th>
+          <th />
         </tr>
       </thead>
       <tbody>
-        {c.holdings.map((h, i) => (
-          <tr key={i}>
+        {c.holdings.map((h) => (
+          <tr key={`${h.godown}|${h.stockItem}`} class={h.status === "mismatch" && !h.overrideComment ? "push-row-short" : ""}>
             <td>{h.stockItem}</td>
             <td>{h.godown}</td>
             <td class="num">{qty(h.tallyQty)}</td>
-            <td class="num">{h.netBuy ? qty(h.netBuy) : "—"}</td>
-            <td class="num">{h.netSell ? qty(h.netSell) : "—"}</td>
+            <td class="num">{h.pendingQty ? (h.pendingQty > 0 ? "+" : "") + qty(h.pendingQty) : "—"}</td>
             <td class="num">
               <strong>{qty(h.projected)}</strong>
+            </td>
+            <td class="num" title={h.asOf ? `as of ${formatDate(h.asOf)}` : undefined}>
+              {h.reportQty === null ? "—" : qty(h.reportQty)}
+            </td>
+            <td>
+              <StatusPill h={h} />
+              {h.overrideComment && <div class="push-override-note">{h.overrideComment}</div>}
+            </td>
+            <td>
+              <select
+                class="push-class"
+                disabled={!h.stockItemGuid}
+                value={h.classOverridden ? h.instrumentClass : ""}
+                onChange={(e) => {
+                  const v = (e.target as HTMLSelectElement).value;
+                  props.onClass(h, v ? (v as InstrumentClass) : null);
+                }}
+              >
+                <option value="">Auto — {CLASS_LABELS[h.instrumentClass]}</option>
+                {(Object.keys(CLASS_LABELS) as InstrumentClass[]).map((k) => (
+                  <option key={k} value={k}>
+                    {CLASS_LABELS[k]}
+                  </option>
+                ))}
+              </select>
+            </td>
+            <td>
+              {h.overrideComment ? (
+                <button class="push-link" onClick={() => props.onClearOverride(h)}>
+                  ✕ Remove override
+                </button>
+              ) : h.status !== "matched" ? (
+                <button class="push-link danger" onClick={() => props.onOverride(h)}>
+                  Override…
+                </button>
+              ) : null}
             </td>
           </tr>
         ))}
       </tbody>
     </table>
+  );
+}
+
+/** One godown's holdings report: upload / replace / remove, the quantity
+ *  column and as-of date, and mapping of rows no stock item was found for. */
+function ReportPanel(props: {
+  company: string;
+  godown: TallyMasterRef;
+  report: HoldingsReportInfo | undefined;
+  stockItems: TallyMasterRef[] | null;
+  loadStockItems: () => void;
+  onChanged: () => void;
+  onError: (e: string) => void;
+}) {
+  const { report, godown } = props;
+  const dialogs = useDialogs();
+  const [showRows, setShowRows] = useState(false);
+
+  const upload = async () => {
+    const selected = await open({
+      multiple: false,
+      title: `Holdings report for ${godown.name}`,
+      filters: [
+        { name: "Holdings reports", extensions: REPORT_EXTENSIONS },
+        { name: "All files", extensions: ["*"] },
+      ],
+    });
+    if (!selected || Array.isArray(selected)) return;
+    const asOf = await dialogs.prompt({
+      title: "Holdings as of",
+      message: `The date the holdings in this report are as of (YYYY-MM-DD). Projected holdings are compared at the close of that day; trades dated later can't be verified by it.`,
+      initial: todayIso(),
+      required: true,
+      confirmLabel: "Upload",
+    });
+    if (!asOf) return;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(asOf.trim())) {
+      props.onError("The as-of date must be YYYY-MM-DD.");
+      return;
+    }
+    try {
+      await uploadTradeHoldingsReport(props.company, godown.guid, selected, asOf.trim());
+      props.onChanged();
+    } catch (e) {
+      props.onError(String(e));
+    }
+  };
+
+  const update = async (args: Parameters<typeof updateTradeHoldingsReport>[0]) => {
+    try {
+      await updateTradeHoldingsReport(args);
+      props.onChanged();
+    } catch (e) {
+      props.onError(String(e));
+    }
+  };
+
+  const remove = async () => {
+    if (!report) return;
+    const ok = await dialogs.confirm({
+      title: "Remove holdings report",
+      message: `Remove ${report.fileName} for ${godown.name}? Its holdings will no longer be verified.`,
+      confirmLabel: "Remove",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await removeTradeHoldingsReport(report.id);
+      props.onChanged();
+    } catch (e) {
+      props.onError(String(e));
+    }
+  };
+
+  if (!report) {
+    return (
+      <div class="push-report missing">
+        <strong>{godown.name}</strong>
+        <span class="push-hint">No holdings report — its trades can't be verified.</span>
+        <button class="push-link" onClick={upload}>
+          ＋ Upload holdings report…
+        </button>
+      </div>
+    );
+  }
+  const unmapped = report.rows.filter((r) => !r.stockItemGuid && r.qty !== 0);
+  const options = (props.stockItems ?? []).map((m) => ({ value: m.guid, label: m.name }));
+  return (
+    <div class="push-report">
+      <strong>{godown.name}</strong>
+      <span class="push-hint">
+        {report.fileName} · {report.rows.length} row(s)
+      </span>
+      <label class="push-report-field">
+        as of{" "}
+        <input
+          type="date"
+          value={report.asOf}
+          onChange={(e) => {
+            const v = (e.target as HTMLInputElement).value;
+            if (v) update({ id: report.id, asOf: v });
+          }}
+        />
+      </label>
+      {report.qtyColumns.length > 1 && (
+        <label class="push-report-field">
+          quantity column{" "}
+          <select
+            value={String(report.qtyColumn)}
+            onChange={(e) => update({ id: report.id, qtyColumn: Number((e.target as HTMLSelectElement).value) })}
+          >
+            {report.qtyColumns.map((i) => (
+              <option key={i} value={String(i)}>
+                {report.headers[i] || `Column ${i + 1}`}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {unmapped.length > 0 && (
+        <button
+          class="push-link danger"
+          onClick={() => {
+            setShowRows(!showRows);
+            if (!props.stockItems) props.loadStockItems();
+          }}
+        >
+          {unmapped.length} unmapped row(s) {showRows ? "▴" : "▾"}
+        </button>
+      )}
+      <span class="push-company-spacer" />
+      <button class="push-link" onClick={upload}>
+        Replace…
+      </button>
+      <button class="push-link danger" onClick={remove}>
+        Remove
+      </button>
+      {showRows && (
+        <table class="push-table push-report-rows">
+          <thead>
+            <tr>
+              <th>ISIN</th>
+              <th>Symbol / name</th>
+              <th class="num">Qty</th>
+              <th>Stock item</th>
+            </tr>
+          </thead>
+          <tbody>
+            {report.rows
+              .filter((r) => r.qty !== 0 && (!r.stockItemGuid || r.mappedBy === "user"))
+              .map((r) => (
+                <tr key={r.index}>
+                  <td>{r.isin ?? "—"}</td>
+                  <td>{[r.symbol, r.name].filter(Boolean).join(" · ") || "—"}</td>
+                  <td class="num">{qty(r.qty)}</td>
+                  <td>
+                    <Combobox
+                      options={options}
+                      value={r.stockItemGuid ?? ""}
+                      placeholder={props.stockItems ? "Map to stock item…" : "Loading…"}
+                      onChange={(guid) => update({ id: report.id, mapRow: r.index, stockItemGuid: guid || null })}
+                    />
+                  </td>
+                </tr>
+              ))}
+          </tbody>
+        </table>
+      )}
+    </div>
   );
 }
 
@@ -141,16 +419,18 @@ export function TradeVouchersView() {
 
   const [tab, setTab] = useState<Tab>("summary");
   const [overview, setOverview] = useState<TradePushSummary | null>(null);
+  const [overrides, setOverrides] = useState<HoldingOverride[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pushingCompany, setPushingCompany] = useState<string | null>(null);
   const [results, setResults] = useState<Record<string, TradeVoucherResult[]>>({});
+  const [stockItems, setStockItems] = useState<Record<string, TallyMasterRef[]>>({});
 
-  const load = async () => {
+  const load = async (ov: HoldingOverride[] = overrides) => {
     setLoading(true);
     setError(null);
     try {
-      setOverview(await tradePushOverview());
+      setOverview(await tradePushOverview(ov));
     } catch (e) {
       setError(String(e));
       setOverview(null);
@@ -161,22 +441,87 @@ export function TradeVouchersView() {
 
   useEffect(() => {
     firstTab.current?.focus();
-    load();
+    load([]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const doPush = async (c: TradeCompanyPush) => {
-    const ok = await dialogs.confirm({
-      title: `Create vouchers for ${companyName(c.company)}`,
+  const loadStockItems = async (company: string) => {
+    try {
+      const list = await fetchStockItems(company);
+      setStockItems((s) => ({ ...s, [company]: list.items }));
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const addOverride = async (c: TradeCompanyPush, h: HoldingRow) => {
+    const what =
+      h.status === "noReport"
+        ? `${h.godown} has no holdings report`
+        : `projected ${qty(h.projected)}, report ${qty(h.reportQty ?? 0)} (as of ${formatDate(h.asOf)})`;
+    const comment = await dialogs.prompt({
+      title: `Override holdings check — ${h.stockItem}`,
       message:
-        `This will create ${c.readyGroups} trade voucher(s) in Tally for ${companyName(c.company)}, ` +
-        `in date order.\n\n` +
-        `This step CANNOT be undone — once created, vouchers live in Tally. ` +
-        `Already-pushed groups are skipped automatically.` +
-        (c.blockedGroups > 0
-          ? `\n\n${c.blockedGroups} blocked group(s) will be skipped.`
+        `${h.stockItem} in ${h.godown}: ${what}.\n\n` +
+        `Why is it safe to push anyway? The reason is stored on every voucher pushed under this override.`,
+      placeholder: "Reason (required)",
+      required: true,
+      multiline: true,
+      confirmLabel: "Continue",
+    });
+    if (!comment || !comment.trim()) return;
+    const ok = await dialogs.confirm({
+      title: "Push without a matching holding?",
+      message:
+        `Vouchers moving ${h.stockItem} in ${h.godown} will be pushed even though the holdings don't match the report. ` +
+        `An unmatched holding usually means a missing or wrong trade — the FIFO allocation and capital gains may be wrong.`,
+      confirmLabel: "Override",
+      danger: true,
+    });
+    if (!ok) return;
+    const next = [
+      ...overrides.filter((o) => !sameKey(o, c.company, h.godown, h.stockItem)),
+      { company: c.company, godown: h.godown, stockItem: h.stockItem, comment: comment.trim() },
+    ];
+    setOverrides(next);
+    await load(next);
+  };
+
+  const clearOverride = async (c: TradeCompanyPush, h: HoldingRow) => {
+    const next = overrides.filter((o) => !sameKey(o, c.company, h.godown, h.stockItem));
+    setOverrides(next);
+    await load(next);
+  };
+
+  const setClass = async (h: HoldingRow, cls: InstrumentClass | null) => {
+    if (!h.stockItemGuid) return;
+    try {
+      await setTradeInstrumentClass(h.stockItemGuid, cls);
+      await load();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const doPush = async (c: TradeCompanyPush) => {
+    const companyOverrides = overrides.filter((o) => o.company === c.company);
+    const ok = await dialogs.confirm({
+      title: `Push to Tally — ${companyName(c.company)}`,
+      message:
+        `Create ${c.readyGroups} new trade voucher group(s)` +
+        (c.rebookGroups > 0
+          ? ` and RE-BOOK ${c.rebookGroups} already-pushed group(s) — their FIFO batch allocation changed, ` +
+            `so the vouchers already in Tally will be ALTERED`
+          : "") +
+        `, in date order.\n\n` +
+        `This CANNOT be undone from here. The push stops at the first failure; a re-run resumes.` +
+        (companyOverrides.length > 0
+          ? `\n\n${companyOverrides.length} holdings override(s) apply; their reasons are stored on the vouchers.`
+          : "") +
+        (c.unverifiedGroups + c.blockedGroups > 0
+          ? `\n\n${c.unverifiedGroups + c.blockedGroups} group(s) are held back.`
           : ""),
-      confirmLabel: `Create ${c.readyGroups} voucher(s)`,
+      confirmLabel: c.rebookGroups > 0 ? `Push ${c.readyGroups} + re-book ${c.rebookGroups}` : `Push ${c.readyGroups}`,
       cancelLabel: "Cancel",
       danger: true,
     });
@@ -185,9 +530,9 @@ export function TradeVouchersView() {
     setPushingCompany(c.company);
     setError(null);
     try {
-      const res = await pushTradeVouchers(c.company);
+      const res = await pushTradeVouchers(c.company, companyOverrides);
       setResults((r) => ({ ...r, [c.company]: res }));
-      await load(); // pushed groups drop out
+      await load();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -220,6 +565,7 @@ export function TradeVouchersView() {
             Voucher Preview
           </button>
         </div>
+        {loading && overview && <span class="push-hint">Refreshing…</span>}
       </header>
 
       {error && <p class="push-error">{error}</p>}
@@ -237,43 +583,83 @@ export function TradeVouchersView() {
 
       {companies.map((c) => {
         const res = results[c.company];
-        const created = res?.filter((r) => r.ok).length ?? 0;
+        const created = res?.filter((r) => r.ok && !r.rebook).length ?? 0;
+        const rebooked = res?.filter((r) => r.ok && r.rebook).length ?? 0;
         const failed = res?.filter((r) => !r.ok) ?? [];
         return (
           <div class="push-company" key={c.company}>
             <div class="push-company-head">
               <CompanyChip company={c.company} />
               <span class="push-badge ready">{c.readyGroups} ready</span>
-              {c.blockedGroups > 0 && (
-                <span class="push-badge blocked">{c.blockedGroups} blocked</span>
+              {c.rebookGroups > 0 && <span class="push-badge rebook">{c.rebookGroups} re-book</span>}
+              {c.unverifiedGroups > 0 && (
+                <span class="push-badge none" title="Renderable, but a holding they move isn't matched">
+                  {c.unverifiedGroups} unverified
+                </span>
               )}
+              {c.blockedGroups > 0 && <span class="push-badge blocked">{c.blockedGroups} blocked</span>}
               {c.holdingsUnavailable && (
-                <span class="push-badge none" title="Tally holdings could not be fetched">
-                  holdings offline
+                <span class="push-badge none" title="Tally could not be read">
+                  Tally offline
                 </span>
               )}
               <span class="push-company-spacer" />
               <button
                 class="push-btn"
-                disabled={!c.readyToPush || pushingCompany !== null}
+                disabled={!c.readyToPush || pushingCompany !== null || loading}
                 onClick={() => doPush(c)}
               >
                 {pushingCompany === c.company
                   ? "Pushing…"
-                  : `Confirm & push ${c.readyGroups} voucher(s)`}
+                  : c.rebookGroups > 0
+                    ? `Confirm & push ${c.readyGroups} + re-book ${c.rebookGroups}`
+                    : `Confirm & push ${c.readyGroups}`}
               </button>
             </div>
 
-            {c.blockers.length > 0 && (
+            {!c.holdingsUnavailable && (
+              <p class="push-hint">
+                FIFO replayed from {formatDate(c.replayFrom)}: Tally's batches as of that day, then every voucher on
+                or after it — already-pushed ones too — in date order.
+              </p>
+            )}
+
+            {(c.warnings.length > 0 || c.blockers.length > 0) && (
               <ul class="push-warnings">
+                {c.warnings.map((b, i) => (
+                  <li key={"w" + i}>⚠ {b}</li>
+                ))}
                 {c.blockers.map((b, i) => (
-                  <li key={i}>⚠ {b}</li>
+                  <li key={"b" + i}>⚠ {b}</li>
                 ))}
               </ul>
             )}
 
+            {c.godowns.length > 0 && (
+              <div class="push-reports">
+                <h3>Holdings reports</h3>
+                {c.godowns.map((g) => (
+                  <ReportPanel
+                    key={g.guid}
+                    company={c.company}
+                    godown={g}
+                    report={c.reports.find((r) => r.godownGuid === g.guid)}
+                    stockItems={stockItems[c.company] ?? null}
+                    loadStockItems={() => loadStockItems(c.company)}
+                    onChanged={() => load()}
+                    onError={setError}
+                  />
+                ))}
+              </div>
+            )}
+
             {tab === "summary" ? (
-              <StockSummaryTable c={c} />
+              <StockSummaryTable
+                c={c}
+                onOverride={(h) => addOverride(c, h)}
+                onClearOverride={(h) => clearOverride(c, h)}
+                onClass={setClass}
+              />
             ) : (
               <div class="push-vouchers">
                 {c.vouchers.map((v) => (
@@ -285,14 +671,15 @@ export function TradeVouchersView() {
             {res && (
               <div class="push-results">
                 <h3>
-                  Push complete — {created} created
+                  Push {failed.length > 0 ? "stopped" : "complete"} — {created} created, {rebooked} re-booked
                   {failed.length > 0 ? `, ${failed.length} failed` : ""}.
                 </h3>
                 {failed.length > 0 && (
                   <ul class="push-fail-list">
                     {failed.map((f) => (
                       <li key={f.groupId}>
-                        Group #{f.groupId}: {f.error ?? "failed"}
+                        Group #{f.groupId}
+                        {f.rebook ? " (re-book)" : ""}: {f.error ?? "failed"} — later vouchers were not pushed.
                       </li>
                     ))}
                   </ul>

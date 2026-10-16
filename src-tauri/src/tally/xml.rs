@@ -368,26 +368,40 @@ pub fn alter_stock_tickers_envelope(company: &str, stock_item: &str, nse: &str, 
     )
 }
 
-/// Envelope requesting **every stock item's batch allocations, company-wide,
-/// as of `as_of`** — Tally reports a batch's `OPENINGBALANCE` etc. as the
-/// balance carried into the `SVFROMDATE`..`SVTODATE` period, so passing the
-/// same date for both yields a point-in-time snapshot (the day's opening =
-/// the closing of everything before it). **Verified against a live Tally**
-/// (payload supplied by the app's user): a `StockItem` collection fetching
-/// `Name` and the wildcarded `BatchAllocations.*` — unlike the per-item
-/// `Batches` collection tried first, this one **does** carry `GODOWNNAME` per
-/// batch, closing the godown gap.
-pub fn stock_holdings_request(company: &str, as_of: chrono::NaiveDate) -> String {
+/// Envelope requesting the **batch-wise holding of the given stock items as
+/// of `as_of`**, per godown. **Verified against a live Tally (2026-10-17,
+/// Dummy company)**: one `Batch` collection per stock item (`CHILDOF` the
+/// item — a `Batch` collection without `CHILDOF` returns nothing), merged into
+/// a single request by a union collection (`<COLLECTION>` children). With
+/// `SVFROMDATE` = `SVTODATE` = `as_of`, a batch's `OPENINGBALANCE` /
+/// `OPENINGVALUE` are its quantity / cost carried into that day — the closing
+/// of everything **before** `as_of` (vouchers dated `as_of` are excluded) —
+/// and a batch name held in two godowns comes back as two rows, each with its
+/// `GODOWNNAME`. This replaces a `StockItem` + `BatchAllocations.*` request,
+/// which only ever returned the batches typed into the stock item *master* as
+/// opening balances, never batches created by vouchers.
+pub fn stock_holdings_request(company: &str, items: &[String], as_of: chrono::NaiveDate) -> String {
     let date = as_of.format("%Y%m%d").to_string();
+    let methods = "<NATIVEMETHOD>Name</NATIVEMETHOD><NATIVEMETHOD>Parent</NATIVEMETHOD>\
+                   <NATIVEMETHOD>MfdOn</NATIVEMETHOD><NATIVEMETHOD>GodownName</NATIVEMETHOD>\
+                   <NATIVEMETHOD>OpeningBalance</NATIVEMETHOD><NATIVEMETHOD>OpeningValue</NATIVEMETHOD>";
+    let mut union = String::new();
+    let mut parts = String::new();
+    for (i, item) in items.iter().enumerate() {
+        union.push_str(&format!("<COLLECTION>TBBatch{i}</COLLECTION>"));
+        parts.push_str(&format!(
+            "<COLLECTION NAME=\"TBBatch{i}\"><TYPE>Batch</TYPE><CHILDOF>{}</CHILDOF>{methods}</COLLECTION>\n",
+            escape(item)
+        ));
+    }
     format!(
         r#"<ENVELOPE>
     <HEADER>
         <VERSION>1</VERSION>
         <TALLYREQUEST>Export</TALLYREQUEST>
         <TYPE>Collection</TYPE>
-        <ID>CustomBatchGodownStock</ID>
+        <ID>TBBatchHoldings</ID>
     </HEADER>
-
     <BODY>
         <DESC>
             <STATICVARIABLES>
@@ -396,19 +410,11 @@ pub fn stock_holdings_request(company: &str, as_of: chrono::NaiveDate) -> String
                 <SVFROMDATE TYPE="Date">{date}</SVFROMDATE>
                 <SVTODATE TYPE="Date">{date}</SVTODATE>
             </STATICVARIABLES>
-
             <TDL>
                 <TDLMESSAGE>
-
-                    <COLLECTION NAME="CustomBatchGodownStock" ISMODIFY="No">
-                        <TYPE>StockItem</TYPE>
-                        <NATIVEMETHOD>Name</NATIVEMETHOD>
-                        <NATIVEMETHOD>BatchAllocations.*</NATIVEMETHOD>
-                    </COLLECTION>
-
-                </TDLMESSAGE>
+                    <COLLECTION NAME="TBBatchHoldings">{union}</COLLECTION>
+{parts}                </TDLMESSAGE>
             </TDL>
-
         </DESC>
     </BODY>
 </ENVELOPE>"#,
@@ -416,22 +422,20 @@ pub fn stock_holdings_request(company: &str, as_of: chrono::NaiveDate) -> String
     )
 }
 
-/// Parse the company-wide stock-item/batch response into typed rows. Each
-/// `<STOCKITEM NAME="...">` carries zero or more `<BATCHALLOCATIONS.LIST>`
-/// children (`BATCHNAME`, `GODOWNNAME`, `MFDON`, `OPENINGBALANCE` — the
-/// balance as of the snapshot date; `OPENINGVALUE`/`OPENINGRATE` are ignored,
-/// a batch's rate in the rendered voucher always comes from the trade line's
-/// own rate, never the Tally balance). A zero-balance batch, or a `STOCKITEM`
-/// with no batches at all (`<BATCHALLOCATIONS.LIST> </BATCHALLOCATIONS.LIST>`,
-/// e.g. an item never yet purchased), contributes no row.
+/// Parse the batch-holdings response into typed rows: each `<BATCH>` carries
+/// `NAME`, `PARENT` (the stock item), `GODOWNNAME`, `MFDON`, `OPENINGBALANCE`
+/// (quantity as of the snapshot date) and `OPENINGVALUE` (its cost, negative
+/// for an asset — kept absolute in paise). A zero-balance batch contributes no
+/// row.
 pub fn parse_stock_holdings(xml: &str) -> Result<Vec<crate::models::StockBatchBalance>> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
 
     let mut rows = Vec::new();
-    let mut stock_item: Option<String> = None;
     let mut in_batch = false;
-    let mut batch_name: Option<String> = None;
+    let mut attr_name: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut item: Option<String> = None;
     let mut godown: Option<String> = None;
     let mut mfdon: Option<String> = None;
     let mut qty: Option<i64> = None;
@@ -445,11 +449,10 @@ pub fn parse_stock_holdings(xml: &str) -> Result<Vec<crate::models::StockBatchBa
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => {
                 let t = local_name(e.name().as_ref());
-                if t == "STOCKITEM" {
-                    stock_item = attr(&e, "NAME");
-                } else if t == "BATCHALLOCATIONS.LIST" {
+                if t == "BATCH" {
                     in_batch = true;
-                    (batch_name, godown, mfdon, qty, value) = (None, None, None, None, None);
+                    attr_name = attr(&e, "NAME");
+                    (name, item, godown, mfdon, qty, value) = (None, None, None, None, None, None);
                 } else if in_batch {
                     field = Some(t);
                 }
@@ -457,32 +460,29 @@ pub fn parse_stock_holdings(xml: &str) -> Result<Vec<crate::models::StockBatchBa
             Ok(Event::Text(t)) => {
                 if let Some(f) = field.as_deref() {
                     let val = t.unescape().unwrap_or_default().trim().to_string();
-                    if val.is_empty() {
-                        buf.clear();
-                        continue;
-                    }
-                    match f {
-                        "BATCHNAME" => batch_name = Some(val),
-                        "GODOWNNAME" => godown = Some(val),
-                        "MFDON" => mfdon = Some(val),
-                        "OPENINGBALANCE" if qty.is_none() => qty = parse_stock_qty(&val),
-                        // Batch acquisition cost (Tally stores it negative for an
-                        // asset); kept absolute in paise for the demerger split.
-                        "OPENINGVALUE" if value.is_none() => value = parse_amount(&val).map(i64::abs),
-                        _ => {}
+                    if !val.is_empty() {
+                        match f {
+                            "NAME" => name = Some(val),
+                            "PARENT" => item = Some(val),
+                            "GODOWNNAME" => godown = Some(val),
+                            "MFDON" => mfdon = Some(val),
+                            "OPENINGBALANCE" => qty = parse_stock_qty(&val),
+                            "OPENINGVALUE" => value = parse_amount(&val).map(i64::abs),
+                            _ => {}
+                        }
                     }
                 }
             }
             Ok(Event::End(e)) => {
                 let t = local_name(e.name().as_ref());
-                if t == "BATCHALLOCATIONS.LIST" {
+                if t == "BATCH" {
                     let q = qty.take().unwrap_or(0);
                     if q != 0 {
-                        if let Some(item) = stock_item.clone() {
+                        if let Some(stock_item) = item.take() {
                             rows.push(crate::models::StockBatchBalance {
-                                stock_item: item,
+                                stock_item,
                                 godown: godown.take(),
-                                batch: batch_name.take().unwrap_or_default(),
+                                batch: name.take().or(attr_name.take()).unwrap_or_default(),
                                 acquired: mfdon.take().as_deref().and_then(parse_tally_date),
                                 qty: q,
                                 rate: 0,
@@ -491,8 +491,6 @@ pub fn parse_stock_holdings(xml: &str) -> Result<Vec<crate::models::StockBatchBa
                         }
                     }
                     in_batch = false;
-                } else if t == "STOCKITEM" {
-                    stock_item = None;
                 }
                 field = None;
             }
@@ -1101,89 +1099,57 @@ mod tests {
 
     #[test]
     fn parses_stock_holdings() {
-        // Real CustomBatchGodownStock response shape (verified against a live
-        // Tally): company-wide stock items, each with 0+ batch allocations.
-        let xml = r#"<ENVELOPE>
- <HEADER>
-  <VERSION>1</VERSION>
-  <STATUS>1</STATUS>
- </HEADER>
- <BODY>
-  <DATA>
-   <COLLECTION ISMSTDEPTYPE="Yes" MSTDEPTYPE="512">
-    <STOCKITEM NAME="Gold Bar (999) 5 Gms" RESERVEDNAME="">
-     <LANGUAGENAME.LIST>
-      <NAME.LIST TYPE="String">
-       <NAME>Gold Bar (999) 5 Gms</NAME>
-      </NAME.LIST>
-      <LANGUAGEID TYPE="Number"> 1033</LANGUAGEID>
-     </LANGUAGENAME.LIST>
-     <BATCHALLOCATIONS.LIST>     </BATCHALLOCATIONS.LIST>
-    </STOCKITEM>
-    <STOCKITEM NAME="Larsen &amp; Toubro Ltd" RESERVEDNAME="">
-     <HASMFGDATE TYPE="Logical">Yes</HASMFGDATE>
-     <LANGUAGENAME.LIST>
-      <NAME.LIST TYPE="String">
-       <NAME>Larsen &amp; Toubro Ltd</NAME>
-      </NAME.LIST>
-      <LANGUAGEID TYPE="Number"> 1033</LANGUAGEID>
-     </LANGUAGENAME.LIST>
-     <BATCHALLOCATIONS.LIST>
-      <MFDON>20230515</MFDON>
-      <GODOWNNAME>NJ India Invest Pvt Ltd</GODOWNNAME>
-      <BATCHNAME>20230515 Pur</BATCHNAME>
-      <OPENINGBALANCE> 6 Nos</OPENINGBALANCE>
-      <OPENINGVALUE>-2581.59</OPENINGVALUE>
-      <OPENINGRATE>430.27/Nos</OPENINGRATE>
-      <EXPIRYPERIOD/>
-     </BATCHALLOCATIONS.LIST>
-     <BATCHALLOCATIONS.LIST>
-      <MFDON>20230606</MFDON>
-      <GODOWNNAME>NJ India Invest Pvt Ltd</GODOWNNAME>
-      <BATCHNAME>20230606 Pur</BATCHNAME>
-      <OPENINGBALANCE> 30 Nos</OPENINGBALANCE>
-      <OPENINGVALUE>-13264.88</OPENINGVALUE>
-      <OPENINGRATE>442.16/Nos</OPENINGRATE>
-      <EXPIRYPERIOD/>
-     </BATCHALLOCATIONS.LIST>
-    </STOCKITEM>
-    <STOCKITEM NAME="Zero Held Ltd" RESERVEDNAME="">
-     <LANGUAGENAME.LIST>
-      <NAME.LIST TYPE="String">
-       <NAME>Zero Held Ltd</NAME>
-      </NAME.LIST>
-      <LANGUAGEID TYPE="Number"> 1033</LANGUAGEID>
-     </LANGUAGENAME.LIST>
-     <BATCHALLOCATIONS.LIST>
-      <MFDON>20200101</MFDON>
-      <GODOWNNAME>Zerodha</GODOWNNAME>
-      <BATCHNAME>20200101 Pur</BATCHNAME>
-      <OPENINGBALANCE>0 Nos</OPENINGBALANCE>
-      <OPENINGVALUE>0.00</OPENINGVALUE>
-      <OPENINGRATE>0.00/Nos</OPENINGRATE>
-      <EXPIRYPERIOD/>
-     </BATCHALLOCATIONS.LIST>
-    </STOCKITEM>
-   </COLLECTION>
-  </DATA>
- </BODY>
-</ENVELOPE>"#;
+        // Real response shape (live Tally, Dummy company, 2026-10-17): a union
+        // of per-item Batch collections; a batch name held in two godowns is
+        // two rows.
+        let xml = r#"<ENVELOPE><HEADER><VERSION>1</VERSION><STATUS>1</STATUS></HEADER><BODY><DATA><COLLECTION>
+    <BATCH NAME="20260410a Pur" RESERVEDNAME="">
+     <MFDON TYPE="Date">20260410</MFDON>
+     <NAME TYPE="String">20260410a Pur</NAME>
+     <PARENT TYPE="String">Larsen &amp; Toubro Ltd</PARENT>
+     <GODOWNNAME TYPE="String">NJ</GODOWNNAME>
+     <OPENINGBALANCE TYPE="Quantity"> 9.00 Nos</OPENINGBALANCE>
+     <OPENINGVALUE TYPE="Amount">-918.00</OPENINGVALUE>
+    </BATCH>
+    <BATCH NAME="20260410b Pur" RESERVEDNAME="">
+     <MFDON TYPE="Date">20260410</MFDON>
+     <NAME TYPE="String">20260410b Pur</NAME>
+     <PARENT TYPE="String">Larsen &amp; Toubro Ltd</PARENT>
+     <GODOWNNAME TYPE="String">Main Location</GODOWNNAME>
+     <OPENINGBALANCE TYPE="Quantity"> 2.00 Nos</OPENINGBALANCE>
+     <OPENINGVALUE TYPE="Amount">-230.00</OPENINGVALUE>
+    </BATCH>
+    <BATCH NAME="20260301 Pur" RESERVEDNAME="">
+     <MFDON TYPE="Date">20260301</MFDON>
+     <NAME TYPE="String">20260301 Pur</NAME>
+     <PARENT TYPE="String">Larsen &amp; Toubro Ltd</PARENT>
+     <GODOWNNAME TYPE="String">NJ</GODOWNNAME>
+     <OPENINGBALANCE TYPE="Quantity">0.00 Nos</OPENINGBALANCE>
+     <OPENINGVALUE TYPE="Amount">0.00</OPENINGVALUE>
+    </BATCH>
+   </COLLECTION></DATA></BODY></ENVELOPE>"#;
         let rows = parse_stock_holdings(xml).unwrap();
-        // "Gold Bar" has no batches at all; "Zero Held" has one but at zero
-        // balance — neither contributes a row. Two rows from ITC Ltd.
-        assert_eq!(rows.len(), 2);
-        // The `NAME` attribute is XML-escaped (`&amp;`) and must be decoded so
-        // it matches our stored stock-item name "Larsen & Toubro Ltd".
+        assert_eq!(rows.len(), 2, "zero-balance batches are dropped");
         assert_eq!(rows[0].stock_item, "Larsen & Toubro Ltd");
-        assert_eq!(rows[0].batch, "20230515 Pur");
-        assert_eq!(rows[0].godown.as_deref(), Some("NJ India Invest Pvt Ltd"));
-        assert_eq!(rows[0].acquired.map(|d| d.to_string()).as_deref(), Some("2023-05-15"));
-        assert_eq!(rows[0].qty, 6);
-        assert_eq!(rows[0].rate, 0); // ignored — batch rate always comes from the trade line
-        assert_eq!(rows[0].value, 258159); // |OPENINGVALUE| in paise, the demerger cost basis
-        assert_eq!(rows[1].batch, "20230606 Pur");
-        assert_eq!(rows[1].qty, 30);
-        assert_eq!(rows[1].value, 1326488);
+        assert_eq!(rows[0].batch, "20260410a Pur");
+        assert_eq!(rows[0].godown.as_deref(), Some("NJ"));
+        assert_eq!(rows[0].acquired.map(|d| d.to_string()).as_deref(), Some("2026-04-10"));
+        assert_eq!((rows[0].qty, rows[0].value), (9, 91_800));
+        assert_eq!(rows[1].godown.as_deref(), Some("Main Location"));
+        assert_eq!((rows[1].qty, rows[1].value), (2, 23_000));
+    }
+
+    #[test]
+    fn stock_holdings_request_unions_one_batch_collection_per_item() {
+        let xml = stock_holdings_request(
+            "Acme & Co",
+            &["SBIN".to_string(), "L&T".to_string()],
+            chrono::NaiveDate::from_ymd_opt(2026, 6, 11).unwrap(),
+        );
+        assert!(xml.contains("<SVCURRENTCOMPANY>Acme &amp; Co</SVCURRENTCOMPANY>"));
+        assert!(xml.contains("<SVFROMDATE TYPE=\"Date\">20260611</SVFROMDATE>"));
+        assert!(xml.contains("<COLLECTION>TBBatch0</COLLECTION><COLLECTION>TBBatch1</COLLECTION>"));
+        assert!(xml.contains("<TYPE>Batch</TYPE><CHILDOF>L&amp;T</CHILDOF>"));
     }
 
     #[test]

@@ -255,26 +255,25 @@ impl TallyClient {
         self.fetch_masters_named(&company, MasterKind::Godown).await
     }
 
-    /// Batch-wise closing stock of every stock item, company-wide, as of
-    /// `as_of` (trade push: FIFO source + the Stock Summary baseline; corporate
-    /// actions: the holding at an ex-date), for a company resolved live. Always
-    /// fetched live — never cached. Stock items and godowns come back under
-    /// their *current* Tally names (match them via the same [`LiveMasters`]).
+    /// Batch-wise holding of every stock item of the company, per godown, as
+    /// of `as_of` — the quantity / cost carried into that day, i.e. every
+    /// voucher dated before it (trade push: the replay snapshot + "Tally now";
+    /// corporate actions: the holding at an ex-date). The stock items come from
+    /// the live masters (one `Batch` collection per item, sent in chunks).
+    /// Always fetched live — never cached; names are Tally's current ones.
     pub async fn fetch_stock_holdings_live(
         &self,
-        company: &LiveCompany,
+        live: &LiveMasters,
         as_of: chrono::NaiveDate,
     ) -> Result<Vec<crate::models::StockBatchBalance>> {
-        self.fetch_stock_holdings_named(&company.name, as_of).await
-    }
-
-    async fn fetch_stock_holdings_named(
-        &self,
-        company: &str,
-        as_of: chrono::NaiveDate,
-    ) -> Result<Vec<crate::models::StockBatchBalance>> {
-        let response = self.post_xml(super::xml::stock_holdings_request(company, as_of)).await?;
-        super::xml::parse_stock_holdings(&response)
+        let items: Vec<String> = live.stock_item_list.iter().map(|m| m.name.clone()).collect();
+        let mut rows = Vec::new();
+        for chunk in items.chunks(200) {
+            let response =
+                self.post_xml(super::xml::stock_holdings_request(&live.company.name, chunk, as_of)).await?;
+            rows.extend(super::xml::parse_stock_holdings(&response)?);
+        }
+        Ok(rows)
     }
 
     /// Every stock item of a company with its NSE/BSE ticker fields (the Tally

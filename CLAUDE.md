@@ -54,7 +54,7 @@ Strict layering in the Rust backend (`src-tauri/src/lib.rs` documents it):
 | `commands/` | Tauri IPC handlers. Thin: validate, delegate, map errors. No business logic here. |
 | `csv_import/` | Bank-agnostic statement parsing, signal-based (no per-bank templates). Submodules: `delimiter` (single/multi-char detection), `fixed_width` (column-aligned + multipage statements), `table` (transaction-region isolation, date/amount predicates), `columns` (synonym→data column mapping incl. reference + running balance), `amount` (paise parsing, Cr/Dr), `entity` (account/card no), `balances` (summary opening/closing/totals/counts). `extract_table` isolates the raw table (headers + body + metadata lines) and is the shared layout/region foundation under both `parse` (→`ParsedStatement`) and the expense parser. |
 | `expense/` | Expense-report import. Reuses `csv_import::extract_table`, then `columns` maps the report's columns onto its own targets (date, **account** = "home account", amount, particulars, category, tags, comment; leftover columns → metadata), and `matching` greedily, one-to-one matches rows to imported statement entries by **account+date+amount** (particulars a weak tie-breaker). Pure; DB lookups (`suggest_ledger`, candidate entries) are wired in `commands/expense`. |
-| `trades/` | Trade import (a separate, independent module reusing only the Tally utilities): parses broker **contract notes** — the only source with a full charge breakdown — into **trade groups**. Formats: the Zerodha `<contract_note>` XML export (`zerodha_xml`), contract notes saved as workbooks (`contract_sheet`, via `sheet` = calamine→string grids), and **PDF** contract notes converted to Markdown by an external tool (docling) then parsed by `contract_md` (broker/format-agnostic — keys off two universal table archetypes: per-ISIN WAP summary, or order-level rows). PDF support: `convert` (shells out to the user's configured converter via `spawn_blocking`), `pdf_text` (recovers client metadata from the PDF's own text layer to complement docling's tables), `markdown` (GitHub-table/text block splitter). Shared: `value` (money/rate/qty/date + Cr/Dr parsing), `charges` (charge label → normalized kind), `charge_split` (splitting a group's aggregated charges across its scrips — evenly / proportional-by-value / custom), `matching` (investor→company incl. FY-suffix disambiguation, broker/shares/charge/godown/stock-item/STCG/LTCG suggestions). Trade `amount` is always derived as `qty × WAP-before-brokerage` (never the printed after-brokerage total), reconciled against the printed pay-in/pay-out obligation. **Capital gains**: charges are per-charge **deductible** (all but STT); on a buy they fold into cost of acquisition, on a sell a separate capital-gains voucher books the LTCG/STCG gain (per-FIFO-batch holding period) against the Shares + capital + STCG/LTCG ledgers. **Only contract notes are imported** (pdf / xml / xlsx / xls / csv / md); transaction *reports* — and with them corporate actions, IPO allotments and off-market transfers — are **parked** (rejected at import; the old `report` parser was removed). `reconcile` checks every parse format-independently (completeness, `qty × rate ≈ amount`, trades vs obligation, obligation − charges vs net); `ai_fix` is the **Claude Code fallback** for files that fail it (see *Trade module*). Pure; DB context is wired in `commands/trades`; persistence in `db/trades.rs`. See *Trade module* below. |
+| `trades/` | Trade import (a separate, independent module reusing only the Tally utilities): parses broker **contract notes** — the only source with a full charge breakdown — into **trade groups**. Formats: the Zerodha `<contract_note>` XML export (`zerodha_xml`), contract notes saved as workbooks (`contract_sheet`, via `sheet` = calamine→string grids), and **PDF** contract notes converted to Markdown by an external tool (docling) then parsed by `contract_md` (broker/format-agnostic — keys off two universal table archetypes: per-ISIN WAP summary, or order-level rows). PDF support: `convert` (shells out to the user's configured converter via `spawn_blocking`), `pdf_text` (recovers client metadata from the PDF's own text layer to complement docling's tables), `markdown` (GitHub-table/text block splitter). Shared: `value` (money/rate/qty/date + Cr/Dr parsing), `charges` (charge label → normalized kind), `charge_split` (splitting a group's aggregated charges across its scrips — evenly / proportional-by-value / custom), `holdings` (the push FIFO **replay**: batch draws, same-day cost-suffixed receipt batches, corporate-action lots, projected holdings), `holding_period` (calendar-month LTCG/STCG test + per-instrument-class rule table), `holding_report` (broker-agnostic holdings-report parser for the push quantity gate), `matching` (investor→company incl. FY-suffix disambiguation, broker/shares/charge/godown/stock-item/STCG/LTCG suggestions). Trade `amount` is always derived as `qty × WAP-before-brokerage` (never the printed after-brokerage total), reconciled against the printed pay-in/pay-out obligation. **Capital gains**: charges are per-charge **deductible** (all but STT); on a buy they fold into cost of acquisition, on a sell a separate capital-gains voucher books the LTCG/STCG gain (per-FIFO-batch holding period) against the Shares + capital + STCG/LTCG ledgers. **Only contract notes are imported** (pdf / xml / xlsx / xls / csv / md); transaction *reports* — and with them corporate actions, IPO allotments and off-market transfers — are **parked** (rejected at import; the old `report` parser was removed). `reconcile` checks every parse format-independently (completeness, `qty × rate ≈ amount`, trades vs obligation, obligation − charges vs net); `ai_fix` is the **Claude Code fallback** for files that fail it (see *Trade module*). Pure; DB context is wired in `commands/trades`; persistence in `db/trades.rs`. See *Trade module* below. |
 | `corporate_actions/` | **Corporate actions from the BharatStock API** (pure except `api`): `api` (HTTPS client — `GET /v1/stocks/{ticker}?exchange=` resolve, `GET /v1/stocks/{symbol}/corporate-actions` paged; responses classified quota / invalid key / not found / network), `keys` (rotation across several free-tier keys, 25 requests per key per UTC day), `nse` (**NSE's public corporate-actions feed** — `nseindia.com/api/corporates-corporateActions?index=equities|sme&symbol=`, a symbol's whole history, no key/quota; the primary source), `listings` (NSE's `EQUITY_L`/`SME_EQUITY_L` + BSE's daily bhavcopy — key-less ISIN ↔ NSE/BSE ticker index, downloaded once a day), `isin` (shape + Luhn check digit), `names` (Tally stock name vs API company name agreement), `subject` (API type + subject text → kind; suggested ratio/price), `eligibility` (holding at the close before the ex-date, per godown). `CaActionInputs`/`CaHoldingInputs`, `missing_inputs`, `holding_qty`. DB context in `commands/corporate_actions`, persistence in `db/corporate_actions.rs`. See *Corporate actions module*. |
 | `ingest/` | Import reconciliation (pure logic, given DB/Tally context by the command layer): `entity` (mask-aware account matching), `dedupe` (idempotency keys), `balance` (continuity + per-row running-balance flags, kept-rows-only), `contra` (same-company inter-account transfer detection — narration mentions another account by masked last-4 or full account number, via `account_in_runs`), `fund_transfer` (cross-company transfer detection — same account-number narration signal as contra, counterpart in another company). |
 | `learn/` | **Human-in-the-loop assignment learner** (pure, domain-agnostic, reusable): `clean` (noise stripping + keyword extraction; `name_keywords` keeps short numbers like FY suffixes), `features` (namespaced, weighted, L2-normalised sparse context vectors), `knn` (kNN vote over remembered decisions + idf name match vs the candidate masters; **abstains** on doubt and returns ranked suggestions), `Outcome`/`rewards_for` (review action → signed reward). Masters are labels by **Tally GUID**. Domain adapter for trades: `trades::classify`; persistence: `db::learn`. See *Auto-classify (assignment learner)*. |
@@ -506,19 +506,73 @@ pending by design.
 ### Push Trades to Tally (screen **Alt+U**, `TradeVouchersView`)
 
 A dedicated push screen for the trade module (separate from the bank
-**Push to Tally**), driven by two commands (`commands/trade_vouchers.rs`).
-Grouped **by company**, with **two tabs** and a **per-company confirm**:
+**Push to Tally**), driven by `commands/trade_vouchers.rs` (`trade_push_overview
+(overrides)`, `push_trade_vouchers(company, overrides)`, the holdings-report
+commands and `set_trade_instrument_class`). Grouped **by company**, with **two
+tabs** and a **per-company confirm**. Rebuilt 2026-10-17 around these rules:
 
-- **Stock Summary** tab: per (stock item, godown) the projected holding —
-  Tally's closing qty **+ pending net buys − net sells** (`trades::holdings::
-  project_holdings`) — for the user to eyeball against the broker's holding
-  report before confirming. **All corporate actions are folded in** the same way
-  the push does: bonus/rights-issue receipts add quantity, a demerger creates
-  the demerged company's shares (apportioned across the parent's godowns, parent
-  unchanged), and a split re-scales the quantity by its ratio.
-- **Voucher Preview** tab: each pending group rendered to a structured
-  `TradeVoucherPreview` (party/shares/charge lines + batch allocations);
-  blocked groups show their reason.
+- **Accurate FIFO by full replay** (`trades::holdings::fifo_allocate`, see
+  *Batches*). The replay starts at `D` = the earliest **pending** group's date:
+  Tally's batch snapshot is fetched **as of `D`** (the opening of `D` = every
+  voucher before it, ours and the user's), then **every** active group dated
+  on/after `D` — already-pushed ones too (`db::trades::groups_for_replay`) — is
+  replayed in date order. So a missing earlier trade imported late re-orders the
+  consumption of everything after it.
+- **Re-booking**: each pushed group in the window is re-rendered against the
+  replay; its **fingerprint** (SHA-256 of a *GUID-canonical* render —
+  `canonical_group` swaps every master name for its GUID, so a rename alone never
+  counts) is compared with the one stored when it was booked
+  (`trade_booked_vouchers`; groups pushed before that table fall back to their
+  last successful XML in `trade_voucher_log`). A difference **re-books** it: the
+  same stable REMOTEID is posted again with `ACTION="Create"`, which Tally
+  applies as an ALTER (**verified live 2026-10-17**: the response reports
+  `ALTERED 1`, the voucher keeps its master id, no duplicate). The confirm
+  dialog names the re-book count. (Tally exports its own GUID-style REMOTEID,
+  not ours — don't look a voucher up by our REMOTEID in an export.)
+- **Holdings gate** (qty only): the user uploads a **holdings report per godown
+  (demat)** — xlsx/xls/csv/tsv/txt, parsed broker-agnostically by
+  `trades::holding_report` (header row with a quantity column + ISIN / symbol /
+  name; every quantity-like column offered, the most total-like preselected and
+  switchable; as-of date editable) and stored in `trade_holding_reports` (one
+  active per company + godown). Report rows map to stock items by the user's
+  mapping, else ISIN (as assigned on trade lines), else NSE/BSE ticker
+  (`ca_stock_items`), else equal name; unmapped rows are listed for manual
+  mapping. **Every** holding of the replayed groups' godowns is compared at the
+  report's as-of close (replayed projection vs report). A pending group pushes
+  only if every holding it moves is **matched** and it is dated on/before the
+  report — or the holding is **overridden** (friction: required multi-line
+  reason prompt + red confirm; overrides live on the screen until pushed and are
+  re-checked server-side; the reason is appended to
+  `trade_groups.push_override_comment` of every group pushed under it and shown
+  on the push screen and Classify Trades).
+- **Partial push**: the push set = verified, renderable pending groups,
+  **replayed without the held-back ones** (so nothing pushed ever draws on a
+  batch a held-back group would create; a group that goes short without them is
+  dropped too). A pushed group needing a re-book that is itself unverified pulls
+  back the pending groups that caused it (same holding, dated on/before it);
+  one already stale without any pending group is reported, not re-booked.
+  New vouchers and re-books post **in date order** and the run **stops at the
+  first failure** (later allocations depend on earlier ones); every success is
+  acknowledged immediately (`trade_booked_vouchers` row + `trade_voucher_log`;
+  a new group's `tally_voucher_id` once all its vouchers land), so a re-run
+  resumes. The pure core is `analyse(CompanyData, TallyData, overrides)`.
+- **Consistency check**: replaying only the pushed groups over the snapshot must
+  give Tally's current holding (snapshot as of the day after today / the last
+  trade); a gap is warned as a stock entry made outside Tally Bridge on/after
+  `D`, which the replay can't see.
+
+Tabs:
+
+- **Stock Summary**: per (stock item, godown) of the replayed groups' godowns —
+  Tally now · pending ± · projected (at the report date) · report qty · status
+  (matched / mismatch / no report / overridden, with **Override…** / ✕) and the
+  **holding-period class** select (see *Capital-gains voucher*). The holdings
+  reports panel (upload / replace / remove, as-of date, qty column, unmapped
+  rows) sits above both tabs.
+- **Voucher Preview**: each pending group rendered to a structured
+  `TradeVoucherPreview` (party/shares/charge lines + batch allocations) flagged
+  *will push* / *held back* (with the unmatched holdings) / *blocked*, plus the
+  **re-book** cards of pushed groups whose allocation changed; overrides shown.
 
 `vouchers/trade.rs::render_trade_message(group, fifo)` builds one **Journal
 voucher** (matches the verified template) from a single intermediate that also
@@ -550,9 +604,19 @@ charges (`holdings` seeds the FIFO lot value with them).
 voucher** (`render_cg_message`, `REMOTEID …-CG`, no party ledger) alongside its
 trade voucher. Per consumed FIFO batch: gain = sale value − the batch's stored
 cost (`BatchDraw.cost`) − the deductible sale charges (apportioned by qty),
-classified **LTCG** (held > 365 days) or **STCG** from the batch's acquisition
-date (the `YYYYMMDD` prefix of the batch name, else its `MFDON`) vs the trade
-date. The Shares/ETF ledger is **debited** for the gain-over-cost, the
+classified **LTCG** or **STCG** from the batch's acquisition date (the
+`YYYYMMDD` prefix of the batch name, else its `MFDON`) vs the trade date by the
+**calendar-month holding-period test** (`trades::holding_period::is_long_term`:
+long-term iff `acquired + N months < sale date`, month-end clamped — not
+`> 365 days`). `N` comes from a per-class rule table keyed by the transfer date:
+`equity` (INE…) and `equityFund` 12 months; `nonEquityFund` (gold / silver /
+international units) 36 months before 23-Jul-2024, 12 on/after; `specifiedFund`
+(Sec 50AA debt units) always short-term when acquired on/after 1-Apr-2023, else
+as `nonEquityFund`. The class defaults from ISIN + name (`default_class` — an
+`INF…` unit is an equity fund unless its name says liquid/gilt/bond/… or
+gold/silver/nasdaq/…) and is overridable per stock item (setting
+`trades.instrumentClasses` `{stock item GUID: class}`, Stock Summary select;
+`FifoPlan::instrument_class`). Buybacks use the same test. The Shares/ETF ledger is **debited** for the gain-over-cost, the
 investor's **capital ledger credited** for the deductible charges, and the
 **STCG/LTCG income ledgers credited** for the gains — balancing by construction.
 `render_messages` returns both envelopes (trade + CG) and `previews` shows the CG
@@ -573,16 +637,17 @@ reason) until its stock item, inventory ledger, godown and capital ledger are
 assigned.
 
 **Demerger** groups (every line a DE-MERGE, `is_demerger_group`) render via
-`render_demerger_message`/`build_demerger(group, tally)` — the one renderer that
-needs the **live Tally holdings** (the parent's lots), so `render_trade_message`
-and `preview` take a `&[StockBatchBalance]`. The user supplies, on Review, the
+`render_demerger_message`/`build_demerger(group, lots)` over the parent's lots
+**as the replay holds them on the demerger date** (`FifoPlan::ca_lots` — Tally's
+snapshot lots and lots our own earlier groups created alike; the renderer and
+the replay therefore can't disagree). The user supplies, on Review, the
 **parent stock item** (whose lots are split) and the **cost %** moving to the
 demerged company (stored as `demerger_cost_bps`); the demerged company + total
 quantity come from the report line. Like every group, a demerger/split carries a
 **godown (demat)** and acts **only on that godown's lots** — a corporate action
 reported for one demat never touches another's holding of the same stock. For
-**each** of the parent's current Tally
-batch lots (cost = the batch's `OPENINGVALUE`): the whole lot is **consumed** at
+**each** of the parent's lots (cost = the snapshot batch's
+`OPENINGVALUE`, or the cost the replay carried): the whole lot is **consumed** at
 full cost (Cr), the **retained** parent portion (same qty, `cost − demerged`) is
 re-received (Dr), and the **demerged** company portion (qty = the report total
 split across lots by `largest_remainder`, cost = `cost × bps`) is received (Dr).
@@ -597,10 +662,10 @@ monetary amount anywhere, so `render_reallocation` appends a **self-cancelling
 ±1-paise pair** on the inventory ledger (Dr 0.01 / Cr 0.01) — otherwise Tally
 discards the valueless voucher — with zero net ledger effect (the same trick as
 the bonus voucher, and shared by split). Blocked until the parent
-stock item, cost %, inventory ledger and matching Tally lots are all present.
+stock item, cost %, inventory ledger and held lots are all present.
 
 **Split** groups (every line a SPLIT / consolidation, `is_split_group`) render
-via `build_split(group, tally)` reusing the demerger's `render_reallocation`
+via `build_split(group, lots)` (the replay's lots) reusing the demerger's `render_reallocation`
 serializer. A split scales quantity by an **old : new ratio** (`split_ratio_from`
 / `split_ratio_to`, given on Review) while keeping each lot's **value unchanged**
 (per-unit rate scales by the inverse). The **new total is `round(total × to /
@@ -644,50 +709,47 @@ group's blocked reason). Both are auto-suggested at import
 ledger) — now assigned by the learner on Classify Trades (or set as routine
 ledgers) into `trade_groups.etf_ledger_guid/name`.
 
-**Batches** (`trades::holdings`): a **buy** creates a new batch
-`"{YYYYMMDD} Pur"`, a **bonus** receipt a `"{YYYYMMDD} Bonus"` batch, and a
-**rights issue** a `"{YYYYMMDD} Right Issue"` batch at the subscription rate — so
-shares acquired via a corporate action in the same push can be **sold** in that
-push (trade date, `MFDON` = trade date); a **sell** depletes batches **FIFO** by acquisition
-date **then batch name** (undated lots last), drawing from Tally's opening lots
-**and** the batches this push's own earlier buys/bonuses create (same-day buy
-feeds same-day sell; `project_holdings` folds in every corporate action —
-bonus/rights receipts add quantity, a demerger adds the demerged company's
-shares, a split re-scales — so the Stock Summary matches this projection). **A
-pending demerger/split in the same push
-transforms the pool** (`fifo_allocate` processes units by date, then phase
-receipt→corporate-action→sell): a demerger **consumes the parent's opening
-(Tally) lots and re-creates** the retained parent lot (full qty, reduced cost)
-plus the demerged-company lot (apportioned qty/cost) in a `"{orig} Demerged
-{parent} {YYYYMMDD}"` batch; a split rescales into `"{orig} Split {YYYYMMDD}"` —
-`demerge_lots`/`split_lots` mirror the renderer's math (batch names must stay in
-lockstep). So a sell **after** a same-push corporate action draws from the **new**
-batches Tally will have, not the now-consumed old ones. Only **opening** lots are
-consumed (a `Lot.from_tally` flag) — a buy this push makes before the demerger
-survives it, matching the renderer, which builds each corporate action from the
-raw Tally snapshot. The **batch-name tiebreak** matters after a
-**demerger** or **split**: their new batches all carry the corporate-action date
-as `MFDON`, so `acquired` no longer orders them, but their names keep the
-original acquisition-date prefix — so sorting by name restores
-original-procurement FIFO order. A sell that outruns known stock **blocks that group**
-(never emits a wrong allocation). The batch-wise holdings are **fetched live
-from Tally on every load and never persisted** (`fetch_stock_holdings` →
+**Batches** (`trades::holdings`, the replay): a **buy** creates a new batch
+`"{YYYYMMDD} Pur"`, a **bonus** receipt `"{YYYYMMDD} Bonus"`, a **rights issue**
+/ **IPO** `"{YYYYMMDD} Right Issue"` / `"… IPO"` (at the subscription /
+allotment rate). **Same-day cost suffix**: when one (stock item, godown, date,
+kind) receives lots at **more than one cost** — a distinct (group, rate) is a
+distinct cost (another contract note carries different charges even at the same
+rate) — each gets its own batch with an alphabetic date suffix in first-seen
+(group, line) order: `"20261017a Pur"`, `"20261017b Pur"` … (`z` → `aa`), so
+Tally never averages their cost; one cost keeps the plain name
+(`receipt_batch_names`, read by the renderers via `FifoPlan::receipt_batch`).
+Within a date the replay runs **corporate actions first** (they act on the
+holding at the close before the ex-date — the corporate actions module's
+entitlement rule — so a trade on the ex-date is never re-scaled), then
+**receipts**, then **sells** (a same-day buy feeds a same-day sale); ties by
+group id, line id. A **sell** depletes lots **FIFO by acquisition date — the
+`YYYYMMDD` prefix of the batch name, else `MFDON` — then batch name** (undated
+last), so a demerged / split / merged lot (whose `MFDON` is the action date but
+whose name keeps the original prefix) keeps its original-procurement FIFO place.
+A **demerger / split / merger** consumes **every** lot of the stock held in its
+godown at that point of the replay (snapshot lots and our own earlier lots
+alike — a buy before the record date is entitled) and re-creates them
+(`"{orig} Demerged {parent} {YYYYMMDD}"`, `"{orig} Split {YYYYMMDD}"`,
+`"{orig} Merged {old} {YYYYMMDD}"`; `demerge_lots` / `rescale_lots` mirror the
+renderers' math); the consumed lots are handed to the renderer
+(`FifoPlan::ca_lots`). A sell that outruns the pool marks its group **short**
+(blocked, never rendered wrong). The plan also carries the quantity timeline
+(`qty_at(item, godown, as_of, include)`, `touched(group)`) behind the Stock
+Summary and the holdings gate. The batch snapshot is **fetched live from Tally
+on every load and never persisted** (`fetch_stock_holdings_live(live, as_of)` →
 `tally/xml.rs::stock_holdings_request` / `parse_stock_holdings`, **verified
-against a live Tally**: a company-wide `StockItem` collection fetching `Name`
-and the wildcarded `BatchAllocations.*`, with `SVFROMDATE`/`SVTODATE` both set
-to today for a point-in-time snapshot — this carries `GODOWNNAME` per batch,
-unlike the per-item `Batches`/`CHILDOF` shape tried first, which turned out to
-echo back the stock item as `PARENT` and never named a godown at all; each batch
-also carries `OPENINGVALUE`, kept as `StockBatchBalance.value` — the acquisition
-cost the demerger apportions, ignored by every other renderer) — the FIFO plan
-is recomputed on every load, since adding a missing earlier trade re-orders the
-allocation.
-
-`push_trade_vouchers(company)` re-fetches holdings, re-renders, and posts **one
-voucher per envelope** in date order, stamping `trade_groups.tally_voucher_id`
-+ a `trade_voucher_log` row immediately after each success
-(durable, resumable) — the pattern of `commands/vouchers.rs`. Corporate-action
-trade vouchers still await their format review.
+against a live Tally on 2026-10-17 (Dummy company)**: a union collection of one
+`Batch` collection per stock item (`CHILDOF` the item — without it Tally
+returns nothing; chunks of 200 items per request), with `SVFROMDATE` =
+`SVTODATE` = the snapshot date; each `<BATCH>` carries `PARENT` (item),
+`GODOWNNAME` (a batch name held in two godowns is two rows), `MFDON`, and
+`OPENINGBALANCE` / `OPENINGVALUE` = the quantity / cost carried **into** that
+day (vouchers dated on it excluded), kept as `StockBatchBalance.qty` /
+`.value`. The earlier `StockItem` + `BatchAllocations.*` request only returned
+the batches typed into the item *master* as opening balances — never batches
+created by vouchers — so it must not come back. The corporate actions module
+uses the same fetch for its ex-date holdings).
 
 ## Corporate actions module — end-to-end flow
 
@@ -781,20 +843,22 @@ persistence in `db/corporate_actions.rs`.
   the post-1-Oct-2024 tax treatment: **Dr received-in ledger / Cr dividend income
   ledger** for the consideration (`trade_groups.dividend_ledger_*`, from the routine *Dividend income ledger*), and the shares **out at
   their FIFO cost** (Cr Shares/ETF) against **Dr STCG / LTCG = the cost as a
-  capital loss**, per batch by holding period (> 365 days long-term). One
+  capital loss**, per batch by holding period (the calendar-month class test of
+  `trades::holding_period`). One
   voucher; no separate CG voucher. Learner kind `buyback` (slots: received-in,
   dividend, STCG/LTCG, …).
   Changing inputs (or ignoring) withdraws unpushed groups (soft-delete, reason
   recorded); a pushed holding is read-only. CA-module groups skip the learner
   (`trades::classify::is_corporate_action_source`; a filled slot counts as
   decided) and are never `caPending`.
-- **Push-time mechanics are to be reworked later**: a split / demerger /
-  merger re-books the lots Tally holds when the push renders (no hold-back for
-  earlier unpushed trades of the same stock yet).
+- **Push-time mechanics**: a split / demerger / merger acts on the lots the
+  push's FIFO replay holds on its ex-date (see *Push Trades to Tally* →
+  *Batches*): earlier trades — pushed or not — are replayed before it, and a
+  corporate action imported after later trades re-books them.
 - **Status** (`CaActionRow.status`): ignored · notHeld · declined (every holder
   said no) · needsInput · ready · created · pushed. Ignore needs a comment.
 - **Not done**: cash in lieu of fractional entitlements;
-  push-time ordering of corporate actions vs earlier unpushed trades.
+  (push-time ordering is now the trade push's replay).
 
 ### IPO allotments (Corporate Actions → *IPO allotments* tab)
 
@@ -1164,7 +1228,7 @@ own parent groups are offered too, so the picker works regardless).
 ## Data schema
 
 One baseline migration, `db/sql/0001_schema.sql` (applied by
-`db/migrations.rs`). The history was flattened on 2026-10-15 while still
+`db/migrations.rs`). The history was flattened on 2026-10-15 (and again on 2026-10-17, folding in the trade-push tables) while still
 building v0 (all data was test data, wiped). From the first real release on
 migrations are **forward-only — never edit a shipped file, append a new one**.
 
@@ -1252,7 +1316,9 @@ label refreshed by `db::cache::refresh_display_names` and never a key.
   price and paid-from ledger; `stcg_*`/`ltcg_*` the CG voucher's income
   ledgers; `dividend_*` a buyback's dividend income ledger. Soft-deleted when
   superseded by a conflicting re-import or deleted on review (comment
-  required). **`trade_edit_log`** audits advanced edits (before/after JSON).
+  required). `push_override_comment` holds the reason(s) a group was pushed
+  past a holdings-report mismatch. **`trade_edit_log`** audits advanced edits
+  (before/after JSON).
 - **`trade_lines`** `(id PK, group_id→trade_groups, isin, symbol,
   security_name, action, corporate_action, quantity≥0, rate, amount≥0,
   exchange, order_no, trade_ref, stock_item_guid, stock_item, dedupe_key)` —
@@ -1273,6 +1339,14 @@ label refreshed by `db::cache::refresh_display_names` and never a key.
   response_xml, ok, created_at)` / **`trade_voucher_log`** `(…, group_id→
   trade_groups, …)` — push audits. Batch/holding data is never stored (FIFO is
   recomputed live from Tally).
+- **`trade_booked_vouchers`** `(group_id, remote_id, fingerprint, xml,
+  booked_at, PK(group_id, remote_id))` — what is booked in Tally per pushed
+  voucher; `fingerprint` = SHA-256 of the GUID-canonical render, compared on
+  every push overview to decide a re-book.
+- **`trade_holding_reports`** `(id PK, company, godown_guid, godown, file_name,
+  file_hash, as_of, report JSON (ParsedHoldingReport), qty_column, mappings JSON
+  {row: [guid, name]}, uploaded_at, active)` — holdings reports for the push's
+  quantity gate, one active per company + godown (older ones kept, inactive).
 - **`learn_examples`** `(domain, field, company, feature_key, features,
   label_id, label_name, weight, last_outcome, uses, …)` / **`learn_assignments`**
   `(domain, entity_id, slot, field, label_id, label_name, state, confidence,
@@ -1510,8 +1584,10 @@ Done — voucher generation & push (the **Push to Tally** screen, **Alt+P**):
   `cross_posting_journals` in the summary).
 - **Trade-group push is done** (the **Push Trades to Tally** screen, **Alt+U** —
   see *Push Trades to Tally* under the trade module): per-company Stock Summary +
-  Voucher Preview tabs, FIFO batch allocations fetched live from Tally,
-  per-company confirm posting one Journal voucher per group (a **sell** group
+  Voucher Preview tabs, a full FIFO replay over Tally's batch snapshot (with
+  re-booking of pushed vouchers whose allocation changes, a holdings-report
+  quantity gate with commented overrides, and partial push of the matched
+  groups), per-company confirm posting one Journal voucher per group (a **sell** group
   also posts a second **capital-gains** voucher — deductible charges folded into
   buy cost, per-batch LTCG/STCG on sells). **Bonus** receipts
   push as their zero-cost stock-receipt voucher, **demergers** as their cost-split

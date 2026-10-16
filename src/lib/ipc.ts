@@ -63,6 +63,8 @@ import type {
   StatementSummary,
   TallyConnection,
   TradePushSummary,
+  HoldingOverride,
+  InstrumentClass,
   TradeVoucherResult,
   VoucherResult,
 } from "./types";
@@ -531,8 +533,8 @@ export function pushVouchers(cutoff: string): Promise<VoucherResult[]> {
  * tab) and voucher previews (Voucher Preview tab). Batch holdings are fetched
  * live from Tally each call and never persisted.
  */
-export function tradePushOverview(): Promise<TradePushSummary> {
-  return invoke("trade_push_overview", {});
+export function tradePushOverview(overrides: HoldingOverride[] = []): Promise<TradePushSummary> {
+  return invoke("trade_push_overview", { overrides });
 }
 
 /**
@@ -540,8 +542,54 @@ export function tradePushOverview(): Promise<TradePushSummary> {
  * chronologically. Resumable: each created voucher is acknowledged in the DB
  * immediately, so a re-run skips what was already pushed.
  */
-export function pushTradeVouchers(company: string): Promise<TradeVoucherResult[]> {
-  return invoke("push_trade_vouchers", { company });
+export function pushTradeVouchers(
+  company: string,
+  overrides: HoldingOverride[] = [],
+): Promise<TradeVoucherResult[]> {
+  return invoke("push_trade_vouchers", { company, overrides });
+}
+
+/**
+ * Upload a holdings report (broker / depository holdings statement) for one
+ * company + godown; it replaces the godown's previous report. `asOf` is the
+ * ISO date the holdings are as of. Returns the report id.
+ */
+export function uploadTradeHoldingsReport(
+  company: string,
+  godownGuid: string,
+  path: string,
+  asOf: string,
+): Promise<number> {
+  return invoke("upload_trade_holdings_report", { company, godownGuid, path, asOf });
+}
+
+/** Change a holdings report's quantity column / as-of date, or map one row
+ *  to a stock item (`stockItemGuid: null` clears the row's mapping). */
+export function updateTradeHoldingsReport(args: {
+  id: number;
+  qtyColumn?: number;
+  asOf?: string;
+  mapRow?: number;
+  stockItemGuid?: string | null;
+}): Promise<void> {
+  return invoke("update_trade_holdings_report", {
+    id: args.id,
+    qtyColumn: args.qtyColumn ?? null,
+    asOf: args.asOf ?? null,
+    mapRow: args.mapRow ?? null,
+    stockItemGuid: args.stockItemGuid ?? null,
+  });
+}
+
+/** Retire a holdings report. */
+export function removeTradeHoldingsReport(id: number): Promise<void> {
+  return invoke("remove_trade_holdings_report", { id });
+}
+
+/** Set (or clear with null) a stock item's instrument class — its
+ *  capital-gains holding-period rule. */
+export function setTradeInstrumentClass(stockItemGuid: string, cls: InstrumentClass | null): Promise<void> {
+  return invoke("set_trade_instrument_class", { stockItemGuid, class: cls });
 }
 
 // --- Auto-classify (assignment learner) --------------------------------------

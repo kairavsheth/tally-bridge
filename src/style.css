@@ -3082,6 +3082,93 @@ button.txn-ref {
   color: #5a6577;
 }
 
+/* Push Trades: re-book / held-back states, overrides, holdings reports */
+.push-badge.rebook {
+  background: #fff1d6;
+  color: #7a4b00;
+}
+.push-badge.override {
+  background: #fde7c8;
+  color: #8a4b00;
+}
+.push-voucher.rebook {
+  border-color: #e8cf98;
+  background: #fffaf0;
+}
+.push-voucher.held {
+  border-style: dashed;
+  opacity: 0.85;
+}
+.push-voucher-head .push-badge {
+  margin-left: 6px;
+}
+.push-held {
+  color: #7a4b00;
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+.push-overrides {
+  margin: 0 0 4px;
+  padding-left: 0;
+  list-style: none;
+  font-size: 12px;
+  color: #8a4b00;
+  white-space: pre-line;
+}
+.push-override-note {
+  font-size: 11px;
+  color: #8a4b00;
+  max-width: 220px;
+  white-space: pre-line;
+}
+.push-link {
+  background: none;
+  border: none;
+  padding: 0 4px;
+  color: #2f4570;
+  cursor: pointer;
+  font-size: 12px;
+  text-decoration: underline;
+}
+.push-link.danger {
+  color: #8a0019;
+}
+.push-class {
+  font-size: 12px;
+  max-width: 230px;
+}
+.push-reports {
+  margin: 8px 0 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.push-reports h3 {
+  font-size: 13px;
+  margin: 0;
+}
+.push-report {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+.push-report.missing {
+  border-style: dashed;
+  background: #fdf8ef;
+}
+.push-report-field {
+  font-size: 12px;
+  color: #43506a;
+}
+.push-report-rows {
+  flex-basis: 100%;
+}
+
 /* --- Classify Trades: auto-classification review (split pane) --- */
 
 .review-layout {

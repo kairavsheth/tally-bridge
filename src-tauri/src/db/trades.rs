@@ -369,7 +369,7 @@ pub fn group_row(conn: &Connection, id: i64) -> Result<Option<TradeGroupRow>> {
                     g.stcg_ledger_guid, g.stcg_ledger_name,
                     g.ltcg_ledger_guid, g.ltcg_ledger_name, g.import_id,
                     g.dividend_ledger_guid, g.dividend_ledger_name,
-                    g.godown_guid, g.parent_stock_item_guid
+                    g.godown_guid, g.parent_stock_item_guid, g.push_override_comment
              FROM trade_groups g JOIN trade_imports i ON i.id = g.import_id
              WHERE g.id = ?1",
             [id],
@@ -411,6 +411,7 @@ pub fn group_row(conn: &Connection, id: i64) -> Result<Option<TradeGroupRow>> {
                     net_obligation: r.get(13)?,
                     narration: r.get(14)?,
                     tally_voucher_id: r.get(15)?,
+                    push_override_comment: r.get(40)?,
                     deleted: r.get::<_, i64>(16)? != 0,
                     deleted_comment: r.get(17)?,
                     file_name: r.get(18)?,
@@ -1014,6 +1015,242 @@ pub fn mark_group_pushed(conn: &Connection, group_id: i64, remote_id: &str) -> R
         params![group_id, remote_id],
     )?;
     Ok(())
+}
+
+/// Every active group (pushed or pending) of a company dated on/after `from`,
+/// chronological — the FIFO replay window of the trade push.
+pub fn groups_for_replay(conn: &Connection, company: &str, from: chrono::NaiveDate) -> Result<Vec<TradeGroupRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM trade_groups
+         WHERE deleted = 0 AND company = ?1 AND trade_date >= ?2
+         ORDER BY trade_date, id",
+    )?;
+    let ids: Vec<i64> = stmt
+        .query_map(params![company, from], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    ids.into_iter()
+        .map(|id| group_row(conn, id)?.ok_or_else(|| Error::InvalidInput(format!("trade group {id} vanished"))))
+        .collect()
+}
+
+/// The vouchers booked in Tally for a pushed group: `(remote_id, fingerprint)`.
+pub fn booked_vouchers(conn: &Connection, group_id: i64) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT remote_id, fingerprint FROM trade_booked_vouchers WHERE group_id = ?1 ORDER BY remote_id",
+    )?;
+    let rows = stmt
+        .query_map([group_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(rows)
+}
+
+/// For a group pushed before booked vouchers were recorded: the XML of its
+/// last successful push carrying `remote_id`, from the push log.
+pub fn last_pushed_xml(conn: &Connection, group_id: i64, remote_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT request_xml FROM trade_voucher_log
+             WHERE group_id = ?1 AND ok = 1 AND instr(request_xml, ?2) > 0
+             ORDER BY id DESC LIMIT 1",
+            params![group_id, format!("REMOTEID=\"{remote_id}\"")],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Record (or replace) the voucher now booked in Tally under `remote_id`.
+pub fn record_booked_voucher(
+    conn: &Connection,
+    group_id: i64,
+    remote_id: &str,
+    fingerprint: &str,
+    xml: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO trade_booked_vouchers (group_id, remote_id, fingerprint, xml)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (group_id, remote_id) DO UPDATE SET
+             fingerprint = excluded.fingerprint, xml = excluded.xml, booked_at = datetime('now')",
+        params![group_id, remote_id, fingerprint, xml],
+    )?;
+    Ok(())
+}
+
+/// Append a holdings-override reason to a group's push override comment.
+pub fn append_push_override(conn: &Connection, group_id: i64, comment: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE trade_groups SET push_override_comment =
+             CASE WHEN push_override_comment IS NULL OR push_override_comment = '' THEN ?2
+                  ELSE push_override_comment || char(10) || ?2 END
+         WHERE id = ?1",
+        params![group_id, comment],
+    )?;
+    Ok(())
+}
+
+fn json_err(e: serde_json::Error) -> Error {
+    Error::InvalidInput(format!("stored holdings report is malformed: {e}"))
+}
+
+/// A stored holdings report.
+#[derive(Debug, Clone)]
+pub struct StoredHoldingReport {
+    pub id: i64,
+    pub company: String,
+    pub godown_guid: String,
+    pub godown: String,
+    pub file_name: String,
+    pub as_of: chrono::NaiveDate,
+    pub report: crate::trades::holding_report::ParsedHoldingReport,
+    pub qty_column: usize,
+    /// row index -> (stock item GUID, name), mapped by the user.
+    pub mappings: std::collections::HashMap<usize, (String, String)>,
+    pub uploaded_at: String,
+}
+
+/// Store a holdings report as the active one for (company, godown), retiring
+/// the previous one.
+#[allow(clippy::too_many_arguments)]
+pub fn save_holding_report(
+    conn: &Connection,
+    company: &str,
+    godown_guid: &str,
+    godown: &str,
+    file_name: &str,
+    file_hash: &str,
+    as_of: chrono::NaiveDate,
+    report: &crate::trades::holding_report::ParsedHoldingReport,
+) -> Result<i64> {
+    conn.execute(
+        "UPDATE trade_holding_reports SET active = 0 WHERE company = ?1 AND godown_guid = ?2 AND active = 1",
+        params![company, godown_guid],
+    )?;
+    conn.execute(
+        "INSERT INTO trade_holding_reports
+             (company, godown_guid, godown, file_name, file_hash, as_of, report, qty_column)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            company,
+            godown_guid,
+            godown,
+            file_name,
+            file_hash,
+            as_of,
+            serde_json::to_string(report).map_err(json_err)?,
+            report.qty_col as i64
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// The active holdings reports of a company.
+pub fn holding_reports(conn: &Connection, company: &str) -> Result<Vec<StoredHoldingReport>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, company, godown_guid, godown, file_name, as_of, report, qty_column, mappings, uploaded_at
+         FROM trade_holding_reports WHERE company = ?1 AND active = 1 ORDER BY godown, id",
+    )?;
+    let rows = stmt
+        .query_map([company], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, chrono::NaiveDate>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(id, company, godown_guid, godown, file_name, as_of, report, qty, mappings, uploaded_at)| {
+            let mappings: std::collections::HashMap<String, (String, String)> =
+                serde_json::from_str(&mappings).unwrap_or_default();
+            Ok(StoredHoldingReport {
+                id,
+                company,
+                godown_guid,
+                godown,
+                file_name,
+                as_of,
+                report: serde_json::from_str(&report).map_err(json_err)?,
+                qty_column: qty as usize,
+                mappings: mappings.into_iter().filter_map(|(k, v)| Some((k.parse().ok()?, v))).collect(),
+                uploaded_at,
+            })
+        })
+        .collect()
+}
+
+/// Change an active report's quantity column / as-of date / one row mapping
+/// (`map_row = (row, None)` clears the user's mapping of that row).
+pub fn update_holding_report(
+    conn: &Connection,
+    id: i64,
+    qty_column: Option<usize>,
+    as_of: Option<chrono::NaiveDate>,
+    map_row: Option<(usize, Option<(String, String)>)>,
+) -> Result<()> {
+    let (report, mappings): (String, String) = conn
+        .query_row(
+            "SELECT report, mappings FROM trade_holding_reports WHERE id = ?1 AND active = 1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| Error::InvalidInput(format!("holdings report {id} not found")))?;
+    if let Some(col) = qty_column {
+        let report: crate::trades::holding_report::ParsedHoldingReport =
+            serde_json::from_str(&report).map_err(json_err)?;
+        if !report.qty_columns.contains(&col) {
+            return Err(Error::InvalidInput("that column is not a quantity column of the report".into()));
+        }
+        conn.execute("UPDATE trade_holding_reports SET qty_column = ?2 WHERE id = ?1", params![id, col as i64])?;
+    }
+    if let Some(d) = as_of {
+        conn.execute("UPDATE trade_holding_reports SET as_of = ?2 WHERE id = ?1", params![id, d])?;
+    }
+    if let Some((row, target)) = map_row {
+        let mut m: std::collections::HashMap<String, (String, String)> =
+            serde_json::from_str(&mappings).unwrap_or_default();
+        match target {
+            Some(t) => m.insert(row.to_string(), t),
+            None => m.remove(&row.to_string()),
+        };
+        conn.execute(
+            "UPDATE trade_holding_reports SET mappings = ?2 WHERE id = ?1",
+            params![id, serde_json::to_string(&m).map_err(json_err)?],
+        )?;
+    }
+    Ok(())
+}
+
+/// Retire an active holdings report (kept for audit).
+pub fn remove_holding_report(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("UPDATE trade_holding_reports SET active = 0 WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// ISIN → stock item GUID for a company, from the trade lines already
+/// assigned to its stock items (the most-used assignment wins).
+pub fn isin_stock_items(conn: &Connection, company: &str) -> Result<std::collections::HashMap<String, String>> {
+    let mut stmt = conn.prepare(
+        "SELECT upper(l.isin), l.stock_item_guid, count(*) AS n
+         FROM trade_lines l JOIN trade_groups g ON g.id = l.group_id
+         WHERE g.company = ?1 AND g.deleted = 0 AND l.isin IS NOT NULL AND l.isin <> ''
+           AND l.stock_item_guid IS NOT NULL AND l.stock_item_guid <> ''
+         GROUP BY upper(l.isin), l.stock_item_guid
+         ORDER BY n DESC",
+    )?;
+    let mut out = std::collections::HashMap::new();
+    for row in stmt.query_map([company], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (isin, guid) = row?;
+        out.entry(isin).or_insert(guid);
+    }
+    Ok(out)
 }
 
 /// Record a trade-voucher push attempt (request + response XML) for audit.
