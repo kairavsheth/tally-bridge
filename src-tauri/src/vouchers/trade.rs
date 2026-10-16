@@ -317,7 +317,7 @@ pub fn render_trade_message(
     if is_merger_group(group) {
         return Ok(render_reallocation(group.id, &build_merger(group, tally)?));
     }
-    if is_right_issue_group(group) {
+    if is_right_issue_group(group) || is_ipo_group(group) {
         return render_right_issue_message(group);
     }
     if is_buyback_group(group) {
@@ -398,7 +398,7 @@ pub fn preview(
             Err(e) => TradeVoucherPreview { blocked: true, block_reason: Some(e.to_string()), ..base },
         };
     }
-    if is_right_issue_group(group) {
+    if is_right_issue_group(group) || is_ipo_group(group) {
         return match build_right_issue(group) {
             Ok(entries) => TradeVoucherPreview { lines: entries.iter().map(entry_to_line).collect(), ..base },
             Err(e) => TradeVoucherPreview { blocked: true, block_reason: Some(e.to_string()), ..base },
@@ -1110,22 +1110,38 @@ fn is_right_issue_group(group: &TradeGroupRow) -> bool {
             .all(|t| t.action == "corporateAction" && is_right_issue_kind(t.corporate_action.as_deref()))
 }
 
-/// Validate a rights-issue group and build its two ledger entries: the Shares/
-/// ETF ledger debited (with a "{date} Right Issue" batch) for the subscribed
-/// quantity × the review rate, balanced by the suspense ledger credited. The
-/// report's printed rate is the *market* rate, not the subscription cost, so the
-/// rate is a required review input (`right_issue_rate`, 1e-4 rupees).
+/// A group entirely of IPO-allotment lines (Corporate Actions → IPO
+/// allotments) — books exactly like a rights issue: the allotment rate is
+/// `right_issue_rate`, the paid-from ledger `suspense_ledger_*`, into a
+/// "{allotment date} IPO" batch.
+fn is_ipo_group(group: &TradeGroupRow) -> bool {
+    !group.trades.is_empty()
+        && group.trades.iter().all(|t| crate::trades::is_ipo_line(&t.action, t.corporate_action.as_deref()))
+}
+
+/// Validate a rights-issue (or IPO-allotment) group and build its two ledger
+/// entries: the Shares/ETF ledger debited (with a "{date} Right Issue" /
+/// "{date} IPO" batch) for the subscribed / allotted quantity × the entered
+/// rate, balanced by the suspense / paid-from ledger credited. The report's
+/// printed rate is the *market* rate, not the subscription cost, so the rate
+/// is a required input (`right_issue_rate`, 1e-4 rupees).
 fn build_right_issue(group: &TradeGroupRow) -> Result<Vec<Entry>> {
+    let ipo = is_ipo_group(group);
+    let what = if ipo { "IPO allotment" } else { "rights issue" };
     let qty: i64 = group.trades.iter().map(|t| t.quantity).sum();
     if qty <= 0 {
-        return Err(Error::InvalidInput("the rights issue has no quantity".into()));
+        return Err(Error::InvalidInput(format!("the {what} has no quantity")));
     }
     let rate = group.right_issue_rate.filter(|&r| r > 0).ok_or_else(|| {
-        Error::InvalidInput("enter the rights-issue subscription rate before pushing".into())
+        Error::InvalidInput(if ipo {
+            "enter the IPO allotment rate before pushing".into()
+        } else {
+            "enter the rights-issue subscription rate before pushing".into()
+        })
     })?;
     let t0 = &group.trades[0];
     let stock_item = non_blank(Some(t0.stock_item.as_str()))
-        .ok_or_else(|| Error::InvalidInput("assign a stock item for the rights shares before pushing".into()))?
+        .ok_or_else(|| Error::InvalidInput(format!("assign a stock item for the {what} shares before pushing")))?
         .to_string();
     let inv_ledger =
         inventory_ledger(group, t0.isin.as_deref(), &t0.symbol, t0.security_name.as_deref())?.to_string();
@@ -1133,11 +1149,17 @@ fn build_right_issue(group: &TradeGroupRow) -> Result<Vec<Entry>> {
         .ok_or_else(|| Error::InvalidInput("assign the godown before pushing".into()))?
         .to_string();
     let suspense = non_blank(group.suspense_ledger_name.as_deref())
-        .ok_or_else(|| Error::InvalidInput("assign the suspense ledger before pushing".into()))?
+        .ok_or_else(|| {
+            Error::InvalidInput(if ipo {
+                "assign the ledger the IPO was paid from before pushing".into()
+            } else {
+                "assign the suspense ledger before pushing".into()
+            })
+        })?
         .to_string();
 
     let amount = value_paise(qty, rate);
-    let batch = format!("{} Right Issue", group.trade_date.format("%Y%m%d"));
+    let batch = format!("{} {}", group.trade_date.format("%Y%m%d"), if ipo { "IPO" } else { "Right Issue" });
     Ok(vec![
         Entry {
             ledger: inv_ledger,
@@ -1164,7 +1186,8 @@ fn build_right_issue(group: &TradeGroupRow) -> Result<Vec<Entry>> {
     ])
 }
 
-/// Render a rights-issue group's Journal voucher (shares Dr, suspense Cr).
+/// Render a rights-issue / IPO group's Journal voucher (shares Dr, suspense /
+/// paid-from Cr).
 fn render_right_issue_message(group: &TradeGroupRow) -> Result<String> {
     let entries = build_right_issue(group)?;
     let narration = narration_of(group);
@@ -2381,6 +2404,29 @@ mod tests {
         let p = preview(&g, &FifoPlan::default(), &[]);
         assert!(!p.blocked, "{:?}", p.block_reason);
         assert!(p.lines.iter().any(|l| l.ledger == "Shares" && l.inventory.is_some()));
+    }
+
+    #[test]
+    fn ipo_allotment_books_like_a_rights_issue_into_an_ipo_batch() {
+        // 50 shares allotted at ₹72: Shares Dr ₹3600 into "{date} IPO", the
+        // paid-from (bank) ledger Cr ₹3600.
+        let mut g = group(vec![ca_line(1, "NEWCO", "INE0ABC01011", "IPO", 50)], vec![]);
+        g.source_kind = "ipo".into();
+        let err = render_trade_message(&g, &FifoPlan::default(), &[]).unwrap_err().to_string();
+        assert!(err.contains("IPO allotment rate"), "{err}");
+        g.right_issue_rate = Some(720_000);
+        let err = render_trade_message(&g, &FifoPlan::default(), &[]).unwrap_err().to_string();
+        assert!(err.contains("paid from"), "{err}");
+        g.suspense_ledger_name = Some("HDFC Bank".into());
+        let xml = render_trade_message(&g, &FifoPlan::default(), &[]).unwrap();
+        assert!(!xml.contains("<PARTYLEDGERNAME>"));
+        assert!(xml.contains("<BATCHNAME>20250526 IPO</BATCHNAME>"));
+        assert!(xml.contains("<RATE>72.00/Nos</RATE>"));
+        assert!(xml.contains("<LEDGERNAME>HDFC Bank</LEDGERNAME>"));
+        assert!(xml.contains("<AMOUNT>-3600.00</AMOUNT>"));
+        assert!(xml.contains("<AMOUNT>3600.00</AMOUNT>"));
+        assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
+        assert!(!preview(&g, &FifoPlan::default(), &[]).blocked);
     }
 
     #[test]

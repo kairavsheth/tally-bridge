@@ -257,6 +257,19 @@ pub fn is_right_issue_line(action: &str, corporate_action: Option<&str>) -> bool
     action == "corporateAction" && ca_norm(corporate_action).starts_with("right")
 }
 
+/// Whether a line is an **IPO allotment** (entered on Corporate Actions →
+/// IPO allotments). It books like a rights issue — an inventory receipt at the
+/// allotment rate against the paid-from ledger — into a "{date} IPO" batch.
+pub fn is_ipo_line(action: &str, corporate_action: Option<&str>) -> bool {
+    action == "corporateAction" && ca_norm(corporate_action) == "ipo"
+}
+
+/// Whether a line is a receipt at a price — a rights issue or an IPO
+/// allotment (FIFO, the Stock Summary and entitlements treat both like a buy).
+pub fn is_priced_receipt_line(action: &str, corporate_action: Option<&str>) -> bool {
+    is_right_issue_line(action, corporate_action) || is_ipo_line(action, corporate_action)
+}
+
 /// Whether a line is a merger / amalgamation (the holding is replaced by the
 /// merged-into company's shares). Mirrors the renderer's `is_merger_kind`.
 pub fn is_merger_line(action: &str, corporate_action: Option<&str>) -> bool {

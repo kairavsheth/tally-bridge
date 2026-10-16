@@ -297,7 +297,8 @@ import/list/delete/restore in `commands/trades.rs` and review in
 > and render through the bonus / split / demerger / merger / rights renderers
 > below (a buyback is a plain sell). Old report-imported CA groups (non-bonus)
 > still show **CA — pending** (they have no input screen). History:
-> `docs/corporate-actions.md`. **IPOs are parked** (the API has no IPO data).
+> `docs/corporate-actions.md`. **IPOs are entered by hand** on Corporate Actions →
+> *IPO allotments* (the API has no IPO data) — see *IPO allotments* below.
 
 The central concept is the **trade group**: trades whose charges are
 aggregated and therefore cannot be stored apart; each group is one future
@@ -792,8 +793,36 @@ persistence in `db/corporate_actions.rs`.
   earlier unpushed trades of the same stock yet).
 - **Status** (`CaActionRow.status`): ignored · notHeld · declined (every holder
   said no) · needsInput · ready · created · pushed. Ignore needs a comment.
-- **Not done**: IPOs (no API data); cash in lieu of fractional entitlements;
+- **Not done**: cash in lieu of fractional entitlements;
   push-time ordering of corporate actions vs earlier unpushed trades.
+
+### IPO allotments (Corporate Actions → *IPO allotments* tab)
+
+The API has no IPO data, so an IPO is entered by hand (`IpoTab.tsx`,
+`commands/ipo.rs`, `db/ipo.rs`). The **security** is picked from a backend
+typeahead over the same daily NSE/BSE listing index the fetch uses
+(`search_ipo_securities` → `ListingIndex::search`: exact ticker / BSE code /
+ISIN, then ticker prefix, name prefix, name-word prefixes, substring; NSE+BSE
+of one ISIN merged into a `ListedSecurity`) — a just-listed company appears
+once it's in `EQUITY_L` or has traded on BSE. Then **one row per company ·
+demat**: godown, allotment date (not future), shares, price, **paid-from
+ledger** (unfiltered, like a rights issue's; suggestions = earlier IPO, then
+rights, ledgers). `ipo_draft` shows which stock item each company books to:
+found by its **ticker** (`ca_stock_items` nse/bse) else the **same name**;
+otherwise `create_ipo` **creates it in that company** in Tally (house-style
+name, editable; `stock_items::default_stock_group`; both tickers) after
+re-reading the company's items live. `db::ipo::validate` runs before Tally is
+touched (each company · demat once; no live IPO group of that ISIN there — delete
+it to re-enter; the routine Shares/ETF ledger set). Each allotment = one trade
+group, `source_kind = 'ipo'`, broker `ipo`, one `corporateAction` line labelled
+`IPO` (`trades::is_ipo_line`), under one `trade_imports` row `ipo:{ISIN}:{n}`.
+It **books exactly like a rights issue** (`vouchers::trade::build_right_issue`,
+`is_ipo_group`): the price in `right_issue_rate`, the paid-from ledger in
+`suspense_ledger_*`, Shares/ETF Dr into a `"{YYYYMMDD} IPO"` batch, ledger Cr.
+FIFO / Stock Summary / entitlements treat it as a receipt
+(`is_priced_receipt_line`); the learner skips it (`is_corporate_action_source`);
+Classify Trades filters `kind:ipo` / `source:ipo`. Booked allotments are listed
+on the tab (delete with a reason until pushed).
 
 ### Creating stock items
 

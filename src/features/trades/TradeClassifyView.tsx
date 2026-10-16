@@ -1022,7 +1022,7 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
           <div class="hints">
             {g.broker || "unknown broker"}
             {g.demat && ` · demat ${g.demat}`}
-            {g.contractNo && ` · contract ${g.contractNo}`} · {g.sourceKind === "contractNote" ? "contract note" : g.sourceKind === "corporateAction" ? "corporate action (edit on Corporate Actions)" : "report"} ·{" "}
+            {g.contractNo && ` · contract ${g.contractNo}`} · {g.sourceKind === "contractNote" ? "contract note" : g.sourceKind === "corporateAction" ? "corporate action (edit on Corporate Actions)" : g.sourceKind === "ipo" ? "IPO allotment (Corporate Actions → IPO allotments)" : "report"} ·{" "}
             {g.fileName}
           </div>
         </div>

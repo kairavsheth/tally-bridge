@@ -310,10 +310,10 @@ pub fn project_holdings(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -
             match t.action.as_str() {
                 "buy" => row.net_buy += t.quantity,
                 "sell" => row.net_sell += t.quantity,
-                // Bonus and rights-issue receipts add quantity like a buy.
+                // Bonus, rights-issue and IPO receipts add quantity like a buy.
                 "corporateAction"
                     if crate::trades::is_bonus_line(&t.action, t.corporate_action.as_deref())
-                        || crate::trades::is_right_issue_line(
+                        || crate::trades::is_priced_receipt_line(
                             &t.action,
                             t.corporate_action.as_deref(),
                         ) =>
@@ -522,15 +522,17 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
                         suffix: "Bonus",
                     });
                 }
-                // A rights-issue receipt creates a "{date} Right Issue" batch at
-                // the subscription rate a later sell can draw from.
+                // A rights-issue / IPO receipt creates a "{date} Right Issue" /
+                // "{date} IPO" batch at the subscription / allotment rate a
+                // later sell can draw from.
                 "corporateAction"
-                    if crate::trades::is_right_issue_line(
+                    if crate::trades::is_priced_receipt_line(
                         &t.action,
                         t.corporate_action.as_deref(),
                     ) =>
                 {
                     let rate = g.right_issue_rate.unwrap_or(0);
+                    let ipo = crate::trades::is_ipo_line(&t.action, t.corporate_action.as_deref());
                     units.push(Unit::Receipt {
                         date: g.trade_date,
                         group_id: g.id,
@@ -539,7 +541,7 @@ pub fn fifo_allocate(tally: &[StockBatchBalance], groups: &[TradeGroupRow]) -> F
                         stock_item: &t.stock_item,
                         qty: t.quantity,
                         value: (t.quantity * rate + 50) / 100, // qty × rate → paise
-                        suffix: "Right Issue",
+                        suffix: if ipo { "IPO" } else { "Right Issue" },
                     });
                 }
                 _ => {}
@@ -950,6 +952,18 @@ mod tests {
         assert_eq!(draws.iter().map(|d| d.qty).sum::<i64>(), 30);
         // Cost basis = 30 × ₹150 = ₹4500 = 450000 paise (the subscription rate).
         assert_eq!(draws.iter().map(|d| d.cost).sum::<i64>(), 450_000);
+    }
+
+    #[test]
+    fn a_sell_after_an_ipo_allotment_draws_its_batch() {
+        let mut ipo = group(1, "2025-05-26", Some("NJ"), vec![ca_line(1, "NEWCO", 50, "IPO")]);
+        ipo.right_issue_rate = Some(720_000); // ₹72 allotment price
+        let sell = group(2, "2025-06-01", Some("NJ"), vec![line(2, "NEWCO", "sell", 50)]);
+        let plan = fifo_allocate(&[], &[ipo, sell]);
+        assert!(!plan.is_short(2));
+        let draws = plan.line_draws(2, 2);
+        assert_eq!(draws[0].batch, "20250526 IPO");
+        assert_eq!(draws.iter().map(|d| d.cost).sum::<i64>(), 360_000);
     }
 
     #[test]

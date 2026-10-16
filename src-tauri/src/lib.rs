@@ -152,6 +152,10 @@ pub fn run() {
             commands::corporate_actions::ignore_corporate_action,
             commands::corporate_actions::unignore_corporate_action,
             commands::corporate_actions::create_ca_vouchers,
+            commands::ipo::search_ipo_securities,
+            commands::ipo::ipo_draft,
+            commands::ipo::list_ipo_allotments,
+            commands::ipo::create_ipo,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

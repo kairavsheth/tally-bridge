@@ -5,6 +5,11 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { rememberCompanies } from "./companies";
 import type {
   AuthStatus,
+  CreateIpoArgs,
+  IpoAllotmentRow,
+  IpoCreateResult,
+  IpoDraft,
+  ListedSecurity,
   GroupRolesView,
   StockItemDraft,
   TallyMasterRef,
@@ -713,6 +718,27 @@ export function unignoreCorporateAction(id: number): Promise<CaActionRow> {
 /** Create (or re-create) the action's voucher groups. */
 export function createCaVouchers(id: number): Promise<CaActionRow> {
   return invoke("create_ca_vouchers", { id });
+}
+
+// --- IPO allotments --------------------------------------------------------------
+
+/** Securities in NSE's / BSE's lists matching a ticker, scrip code, ISIN or name. */
+export function searchIpoSecurities(query: string, limit = 20): Promise<ListedSecurity[]> {
+  return invoke("search_ipo_securities", { query, limit });
+}
+
+/** The IPO form's context for a chosen security and the companies allotted. */
+export function ipoDraft(security: ListedSecurity, companies: string[]): Promise<IpoDraft> {
+  return invoke("ipo_draft", { security, companies });
+}
+
+export function listIpoAllotments(): Promise<IpoAllotmentRow[]> {
+  return invoke("list_ipo_allotments");
+}
+
+/** Book an IPO (creating the stock item in every company that lacks it). */
+export function createIpo(args: CreateIpoArgs): Promise<IpoCreateResult> {
+  return invoke("create_ipo", { args });
 }
 
 // --- Stock item creation -------------------------------------------------------

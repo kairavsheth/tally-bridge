@@ -33,7 +33,7 @@ pub struct StockItemDraft {
     pub warnings: Vec<String>,
 }
 
-fn norm(s: &str) -> String {
+pub(crate) fn norm(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
@@ -74,7 +74,7 @@ pub fn house_name(listed: &str) -> String {
     words.join(" ")
 }
 
-fn clean_ticker(t: Option<String>) -> Result<Option<String>> {
+pub(crate) fn clean_ticker(t: Option<String>) -> Result<Option<String>> {
     let t = t.map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty());
     if let Some(v) = &t {
         if v.len() > 20 || !v.chars().all(|c| c.is_ascii_alphanumeric() || "-&_.".contains(c)) {
@@ -97,7 +97,7 @@ pub async fn stock_item_draft(
     typed: Option<String>,
 ) -> Result<StockItemDraft> {
     let today = chrono::Local::now().date_naive();
-    let (index, mut warnings) = exchange_listings(&state, today).await;
+    let (index, mut warnings) = exchange_listings(state.inner(), today).await;
     let isin_hint = isin_hint.map(|i| i.trim().to_ascii_uppercase()).filter(|i| isin::is_valid(i));
     let symbol = symbol.map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty());
     let typed = typed.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -144,39 +144,8 @@ pub async fn stock_item_draft(
         listed_name.as_deref().or(security_name.as_deref()),
     );
 
-    let groups: Vec<String> = match state.tally.fetch_stock_groups(&company).await {
-        Ok(g) => {
-            super::tally::write_cached_groups(&state, &company, crate::group_roles::RoleKind::Stock, &g)?;
-            g.into_iter().map(|g| g.name).collect()
-        }
-        Err(e) => {
-            warnings.push(format!("couldn't read the stock groups from Tally ({e})"));
-            Vec::new()
-        }
-    };
-    // The group: the first of the user's Shares / ETF role groups (Settings →
-    // Tally groups) that exists in this company, else one named so.
-    let config = {
-        let guard = state.db.lock().unwrap();
-        let conn = guard.as_ref().ok_or_else(|| Error::Auth("database is locked; unlock first".into()))?;
-        db::cache::load_group_roles(conn)?
-    };
-    let role = if etf { crate::group_roles::ETF } else { crate::group_roles::SHARES };
-    let mut wanted: Vec<String> = config.groups(role).to_vec();
-    if etf {
-        wanted.push("ETF".into());
-    }
-    wanted.extend(config.groups(crate::group_roles::SHARES).iter().cloned());
-    wanted.push("Shares".into());
-    let group = wanted
-        .iter()
-        .find(|g| groups.is_empty() || groups.iter().any(|x| x.eq_ignore_ascii_case(g)))
-        .map(|g| groups.iter().find(|x| x.eq_ignore_ascii_case(g)).cloned().unwrap_or_else(|| g.to_string()))
-        .unwrap_or_else(|| groups.first().cloned().unwrap_or_else(|| "Shares".into()));
-    let etf_groups: Vec<String> = config.groups(crate::group_roles::ETF).iter().cloned().chain(["ETF".to_string()]).collect();
-    if etf && !groups.is_empty() && !groups.iter().any(|g| etf_groups.iter().any(|e| e.eq_ignore_ascii_case(g))) {
-        warnings.push("this looks like an ETF but the company has no ETF stock group".to_string());
-    }
+    let (group, groups, group_warnings) = default_stock_group(state.inner(), &company, etf).await?;
+    warnings.extend(group_warnings);
 
     // An existing item with the same name already?
     let existing = {
@@ -200,6 +169,50 @@ pub async fn stock_item_draft(
         existing,
         warnings,
     })
+}
+
+/// The stock group a new investment item goes under in `company`: the first of
+/// the user's Shares / ETF role groups (Settings → Tally groups) that exists
+/// there, else one named so. Returns (group, the company's stock groups,
+/// warnings). Reads the groups live from Tally (refreshing the cache).
+pub(crate) async fn default_stock_group(
+    state: &AppState,
+    company: &str,
+    etf: bool,
+) -> Result<(String, Vec<String>, Vec<String>)> {
+    let mut warnings = Vec::new();
+    let groups: Vec<String> = match state.tally.fetch_stock_groups(company).await {
+        Ok(g) => {
+            super::tally::write_cached_groups(state, company, crate::group_roles::RoleKind::Stock, &g)?;
+            g.into_iter().map(|g| g.name).collect()
+        }
+        Err(e) => {
+            warnings.push(format!("couldn't read the stock groups from Tally ({e})"));
+            Vec::new()
+        }
+    };
+    let config = {
+        let guard = state.db.lock().unwrap();
+        let conn = guard.as_ref().ok_or_else(|| Error::Auth("database is locked; unlock first".into()))?;
+        db::cache::load_group_roles(conn)?
+    };
+    let role = if etf { crate::group_roles::ETF } else { crate::group_roles::SHARES };
+    let mut wanted: Vec<String> = config.groups(role).to_vec();
+    if etf {
+        wanted.push("ETF".into());
+    }
+    wanted.extend(config.groups(crate::group_roles::SHARES).iter().cloned());
+    wanted.push("Shares".into());
+    let group = wanted
+        .iter()
+        .find(|g| groups.is_empty() || groups.iter().any(|x| x.eq_ignore_ascii_case(g)))
+        .map(|g| groups.iter().find(|x| x.eq_ignore_ascii_case(g)).cloned().unwrap_or_else(|| g.to_string()))
+        .unwrap_or_else(|| groups.first().cloned().unwrap_or_else(|| "Shares".into()));
+    let etf_groups: Vec<String> = config.groups(crate::group_roles::ETF).iter().cloned().chain(["ETF".to_string()]).collect();
+    if etf && !groups.is_empty() && !groups.iter().any(|g| etf_groups.iter().any(|e| e.eq_ignore_ascii_case(g))) {
+        warnings.push("this looks like an ETF but the company has no ETF stock group".to_string());
+    }
+    Ok((group, groups, warnings))
 }
 
 /// Create a stock item in Tally and confirm it exists (re-reading the stock

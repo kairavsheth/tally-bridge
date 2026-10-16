@@ -8,6 +8,7 @@
 pub mod cache;
 pub mod corporate_actions;
 pub mod intercompany;
+pub mod ipo;
 pub mod learn;
 mod migrations;
 pub mod store;

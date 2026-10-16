@@ -30,11 +30,11 @@ pub async fn get_group_roles(state: State<'_, AppState>, refresh: bool) -> Resul
     if refresh || !have_groups {
         for c in &companies {
             match state.tally.fetch_account_groups(&c.guid).await {
-                Ok(g) => super::tally::write_cached_groups(&state, &c.guid, RoleKind::Ledger, &g)?,
+                Ok(g) => super::tally::write_cached_groups(state.inner(), &c.guid, RoleKind::Ledger, &g)?,
                 Err(e) => warnings.push(format!("{}: couldn't read account groups ({e})", c.name)),
             }
             match state.tally.fetch_stock_groups(&c.guid).await {
-                Ok(g) => super::tally::write_cached_groups(&state, &c.guid, RoleKind::Stock, &g)?,
+                Ok(g) => super::tally::write_cached_groups(state.inner(), &c.guid, RoleKind::Stock, &g)?,
                 Err(e) => warnings.push(format!("{}: couldn't read stock groups ({e})", c.name)),
             }
         }

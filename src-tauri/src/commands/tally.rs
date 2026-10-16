@@ -160,7 +160,7 @@ pub async fn fetch_ledgers(
             // A failed group fetch keeps the old tree (immediate parents still
             // classify).
             if let Ok(groups) = state.tally.fetch_account_groups(&company).await {
-                write_cached_groups(&state, &company, RoleKind::Ledger, &groups)?;
+                write_cached_groups(state.inner(), &company, RoleKind::Ledger, &groups)?;
             }
             write_cached_ledgers(&state, &company, &fresh)?;
             // Re-read: roles/flags are derived by the cache.
@@ -256,7 +256,7 @@ async fn fetch_masters(
         Ok(fresh) => {
             if matches!(kind, MasterKind::StockItems) {
                 if let Ok(groups) = state.tally.fetch_stock_groups(company).await {
-                    write_cached_groups(state, company, RoleKind::Stock, &groups)?;
+                    write_cached_groups(state.inner(), company, RoleKind::Stock, &groups)?;
                 }
             }
             write_cached_masters(state, company, kind, &fresh)?;
@@ -299,7 +299,7 @@ fn active_roles(state: &State<'_, AppState>, kind: RoleKind) -> Result<Vec<Strin
 }
 
 pub(crate) fn write_cached_groups(
-    state: &State<'_, AppState>,
+    state: &AppState,
     company: &str,
     kind: RoleKind,
     groups: &[TallyMasterRef],

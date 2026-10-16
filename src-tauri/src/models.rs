@@ -1927,3 +1927,90 @@ pub struct GroupRolesView {
     /// Problems refreshing groups from Tally (per company), if any.
     pub warnings: Vec<String>,
 }
+
+// --- IPO allotments (Corporate Actions → IPO allotments) ---------------------
+
+/// One allotment of an IPO: a company · demat (godown) and what it got.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpoAllotmentInput {
+    /// Company GUID.
+    pub company: String,
+    pub godown_guid: String,
+    pub allotment_date: NaiveDate,
+    /// Shares allotted (whole units).
+    pub qty: i64,
+    /// Allotment price, 1e-4 rupees.
+    pub rate: i64,
+    /// The ledger the application money was paid from (credited).
+    pub ledger_guid: String,
+}
+
+/// Book an IPO: the security (from NSE's / BSE's lists) and every company's
+/// allotment. The stock item is found in each company (by ticker, else name)
+/// or created there as `stock_item_name`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateIpoArgs {
+    pub security: crate::corporate_actions::listings::ListedSecurity,
+    pub stock_item_name: String,
+    pub allotments: Vec<IpoAllotmentInput>,
+}
+
+/// Which stock item an IPO books to in one company: an existing one, or the
+/// one that will be created.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpoStockPlan {
+    /// Company GUID.
+    pub company: String,
+    pub existing: Option<TallyMasterRef>,
+    /// Why the existing item was chosen ("NSE ticker", "same name").
+    pub reason: Option<String>,
+}
+
+/// The IPO form's context for a chosen security.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpoDraft {
+    /// The name a new stock item gets (house style of the listed name).
+    pub stock_item_name: String,
+    pub plans: Vec<IpoStockPlan>,
+    /// Paid-from ledger suggestions per company GUID.
+    pub ledger_suggestions: std::collections::HashMap<String, Vec<CaSuggestion>>,
+    /// Allotments of this ISIN already booked (not deleted).
+    pub existing: Vec<IpoAllotmentRow>,
+}
+
+/// A booked IPO allotment (its trade group).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpoAllotmentRow {
+    pub group_id: i64,
+    pub company: String,
+    pub allotment_date: NaiveDate,
+    pub symbol: String,
+    pub isin: Option<String>,
+    pub security_name: Option<String>,
+    pub stock_item_guid: Option<String>,
+    pub stock_item: String,
+    pub godown_guid: Option<String>,
+    pub godown: Option<String>,
+    pub qty: i64,
+    /// 1e-4 rupees.
+    pub rate: i64,
+    /// Paise.
+    pub amount: i64,
+    pub ledger_guid: Option<String>,
+    pub ledger_name: Option<String>,
+    pub tally_voucher_id: Option<String>,
+}
+
+/// What booking an IPO did.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpoCreateResult {
+    pub groups: usize,
+    /// "Company: stock item" for every stock item created in Tally.
+    pub created_items: Vec<String>,
+}

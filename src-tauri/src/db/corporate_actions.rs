@@ -711,12 +711,12 @@ pub fn capital_ledgers_for(conn: &Connection, company: &str) -> Result<Vec<(Stri
 
 /// A company's routine ledgers: `{company: {field: {id, name}}}`.
 #[derive(serde::Deserialize)]
-struct Routine {
-    id: String,
-    name: String,
+pub(crate) struct Routine {
+    pub id: String,
+    pub name: String,
 }
 
-fn routine(conn: &Connection) -> Result<HashMap<String, HashMap<String, Routine>>> {
+pub(crate) fn routine(conn: &Connection) -> Result<HashMap<String, HashMap<String, Routine>>> {
     Ok(get_setting(conn, crate::trades::classify::ROUTINE_SETTING_KEY)?
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default())

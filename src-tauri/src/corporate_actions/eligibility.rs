@@ -56,11 +56,11 @@ pub fn entitled(
             let delta = match t.action.as_str() {
                 "buy" => t.quantity,
                 "sell" => -t.quantity,
-                // Bonus / rights receipts add shares; reallocations are left to
-                // their own (later) vouchers.
+                // Bonus / rights / IPO receipts add shares; reallocations are
+                // left to their own (later) vouchers.
                 "corporateAction"
                     if crate::trades::is_bonus_line(&t.action, t.corporate_action.as_deref())
-                        || crate::trades::is_right_issue_line(&t.action, t.corporate_action.as_deref()) =>
+                        || crate::trades::is_priced_receipt_line(&t.action, t.corporate_action.as_deref()) =>
                 {
                     t.quantity
                 }

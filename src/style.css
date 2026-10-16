@@ -4064,3 +4064,31 @@ button.primary.danger-bg {
 .group-role-add {
   min-width: 260px;
 }
+
+/* Corporate Actions → IPO allotments */
+.ca-ipo .ipo-security {
+  min-width: 420px;
+  flex: 1;
+}
+.ipo-search .combobox-list.ipo-search-list {
+  /* The search list sits in normal flow under its input (no inline pinning). */
+  position: absolute;
+  top: calc(100% + 2px);
+  left: 0;
+  min-width: 100%;
+  max-width: min(720px, 90vw);
+  max-height: 320px;
+}
+.ca-ipo .ipo-item-name {
+  min-width: 280px;
+}
+.ca-ipo .ca-num-input {
+  width: 7em;
+  text-align: right;
+}
+.ca-ipo .ca-num-input.invalid {
+  border-color: #c0392b;
+}
+.ca-ipo .ipo-booked-title {
+  margin: 18px 0 6px;
+}

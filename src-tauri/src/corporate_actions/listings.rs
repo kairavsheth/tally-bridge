@@ -141,6 +141,83 @@ impl ListingIndex {
     }
 }
 
+/// One security in the exchanges' lists, NSE and BSE listings of the same ISIN
+/// merged — the IPO allotment picker's row.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedSecurity {
+    pub isin: String,
+    /// The listed company name (NSE's spelling when listed there).
+    pub name: String,
+    pub nse: Option<String>,
+    pub bse: Option<String>,
+    /// BSE scrip code.
+    pub bse_code: Option<String>,
+    /// An NSE Emerge (SME) listing.
+    pub sme: bool,
+}
+
+impl ListingIndex {
+    /// Securities matching what the user typed — a ticker, a BSE scrip code, an
+    /// ISIN or words of the company name — best first, at most `n`. Ranking:
+    /// exact ticker / code / ISIN, then a ticker prefix, then the name starting
+    /// with the query, then every query word starting a name word, then a plain
+    /// substring of the name.
+    pub fn search(&self, query: &str, n: usize) -> Vec<ListedSecurity> {
+        let q = key(query);
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let words: Vec<&str> = q.split_whitespace().collect();
+        let mut scored: Vec<(u8, &String, &Vec<Listing>)> = self
+            .by_isin
+            .iter()
+            .filter_map(|(isin, ls)| {
+                let rank = ls
+                    .iter()
+                    .filter_map(|l| {
+                        let sym = key(&l.symbol);
+                        let name = key(&l.name);
+                        let name_words: Vec<&str> =
+                            name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+                        if sym == q || *isin == q || l.code.as_deref() == Some(q.as_str()) {
+                            Some(0)
+                        } else if sym.starts_with(&q) {
+                            Some(1)
+                        } else if name.starts_with(&q) {
+                            Some(2)
+                        } else if words.iter().all(|w| name_words.iter().any(|nw| nw.starts_with(w))) {
+                            Some(3)
+                        } else if name.contains(&q) {
+                            Some(4)
+                        } else {
+                            None
+                        }
+                    })
+                    .min()?;
+                Some((rank, isin, ls))
+            })
+            .collect();
+        scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2[0].name.cmp(&b.2[0].name)).then(a.1.cmp(b.1)));
+        scored
+            .into_iter()
+            .take(n)
+            .map(|(_, isin, ls)| {
+                let nse = ls.iter().find(|l| l.exchange == "NSE");
+                let bse = ls.iter().find(|l| l.exchange == "BSE");
+                ListedSecurity {
+                    isin: isin.clone(),
+                    name: nse.or(bse).map(|l| l.name.clone()).unwrap_or_default(),
+                    nse: nse.map(|l| l.symbol.clone()),
+                    bse: bse.map(|l| l.symbol.clone()),
+                    bse_code: bse.and_then(|l| l.code.clone()),
+                    sme: nse.is_some_and(|l| l.sme),
+                }
+            })
+            .collect()
+    }
+}
+
 /// Column index by a header predicate (headers trimmed, upper-cased).
 fn col(headers: &[String], pred: impl Fn(&str) -> bool) -> Option<usize> {
     headers.iter().position(|h| pred(h))
@@ -306,6 +383,24 @@ mod tests {
         assert_eq!(s[0].nse.as_deref(), Some("RELIANCE"));
         assert_eq!(s[0].reason, "name match");
         assert!(idx.suggest_by_name("Gold Bars (999)", 3).is_empty());
+    }
+
+    #[test]
+    fn search_ranks_ticker_then_name() {
+        let idx = index();
+        let s = idx.search("reliance", 5);
+        assert_eq!(s.len(), 1);
+        assert_eq!((s[0].nse.as_deref(), s[0].bse.as_deref(), s[0].bse_code.as_deref()), (Some("RELIANCE"), Some("RELIANCE"), Some("500325")));
+        assert_eq!(s[0].name, "Reliance Industries Limited");
+        // By words of the name, by scrip code, by ISIN.
+        assert_eq!(idx.search("hdfc bank", 5)[0].nse.as_deref(), Some("HDFCBANK"));
+        assert_eq!(idx.search("543320", 5)[0].bse.as_deref(), Some("ETERNAL"));
+        assert_eq!(idx.search("ine1b7i01014", 5)[0].nse.as_deref(), Some("HIMALAYAN"));
+        assert!(idx.search("ine1b7i01014", 5)[0].sme);
+        // "IND" prefixes no ticker; it starts a word of Reliance *Ind*ustries.
+        assert_eq!(idx.search("ind", 5).len(), 1);
+        assert!(idx.search("  ", 5).is_empty());
+        assert!(idx.search("zzz", 5).is_empty());
     }
 
     #[test]

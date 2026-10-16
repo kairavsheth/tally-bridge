@@ -211,7 +211,7 @@ pub async fn fetch_corporate_actions(app: AppHandle, state: State<'_, AppState>)
     let mut incomplete = false;
 
     progress(&app, "tally", 0, companies.len(), "NSE / BSE security lists");
-    let (index, list_warnings) = exchange_listings(&state, today).await;
+    let (index, list_warnings) = exchange_listings(state.inner(), today).await;
     result.warnings.extend(list_warnings);
 
     // Phase 1 — Tally: who held what since `since`, and each stock's tickers.

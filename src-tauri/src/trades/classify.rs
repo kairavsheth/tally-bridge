@@ -12,7 +12,8 @@ use crate::learn::{clean, FeatureBag, Query};
 use crate::models::{ReviewSlot, TradeGroupRow, TradeReviewItem};
 
 use super::{
-    is_bonus_line, is_buyback_line, is_demerger_line, is_merger_line, is_right_issue_line, is_split_line, matching,
+    is_bonus_line, is_buyback_line, is_demerger_line, is_ipo_line, is_merger_line, is_right_issue_line, is_split_line,
+    matching,
 };
 
 /// **Routine ledgers**: fields whose ledger is the same for every group of a
@@ -89,6 +90,8 @@ pub fn group_kind(g: &TradeGroupRow) -> &'static str {
         "split"
     } else if all(is_right_issue_line) {
         "rightIssue"
+    } else if all(is_ipo_line) {
+        "ipo"
     } else if all(is_merger_line) {
         "merger"
     } else if all(is_buyback_line) {
@@ -110,7 +113,7 @@ pub fn group_kind(g: &TradeGroupRow) -> &'static str {
 /// on it).
 pub fn slots(g: &TradeGroupRow) -> Vec<SlotSpec> {
     let kind = group_kind(g);
-    let ca_only = matches!(kind, "bonus" | "demerger" | "split" | "rightIssue" | "merger");
+    let ca_only = matches!(kind, "bonus" | "demerger" | "split" | "rightIssue" | "ipo" | "merger");
     let sells = g.trades.iter().any(|t| t.action == "sell") && !ca_only;
     let buyback = kind == "buyback";
     let etf = |t: &crate::models::TradeLine| {
@@ -425,11 +428,11 @@ pub fn slot_pending(s: &ReviewSlot) -> bool {
     }
 }
 
-/// Groups created by the corporate-actions module: their values are entered
-/// on the Corporate Actions screen, not proposed by the learner — a filled
-/// slot counts as decided.
+/// Groups created by the corporate-actions module (incl. IPO allotments):
+/// their values are entered on the Corporate Actions screen, not proposed by
+/// the learner — a filled slot counts as decided.
 pub fn is_corporate_action_source(g: &TradeGroupRow) -> bool {
-    g.source_kind == "corporateAction"
+    matches!(g.source_kind.as_str(), "corporateAction" | "ipo")
 }
 
 /// A group's review status, from its slots. `classified` = it has verdicts.

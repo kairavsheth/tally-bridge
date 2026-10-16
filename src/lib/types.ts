@@ -1319,3 +1319,79 @@ export interface GroupRolesView {
   stockGroups: TallyGroupInfo[];
   warnings: string[];
 }
+
+// --- IPO allotments (Corporate Actions → IPO allotments) ---------------------
+
+/** A security in NSE's / BSE's lists (NSE + BSE of one ISIN merged). */
+export interface ListedSecurity {
+  isin: string;
+  name: string;
+  nse: string | null;
+  bse: string | null;
+  bseCode: string | null;
+  sme: boolean;
+}
+
+/** One company · demat allotment of an IPO. */
+export interface IpoAllotmentInput {
+  /** Company GUID. */
+  company: string;
+  godownGuid: string;
+  /** ISO date. */
+  allotmentDate: string;
+  qty: number;
+  /** Allotment price, 1e-4 rupees. */
+  rate: number;
+  /** The ledger the application money was paid from. */
+  ledgerGuid: string;
+}
+
+export interface CreateIpoArgs {
+  security: ListedSecurity;
+  /** Name for the stock item where a company doesn't have one yet. */
+  stockItemName: string;
+  allotments: IpoAllotmentInput[];
+}
+
+/** The stock item an IPO books to in one company (null = will be created). */
+export interface IpoStockPlan {
+  company: string;
+  existing: TallyMasterRef | null;
+  reason: string | null;
+}
+
+export interface IpoDraft {
+  stockItemName: string;
+  plans: IpoStockPlan[];
+  /** Paid-from ledger suggestions per company GUID. */
+  ledgerSuggestions: Record<string, CaSuggestion[]>;
+  /** Allotments of this ISIN already booked. */
+  existing: IpoAllotmentRow[];
+}
+
+export interface IpoAllotmentRow {
+  groupId: number;
+  company: string;
+  allotmentDate: string;
+  symbol: string;
+  isin: string | null;
+  securityName: string | null;
+  stockItemGuid: string | null;
+  stockItem: string;
+  godownGuid: string | null;
+  godown: string | null;
+  qty: number;
+  /** 1e-4 rupees. */
+  rate: number;
+  /** Paise. */
+  amount: number;
+  ledgerGuid: string | null;
+  ledgerName: string | null;
+  tallyVoucherId: string | null;
+}
+
+export interface IpoCreateResult {
+  groups: number;
+  /** "Company: stock item" for every stock item created in Tally. */
+  createdItems: string[];
+}

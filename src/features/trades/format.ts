@@ -61,6 +61,13 @@ export function isRightIssue(t: TradeLine): boolean {
   return norm.startsWith("right");
 }
 
+/** An IPO allotment line (Corporate Actions → IPO allotments) — books like a
+ *  rights issue at the allotment price against the paid-from ledger. */
+export function isIpo(t: TradeLine): boolean {
+  if (t.action !== "corporateAction") return false;
+  return (t.corporateAction ?? "").replace(/[^a-z0-9]/gi, "").toLowerCase() === "ipo";
+}
+
 /** A merger / amalgamation line — renders as the holding replaced by the
  *  merged-into company's shares (old : new ratio, cost carried). */
 export function isMerger(t: TradeLine): boolean {
@@ -69,9 +76,10 @@ export function isMerger(t: TradeLine): boolean {
   return norm.startsWith("merg") || norm.startsWith("amalgam");
 }
 
-/** A group created by the Corporate Actions screen (its inputs live there). */
+/** A group created by the Corporate Actions screen (its inputs live there),
+ *  incl. IPO allotments. */
 export function isCorporateActionGroup(g: TradeGroupRow): boolean {
-  return g.sourceKind === "corporateAction";
+  return g.sourceKind === "corporateAction" || g.sourceKind === "ipo";
 }
 
 /** Whether the group carries a corporate action other than a bonus that came
