@@ -14,8 +14,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TallyCompany {
+    /// Canonical reference — every stored `company` is this GUID.
+    pub guid: String,
+    /// Current name (display; resolved live before any write).
     pub name: String,
-    pub guid: Option<String>,
 }
 
 /// The configurable Tally connection (host + port). Blank values fall back to
@@ -53,10 +55,11 @@ pub struct TallyLedger {
     /// In a "Family Loans" or "Add-on Cards" group — eligible for
     /// intercompany linking via the LINKEDCOMPANY/LINKEDLEDGER UDFs.
     pub link_group: Option<LinkGroupKind>,
-    /// Raw `<LINKEDCOMPANY>`/`<LINKEDLEDGER>` UDF values currently set on
-    /// this ledger in Tally, if any. Used to discover pre-existing links.
-    pub linked_company: Option<String>,
-    pub linked_ledger: Option<String>,
+    /// `<LINKEDCOMPANY>`/`<LINKEDLEDGER>` UDF values currently set on this
+    /// ledger in Tally, if any: the linked company's and ledger's GUIDs (as
+    /// written by the app). Used to discover pre-existing links.
+    pub linked_company_guid: Option<String>,
+    pub linked_ledger_guid: Option<String>,
     /// Every role (`group_roles::ROLES` key) this ledger plays, from its
     /// group and the user's group-role settings — what pickers filter by.
     #[serde(default)]
@@ -111,7 +114,8 @@ pub struct CompanyList {
 #[serde(rename_all = "camelCase")]
 pub struct TallyMasterRef {
     pub name: String,
-    pub guid: Option<String>,
+    /// Canonical reference (empty only for a group Tally sent without one).
+    pub guid: String,
     /// The group it sits under (stock items; empty for godowns).
     #[serde(default)]
     pub parent: Option<String>,
@@ -665,7 +669,8 @@ pub struct ExpenseValues {
 #[serde(rename_all = "camelCase")]
 pub struct EntryFilterContext {
     pub fields: Vec<String>,
-    pub companies: Vec<String>,
+    /// Companies with statements (GUID + last known name).
+    pub companies: Vec<TallyCompany>,
     pub ledgers: Vec<LedgerLite>,
     pub types: Vec<String>,
     pub statuses: Vec<String>,
@@ -861,8 +866,11 @@ pub struct TradeLine {
     pub exchange: Option<String>,
     pub order_no: Option<String>,
     pub trade_ref: Option<String>,
-    /// Tally stock item this trade books to (defaults to the symbol; editable
-    /// on the review screen).
+    /// Tally stock item this trade books to, by GUID (unset until assigned).
+    #[serde(default)]
+    pub stock_item_guid: Option<String>,
+    /// The stock item's name — display label only, refreshed from the cache;
+    /// writes re-fetch the current name by GUID.
     pub stock_item: String,
     /// Idempotency key: broker|demat|share|date|investor (normalized).
     #[serde(default)]
@@ -1075,6 +1083,8 @@ pub struct TradeGroupRow {
     /// Demerger inputs (DE-MERGE groups only): the parent stock item whose Tally
     /// lots are consumed and split, and the cost percentage (basis points) that
     /// moves to the demerged company.
+    #[serde(default)]
+    pub parent_stock_item_guid: Option<String>,
     pub parent_stock_item: Option<String>,
     pub demerger_cost_bps: Option<i64>,
     /// Split inputs (SPLIT groups only): the old : new quantity ratio (e.g.
@@ -1100,6 +1110,9 @@ pub struct TradeGroupRow {
     pub dividend_ledger_guid: Option<String>,
     #[serde(default)]
     pub dividend_ledger_name: Option<String>,
+    #[serde(default)]
+    pub godown_guid: Option<String>,
+    /// Display label of `godown_guid`.
     pub godown: Option<String>,
     pub net_obligation: Option<i64>,
     pub narration: Option<String>,
@@ -1285,6 +1298,9 @@ pub struct AdvancedLine {
     /// Paise, non-negative.
     pub amount: i64,
     pub exchange: Option<String>,
+    /// The assigned stock item (GUID), carried through unchanged.
+    #[serde(default)]
+    pub stock_item_guid: Option<String>,
     pub stock_item: String,
 }
 
@@ -1433,6 +1449,66 @@ pub struct IntercompanyLink {
     /// friendly, like the rest of the ledger cache).
     #[serde(default)]
     pub sync_warning: Option<String>,
+}
+
+/// How a link's two closing balances compare (see `intercompany`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BalanceStatus {
+    /// Tally's balances are equal and opposite (`projected_difference` still
+    /// shows whether pending entries would disturb that).
+    Matched,
+    /// Tally's balances differ, but pushing the app's pending entries for
+    /// these ledgers would make them tally (e.g. one side of a fund transfer
+    /// pushed, the other not yet).
+    PendingPush,
+    /// The balances don't tally, even counting pending entries.
+    Mismatch,
+    /// A side's balance is unknown (ledger gone from Tally / never fetched).
+    Unknown,
+}
+
+/// One link's balance check. Amounts in paise, Tally's sign (negative =
+/// debit); `pending_*` is the net of the app's active, unpushed entries on
+/// that ledger, same sign. The sides tally when `balance_a + balance_b = 0`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntercompanyBalance {
+    pub link_id: i64,
+    pub company_a: String,
+    pub ledger_a_name: String,
+    pub company_b: String,
+    pub ledger_b_name: String,
+    pub balance_a: Option<i64>,
+    pub balance_b: Option<i64>,
+    pub pending_a: i64,
+    pub pending_b: i64,
+    pub difference: Option<i64>,
+    pub projected_difference: Option<i64>,
+    pub status: BalanceStatus,
+}
+
+/// The result of checking every link's balances; the last one is kept in
+/// `settings` (`intercompany.lastBalanceCheck`) so an alert survives restart.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntercompanyBalanceReport {
+    pub checked_at: NaiveDateTime,
+    pub balances: Vec<IntercompanyBalance>,
+    /// Links whose balances don't tally (status `mismatch`).
+    pub mismatches: usize,
+    /// Companies whose balances came from the cache (Tally unreachable).
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Result of scanning every company combination for links Tally records.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntercompanyScan {
+    pub discovered: Vec<IntercompanyLink>,
+    pub companies_scanned: usize,
+    pub warnings: Vec<String>,
 }
 
 /// Input for creating a link: both ledgers, picked from each company's
@@ -1717,7 +1793,10 @@ pub struct CaOverview {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaStockMapping {
+    /// Company GUID.
     pub company: String,
+    /// The stock item's GUID (what ticker edits address) and name (label).
+    pub stock_item_guid: String,
     pub stock_item: String,
     /// The Tally ticker fields (or what was just filled into them).
     pub nse: Option<String>,
@@ -1754,8 +1833,11 @@ pub struct CaSuggestion {
 #[serde(rename_all = "camelCase")]
 pub struct CaHoldingRow {
     pub id: i64,
+    /// Company GUID.
     pub company: String,
+    pub stock_item_guid: String,
     pub stock_item: String,
+    pub godown_guid: String,
     pub godown: String,
     pub eligible_qty: i64,
     pub warning: Option<String>,

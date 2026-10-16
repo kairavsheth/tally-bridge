@@ -9,6 +9,7 @@ import type {
 } from "../../lib/types";
 import { useDialogs } from "../../components/dialogs";
 import { companyHue } from "../classify/transactionType";
+import { companyName } from "../../lib/companies";
 
 type Tab = "summary" | "preview";
 
@@ -44,10 +45,11 @@ function formatDate(iso: string | null): string {
   return d.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
 }
 
+/** A company (GUID) as a colour-coded chip showing its name. */
 function CompanyChip({ company }: { company: string }) {
   return (
     <span class="company-chip" style={`--hue:${companyHue(company)}`}>
-      {company}
+      {companyName(company)}
     </span>
   );
 }
@@ -165,9 +167,9 @@ export function TradeVouchersView() {
 
   const doPush = async (c: TradeCompanyPush) => {
     const ok = await dialogs.confirm({
-      title: `Create vouchers for ${c.company}`,
+      title: `Create vouchers for ${companyName(c.company)}`,
       message:
-        `This will create ${c.readyGroups} trade voucher(s) in Tally for ${c.company}, ` +
+        `This will create ${c.readyGroups} trade voucher(s) in Tally for ${companyName(c.company)}, ` +
         `in date order.\n\n` +
         `This step CANNOT be undone — once created, vouchers live in Tally. ` +
         `Already-pushed groups are skipped automatically.` +

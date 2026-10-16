@@ -1,6 +1,14 @@
 import { useEffect, useState } from "preact/hooks";
 import type { QueryItem } from "./features/trades/tradeFilter";
-import { authStatus, lockDatabase } from "./lib/ipc";
+import { authStatus, fetchCompanies, lockDatabase } from "./lib/ipc";
+import { useCompanyNames } from "./lib/companies";
+import {
+  clearScanNews,
+  dismissIntercompanyAlert,
+  mismatchSignature,
+  startIntercompanyMonitor,
+  useIntercompanyMonitor,
+} from "./lib/intercompanyMonitor";
 import type { AuthStatus } from "./lib/types";
 import { UnlockView } from "./features/auth/UnlockView";
 import { ImportView } from "./features/import/ImportView";
@@ -126,6 +134,22 @@ export function App() {
       );
   }, []);
 
+  // Stored companies are GUIDs: load their names once unlocked (cached list;
+  // every screen shows companies through `companyName`).
+  useCompanyNames();
+  useEffect(() => {
+    if (auth?.unlocked) fetchCompanies(false).catch(() => {});
+  }, [auth?.unlocked]);
+
+  // Intercompany links: first-run scan of every company combination, then
+  // periodic balance checks — a mismatch raises the alert banner below.
+  const ic = useIntercompanyMonitor();
+  useEffect(() => {
+    if (auth?.unlocked) return startIntercompanyMonitor();
+  }, [auth?.unlocked]);
+  const icSignature = mismatchSignature(ic.report);
+  const showIcAlert = !!ic.report && ic.report.mismatches > 0 && icSignature !== ic.dismissed;
+
   const lock = async () => {
     try {
       setAuth(await lockDatabase());
@@ -160,10 +184,52 @@ export function App() {
       <header class="titlebar">
         <span class="title-brand">TALLY&nbsp;BRIDGE</span>
         <span class="title-sep">Gateway of Tally Bridge</span>
+        {ic.report && ic.report.mismatches > 0 && (
+          <button
+            class="title-alert"
+            onClick={() => go("settings")}
+            title="Intercompany ledger balances don't tally — open Settings"
+          >
+            ⚠ {ic.report.mismatches} intercompany mismatch
+            {ic.report.mismatches === 1 ? "" : "es"}
+          </button>
+        )}
         <button class="title-lock" onClick={lock} title="Lock (Alt+L)">
           🔒 {withAccessKey("Lock", "l")}
         </button>
       </header>
+
+      {showIcAlert && ic.report && (
+        <div class="app-alert" role="alert">
+          <span>
+            ⚠ Intercompany balances don't tally:{" "}
+            {ic.report.balances
+              .filter((b) => b.status === "mismatch")
+              .map((b) => `${b.ledgerAName} ↔ ${b.ledgerBName}`)
+              .join(", ")}
+          </span>
+          <button class="link-btn" onClick={() => go("settings")}>
+            Review
+          </button>
+          <button class="link-btn" onClick={dismissIntercompanyAlert} title="Hide until the mismatch changes">
+            Dismiss
+          </button>
+        </div>
+      )}
+      {ic.scan && ic.scan.discovered.length > 0 && (
+        <div class="app-alert info" role="status">
+          <span>
+            Found {ic.scan.discovered.length} intercompany link
+            {ic.scan.discovered.length === 1 ? "" : "s"} already set in Tally and added them.
+          </span>
+          <button class="link-btn" onClick={() => go("settings")}>
+            View
+          </button>
+          <button class="link-btn" onClick={clearScanNews}>
+            Dismiss
+          </button>
+        </div>
+      )}
 
       <div class="tally-body">
         <nav class="gateway" aria-label="Gateway menu">

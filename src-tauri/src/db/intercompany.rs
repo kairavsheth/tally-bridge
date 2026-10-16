@@ -1,6 +1,6 @@
 //! CRUD for `intercompany_links` — the local cache/source of truth behind
 //! the Settings "Intercompany Accounts" section. See
-//! `db/sql/0005_intercompany_links.sql` and `commands/intercompany.rs`.
+//! `db/sql/0001_schema.sql` and `commands/intercompany.rs`.
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -94,6 +94,21 @@ pub fn delete(conn: &Connection, id: i64) -> Result<Option<IntercompanyLink>> {
     Ok(existing)
 }
 
+/// Net of the app's active, not-yet-pushed entries on `guid`, in Tally's
+/// sign (credits positive, debits negative) — what pushing them would add to
+/// the ledger's Tally balance.
+pub fn pending_net(conn: &Connection, guid: &str) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT COALESCE(SUM(CASE WHEN credit_ledger_guid = ?1 THEN amount ELSE 0 END), 0)
+              - COALESCE(SUM(CASE WHEN debit_ledger_guid = ?1 THEN amount ELSE 0 END), 0)
+         FROM ledger_entries
+         WHERE deleted = 0 AND tally_voucher_id IS NULL
+           AND (debit_ledger_guid = ?1 OR credit_ledger_guid = ?1)",
+        [guid],
+        |r| r.get(0),
+    )?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,5 +167,31 @@ mod tests {
             true,
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn pending_net_counts_only_active_unpushed_entries_in_tally_sign() {
+        let conn = crate::db::open_in_memory().unwrap();
+        conn.execute(
+            "INSERT INTO statements(id, file_name, file_hash, company, bank_ledger_guid)
+             VALUES (1, 'f', 'h', 'C', 'bank')",
+            [],
+        )
+        .unwrap();
+        let add = |key: &str, dr: &str, cr: &str, amount: i64, deleted: i64, voucher: Option<&str>| {
+            conn.execute(
+                "INSERT INTO ledger_entries(statement_id, entry_date, debit_ledger_guid,
+                     credit_ledger_guid, amount, narration, dedupe_key, deleted, tally_voucher_id)
+                 VALUES (1, '2026-04-01', ?1, ?2, ?3, '', ?4, ?5, ?6)",
+                params![dr, cr, amount, key, deleted, voucher],
+            )
+            .unwrap();
+        };
+        add("k1", "loan", "bank", 1_000, 0, None); // debit: -1,000
+        add("k2", "bank", "loan", 300, 0, None); // credit: +300
+        add("k3", "loan", "bank", 5_000, 1, None); // deleted
+        add("k4", "loan", "bank", 7_000, 0, Some("1")); // already in Tally
+        assert_eq!(pending_net(&conn, "loan").unwrap(), -700);
+        assert_eq!(pending_net(&conn, "other").unwrap(), 0);
     }
 }

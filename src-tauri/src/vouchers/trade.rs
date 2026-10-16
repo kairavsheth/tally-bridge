@@ -1644,6 +1644,7 @@ mod tests {
             exchange: None,
             order_no: None,
             trade_ref: None,
+            stock_item_guid: None,
             stock_item: symbol.into(),
             dedupe_key: String::new(),
         }
@@ -1696,6 +1697,8 @@ mod tests {
             ltcg_ledger_name: Some("LTCG on Sale of Shares / MF".into()),
             dividend_ledger_guid: Some("div".into()),
             dividend_ledger_name: Some("Dividend Income".into()),
+            godown_guid: None,
+            parent_stock_item_guid: None,
             godown: Some("NJ India Invest Pvt Ltd".into()),
             net_obligation: None,
             narration: None,

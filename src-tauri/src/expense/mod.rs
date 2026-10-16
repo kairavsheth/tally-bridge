@@ -254,8 +254,8 @@ Date,Account,Amount,Dr/Cr,Note
             opening_balance: None,
             closing_balance: None,
             link_group: None,
-            linked_company: None,
-            linked_ledger: None,
+            linked_company_guid: None,
+            linked_ledger_guid: None,
         }
     }
 

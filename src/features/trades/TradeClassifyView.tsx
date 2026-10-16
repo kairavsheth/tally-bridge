@@ -77,6 +77,7 @@ import {
   toggleStarTrade,
   type SavedQuery,
 } from "./tradeSavedQueries";
+import { companyName } from "../../lib/companies";
 
 type Mode = "view" | "edit" | "advanced";
 
@@ -138,6 +139,8 @@ interface AdvLineDraft {
   rate: string; // rupees
   amount: string; // rupees
   exchange: string;
+  /** The assigned stock item (GUID) — kept as-is; reassign via the slots. */
+  stockItemGuid: string | null;
   stockItem: string;
 }
 
@@ -176,6 +179,7 @@ function advFrom(g: TradeGroupRow): AdvDraft {
       rate: String(t.rate / 10000),
       amount: String(t.amount / 100),
       exchange: t.exchange ?? "",
+      stockItemGuid: t.stockItemGuid,
       stockItem: t.stockItem,
     })),
     charges: g.charges.map((c) => ({
@@ -433,7 +437,7 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
   };
 
   const openCreate = (s: ReviewSlot, typed: string, inEdit: boolean) => {
-    const company = inEdit ? draftCompanyName() : g?.company ?? "";
+    const company = inEdit ? draftCompany() : g?.company ?? "";
     if (!company) {
       setError("Choose the company first — the stock item is created in its books.");
       return;
@@ -455,14 +459,14 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
     setCreating(null);
     if (!c) return;
     await loadMasters(c.company, true);
-    const id = item.guid ?? item.name;
+    const id = item.guid;
     if (c.inEdit) {
       setDraft((d) => ({ ...d, [c.slot.slot]: id }));
     } else {
       const ok = await decide([{ slot: c.slot.slot, labelId: id, labelName: item.name, viaChip: false }]);
       if (ok) advanceFrom(c.slot.slot);
     }
-    setNotice(`Created “${item.name}” in ${c.company}.`);
+    setNotice(`Created “${item.name}” in ${companyName(c.company)}.`);
   };
 
   /** "No close match": the classifier didn't settle on a stock item and its
@@ -559,7 +563,7 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
     try {
       const n = await setTradeRoutineLedger(g.company, s.field, s.currentId, s.currentName);
       await reload(false);
-      setNotice(`${s.currentName} is now the routine ${s.label.toLowerCase()} for ${g.company} (${n} group${n === 1 ? "" : "s"} updated).`);
+      setNotice(`${s.currentName} is now the routine ${s.label.toLowerCase()} for ${companyName(g.company)} (${n} group${n === 1 ? "" : "s"} updated).`);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -587,11 +591,8 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
 
   // --- Edit mode (assignments only) -------------------------------------
 
-  const companyId = (c: TallyCompany) => c.guid ?? c.name;
-  const draftCompanyName = (): string => {
-    const id = draft["company"] ?? "";
-    return companies.find((c) => companyId(c) === id)?.name ?? (id ? item?.slots.find((s) => s.slot === "company")?.currentName ?? "" : "");
-  };
+  /** The company (GUID) chosen in the edit form — what masters are keyed by. */
+  const draftCompany = (): string => draft["company"] ?? "";
 
   const startEdit = () => {
     if (!item || locked) return;
@@ -602,7 +603,6 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
   };
 
   const onDraftCompany = (id: string) => {
-    const name = companies.find((c) => companyId(c) === id)?.name ?? "";
     setDraft((d) => {
       const next: Record<string, string> = { ...d, company: id };
       // Ledgers and the godown belong to the old company's books.
@@ -611,13 +611,13 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
       }
       return next;
     });
-    if (name) loadMasters(name);
+    if (id) loadMasters(id);
   };
 
-  const optionsFor = (s: ReviewSlot, companyName: string): ComboOption[] => {
-    const m = masters[companyName];
+  const optionsFor = (s: ReviewSlot, company: string): ComboOption[] => {
+    const m = masters[company];
     let opts: ComboOption[] = [];
-    if (s.master === "company") opts = companies.map((c) => ({ value: companyId(c), label: c.name }));
+    if (s.master === "company") opts = companies.map((c) => ({ value: c.guid, label: c.name }));
     // Only the slot's group roles (Settings → Tally groups), e.g. broker
     // ledgers for the broker slot, Shares / ETF items for a stock item.
     else if (s.master === "ledger")
@@ -627,10 +627,10 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
       }));
     else if (s.master === "stockItem")
       opts = filterByRoles(m?.stockItems ?? [], s.roles ?? [], m?.stockRoles ?? []).map((x) => ({
-        value: x.guid ?? x.name,
+        value: x.guid,
         label: x.name,
       }));
-    else opts = (m?.godowns ?? []).map((x) => ({ value: x.guid ?? x.name, label: x.name }));
+    else opts = (m?.godowns ?? []).map((x) => ({ value: x.guid, label: x.name }));
     if (s.currentId && !opts.some((o) => o.value === s.currentId)) {
       opts.unshift({ value: s.currentId, label: s.currentName ?? s.currentId, hint: "not in Tally" });
     }
@@ -639,13 +639,13 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
 
   const saveEdit = () => {
     if (!item) return;
-    const companyName = draftCompanyName();
+    const company = draftCompany();
     const decisions: SlotDecision[] = [];
     for (const s of item.slots) {
       const id = draft[s.slot] ?? "";
       const changed = id !== (s.currentId ?? "");
       if (changed) {
-        const label = optionsFor(s, companyName).find((o) => o.value === id)?.label ?? null;
+        const label = optionsFor(s, company).find((o) => o.value === id)?.label ?? null;
         decisions.push({ slot: s.slot, labelId: id || null, labelName: id ? label : null, viaChip: false });
       } else if (s.state !== "reviewed" && s.currentId) {
         // Saving the form confirms what was left untouched.
@@ -700,6 +700,7 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
         rate: Math.round(r * 10000),
         amount: Math.round(a * 100),
         exchange: l.exchange.trim() || null,
+        stockItemGuid: l.stockItemGuid,
         stockItem: l.stockItem.trim(),
       });
     }
@@ -948,18 +949,18 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
       editor={
         mode === "edit" ? (
           <Combobox
-            options={optionsFor(s, s.master === "company" ? "" : draftCompanyName())}
+            options={optionsFor(s, s.master === "company" ? "" : draftCompany())}
             value={draft[s.slot] ?? ""}
             onChange={(v) => (s.slot === "company" ? onDraftCompany(v) : setDraft((d) => ({ ...d, [s.slot]: v })))}
             onRefresh={() => {
-              const c = draftCompanyName();
+              const c = draftCompany();
               if (s.master === "company") fetchCompanies(true).then((r) => setCompanies(r.companies)).catch((e) => setError(String(e)));
               else if (c) loadMasters(c, true);
             }}
             placeholder={
-              s.master !== "company" && !draftCompanyName() ? "Pick a company first" : `Type to filter…`
+              s.master !== "company" && !draftCompany() ? "Pick a company first" : `Type to filter…`
             }
-            disabled={s.master !== "company" && !draftCompanyName()}
+            disabled={s.master !== "company" && !draftCompany()}
             emptyText="Nothing cached — Ctrl+R to refresh from Tally"
             autoFocus={s.slot === item?.slots[0]?.slot}
             createLabel={s.master === "stockItem" ? "Create stock item" : undefined}
@@ -1492,7 +1493,7 @@ function RoutinePanel({
       await load();
       await onChanged(
         id
-          ? `Routine ${r.label.toLowerCase()} for ${company}: ${name} (${n} group${n === 1 ? "" : "s"} updated).`
+          ? `Routine ${r.label.toLowerCase()} for ${companyName(company)}: ${name} (${n} group${n === 1 ? "" : "s"} updated).`
           : `Routine ${r.label.toLowerCase()} cleared — those slots are classified normally again.`
       );
     } catch (e) {
@@ -1508,7 +1509,7 @@ function RoutinePanel({
   return (
     <div class={`routine-panel${open ? " open" : ""}`}>
       <button type="button" class="routine-head" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
-        <span class="caret">{open ? "▾" : "▸"}</span> Routine ledgers · {company}
+        <span class="caret">{open ? "▾" : "▸"}</span> Routine ledgers · {companyName(company)}
         <span class="hints">
           {" "}
           {setCount} of {rows?.length ?? 5} set{here.length ? ` · ${here.length} applied to this group` : ""}
@@ -1673,6 +1674,7 @@ function AdvancedEditor({ adv, onChange }: { adv: AdvDraft; onChange: (a: AdvDra
                 rate: "",
                 amount: "",
                 exchange: "",
+                stockItemGuid: null,
                 stockItem: "",
               },
             ],

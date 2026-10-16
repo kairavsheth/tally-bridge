@@ -721,6 +721,7 @@ mod tests {
             exchange: None,
             order_no: None,
             trade_ref: None,
+            stock_item_guid: None,
             stock_item: item.into(),
             dedupe_key: String::new(),
         }
@@ -758,6 +759,8 @@ mod tests {
             ltcg_ledger_name: None,
             dividend_ledger_guid: None,
             dividend_ledger_name: None,
+            godown_guid: None,
+            parent_stock_item_guid: None,
             godown: godown.map(Into::into),
             net_obligation: None,
             narration: None,

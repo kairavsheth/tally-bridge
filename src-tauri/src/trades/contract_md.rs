@@ -709,6 +709,7 @@ fn make_line(action: &str, isin: Option<String>, symbol: &str, qty: i64, rate: i
     TradeLine {
         id: 0,
         isin,
+        stock_item_guid: None,
         stock_item: symbol.clone(),
         symbol,
         security_name: None,

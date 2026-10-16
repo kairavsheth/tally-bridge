@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { createStockItem, stockItemDraft } from "../lib/ipc";
 import type { StockItemDraft, TallyMasterRef } from "../lib/types";
 import { Modal } from "./Modal";
+import { companyName } from "../lib/companies";
 
 /** What the caller knows about the security the new stock item is for. */
 export interface StockItemSeed {
@@ -80,7 +81,7 @@ export function CreateStockItemModal({
   return (
     <Modal
       open={!!seed}
-      title={`Create stock item in ${seed?.company ?? ""}`}
+      title={`Create stock item in ${companyName(seed?.company)}`}
       onCancel={onCancel}
       footer={
         <>

@@ -4,9 +4,14 @@
 
 // --- Tally masters (cached) ------------------------------------------------
 
+/**
+ * A Tally company. **Every `company` value the app stores or sends is the
+ * company GUID**; the name is display only (resolved live by GUID before any
+ * write to Tally). Show a stored company with `companyName()` (lib/companies).
+ */
 export interface TallyCompany {
+  guid: string;
   name: string;
-  guid: string | null;
 }
 
 /** The configurable Tally connection (host + port). Blank values fall back to
@@ -35,9 +40,10 @@ export interface TallyLedger {
   closingBalance: number | null;
   /** In a "Family Loans" or "Add-on Cards" group; null if not linkable. */
   linkGroup: LinkGroupKind | null;
-  /** Existing LINKEDCOMPANY/LINKEDLEDGER UDF values read from Tally, if any. */
-  linkedCompany: string | null;
-  linkedLedger: string | null;
+  /** LINKEDCOMPANY/LINKEDLEDGER UDF values read from Tally, if any: the
+   *  linked company's and ledger's GUIDs. */
+  linkedCompanyGuid: string | null;
+  linkedLedgerGuid: string | null;
   /** Group roles it plays (`GroupRoleKey`s) — what pickers filter by. */
   roles: string[];
 }
@@ -382,7 +388,8 @@ export interface ExpenseValues {
 /** Live data context powering the query bar's suggestions. */
 export interface EntryFilterContext {
   fields: string[];
-  companies: string[];
+  /** Companies with statements: GUID (the filter value) + name (label). */
+  companies: TallyCompany[];
   ledgers: LedgerLite[];
   types: string[];
   statuses: string[];
@@ -534,7 +541,9 @@ export interface TradeLine {
   exchange: string | null;
   orderNo: string | null;
   tradeRef: string | null;
-  /** Tally stock item this trade books to (defaults to the symbol). */
+  /** Tally stock item this trade books to, by GUID (null = unassigned). */
+  stockItemGuid: string | null;
+  /** Its name — a display label (defaults to the symbol while unassigned). */
   stockItem: string;
   /** Idempotency key: broker|demat|share|date|investor. */
   dedupeKey: string;
@@ -561,12 +570,12 @@ export interface TradeCharge {
 }
 
 /**
- * A named Tally master with no fields beyond identity — stock items and
- * godowns. Voucher XML references these by name.
+ * A Tally master with no fields beyond identity — stock items and godowns.
+ * Referenced by **GUID** everywhere; the name is display only.
  */
 export interface TallyMasterRef {
   name: string;
-  guid: string | null;
+  guid: string;
   /** The (stock) group it sits under; null for godowns. */
   parent?: string | null;
   /** Stock roles it plays (`shares` / `etf`). */
@@ -691,6 +700,7 @@ export interface TradeGroupRow {
   tradeDate: string;
   contractNo: string | null;
   sourceKind: string;
+  /** Company GUID (show with `companyName()`). */
   company: string | null;
   brokerLedgerGuid: string | null;
   brokerLedgerName: string | null;
@@ -702,6 +712,7 @@ export interface TradeGroupRow {
   capitalLedgerName: string | null;
   /** Demerger inputs (DE-MERGE groups): the parent stock item whose Tally lots
    *  are consumed and split, and the cost % (basis points) to the demerged co. */
+  parentStockItemGuid: string | null;
   parentStockItem: string | null;
   demergerCostBps: number | null;
   /** Split inputs (SPLIT groups): the old : new quantity ratio. */
@@ -721,6 +732,8 @@ export interface TradeGroupRow {
   /** Buyback groups: the dividend income ledger credited with the proceeds. */
   dividendLedgerGuid: string | null;
   dividendLedgerName: string | null;
+  godownGuid: string | null;
+  /** Display label of `godownGuid`. */
   godown: string | null;
   netObligation: number | null;
   narration: string | null;
@@ -921,6 +934,42 @@ export interface IntercompanyLinkInput {
   ledgerBName: string;
 }
 
+/** How a link's two closing balances compare (mirror of `BalanceStatus`). */
+export type BalanceStatus = "matched" | "pendingPush" | "mismatch" | "unknown";
+
+/** One link's balance check. Paise, Tally's sign (negative = debit); the
+ *  sides tally when `balanceA + balanceB === 0`. `pending*` = the net of the
+ *  app's active, unpushed entries on that ledger (same sign). */
+export interface IntercompanyBalance {
+  linkId: number;
+  companyA: string;
+  ledgerAName: string;
+  companyB: string;
+  ledgerBName: string;
+  balanceA: number | null;
+  balanceB: number | null;
+  pendingA: number;
+  pendingB: number;
+  difference: number | null;
+  projectedDifference: number | null;
+  status: BalanceStatus;
+}
+
+export interface IntercompanyBalanceReport {
+  checkedAt: string;
+  balances: IntercompanyBalance[];
+  /** Links whose balances don't tally. */
+  mismatches: number;
+  warnings: string[];
+}
+
+/** Result of scanning every company combination for links Tally records. */
+export interface IntercompanyScan {
+  discovered: IntercompanyLink[];
+  companiesScanned: number;
+  warnings: string[];
+}
+
 // --- Auto-classification (assignment learner) --------------------------------
 
 /** A ranked candidate master with the evidence behind it. */
@@ -1035,6 +1084,8 @@ export interface AdvancedLine {
   /** Paise. */
   amount: number;
   exchange: string | null;
+  /** The assigned stock item (GUID), carried through unchanged. */
+  stockItemGuid: string | null;
   stockItem: string;
 }
 
@@ -1071,7 +1122,9 @@ export interface CaActionInputs {
   ratioOld: number | null;
   /** Demerger: cost moving to the demerged company, basis points. */
   costBps: number | null;
-  /** Demerger / merger: the new company's Tally stock item. */
+  /** Demerger / merger: the new company's Tally stock item — a *name*
+   *  default (one action spans companies), matched per company when the
+   *  vouchers are created; a holding can pin its own item by GUID. */
   newStockItem: string | null;
   /** Rights subscription / buyback price, 1e-4 rupees. */
   rate: number | null;
@@ -1084,6 +1137,8 @@ export interface CaHoldingInputs {
   /** Bonus: capital ledger · rights: paid from · buyback: received in. */
   ledgerGuid: string | null;
   ledgerName: string | null;
+  /** Demerger / merger: this company's new stock item (GUID; name = label). */
+  newStockItemGuid?: string | null;
   newStockItem: string | null;
 }
 
@@ -1095,8 +1150,11 @@ export interface CaSuggestion {
 
 export interface CaHoldingRow {
   id: number;
+  /** Company GUID. */
   company: string;
+  stockItemGuid: string;
   stockItem: string;
+  godownGuid: string;
   godown: string;
   eligibleQty: number;
   warning: string | null;
@@ -1197,7 +1255,9 @@ export interface TickerSuggestion {
 }
 
 export interface CaStockMapping {
+  /** Company GUID. */
   company: string;
+  stockItemGuid: string;
   stockItem: string;
   /** The Tally ticker fields (or what was just filled into them). */
   nse: string | null;

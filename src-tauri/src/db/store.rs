@@ -1396,7 +1396,12 @@ fn clause_predicate(c: &FilterClause) -> Result<(String, Vec<SqlValue>)> {
             };
             Ok((pred.into(), vec![]))
         }
-        "company" => Ok(("s.company = ?".into(), vec![text(&c.value)])),
+        // A company GUID (what the UI and saved queries send), or a typed
+        // current name resolved through the companies cache.
+        "company" => Ok((
+            "(s.company = ? OR s.company IN (SELECT guid FROM tally_companies WHERE lower(name) = lower(?)))".into(),
+            vec![text(&c.value), text(&c.value)],
+        )),
         "ledger" => Ok((
             "(e.debit_ledger_name LIKE ? OR e.credit_ledger_name LIKE ? \
               OR e.debit_ledger_guid = ? OR e.credit_ledger_guid = ?)"
@@ -1745,7 +1750,15 @@ fn collect_strings(conn: &Connection, sql: &str) -> Result<Vec<String>> {
 
 /// The live data context that powers the query bar's autocomplete.
 pub fn entry_filter_context(conn: &Connection) -> Result<EntryFilterContext> {
-    let companies = collect_strings(conn, "SELECT DISTINCT company FROM statements ORDER BY company")?;
+    // Companies by GUID, labelled with their last known names.
+    let companies = {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT s.company, COALESCE(c.name, s.company) FROM statements s
+             LEFT JOIN tally_companies c ON c.guid = s.company ORDER BY 2",
+        )?;
+        let rows = stmt.query_map([], |r| Ok(crate::models::TallyCompany { guid: r.get(0)?, name: r.get(1)? }))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
 
     let mut stmt = conn.prepare(
         "SELECT name, guid, company FROM tally_ledgers ORDER BY company, name",
@@ -3211,8 +3224,8 @@ mod tests {
             opening_balance: None,
             closing_balance: None,
             link_group: None,
-            linked_company: None,
-            linked_ledger: None,
+            linked_company_guid: None,
+            linked_ledger_guid: None,
         };
         crate::db::cache::upsert_ledgers(
             conn,
@@ -3239,8 +3252,8 @@ mod tests {
                 opening_balance: None,
                 closing_balance: None,
                 link_group: None,
-                linked_company: None,
-                linked_ledger: None,
+                linked_company_guid: None,
+                linked_ledger_guid: None,
             }],
         )
         .unwrap();
@@ -3535,8 +3548,8 @@ mod tests {
             opening_balance: None,
             closing_balance: None,
             link_group: None,
-            linked_company: None,
-            linked_ledger: None,
+            linked_company_guid: None,
+            linked_ledger_guid: None,
         };
         crate::db::cache::upsert_ledgers(&conn, "Company B", &[led]).unwrap();
 
@@ -3684,8 +3697,8 @@ mod tests {
             opening_balance: None,
             closing_balance: None,
             link_group: None,
-            linked_company: None,
-            linked_ledger: None,
+            linked_company_guid: None,
+            linked_ledger_guid: None,
         };
         crate::db::cache::upsert_ledgers(
             &conn,
@@ -3858,8 +3871,8 @@ mod tests {
                     opening_balance: None,
                     closing_balance: None,
                     link_group: None,
-                    linked_company: None,
-                    linked_ledger: None,
+                    linked_company_guid: None,
+                    linked_ledger_guid: None,
                 },
                 crate::models::TallyLedger {
                     guid: "cash-1".into(),
@@ -3873,8 +3886,8 @@ mod tests {
                     opening_balance: None,
                     closing_balance: None,
                     link_group: None,
-                    linked_company: None,
-                    linked_ledger: None,
+                    linked_company_guid: None,
+                    linked_ledger_guid: None,
                 },
             ],
         )
@@ -3895,8 +3908,8 @@ mod tests {
             opening_balance: None,
             closing_balance: None,
             link_group: None,
-            linked_company: None,
-            linked_ledger: None,
+            linked_company_guid: None,
+            linked_ledger_guid: None,
         };
         crate::db::cache::upsert_ledgers(
             conn,
@@ -3914,8 +3927,8 @@ mod tests {
                     opening_balance: None,
                     closing_balance: None,
                     link_group: None,
-                    linked_company: None,
-                    linked_ledger: None,
+                    linked_company_guid: None,
+                    linked_ledger_guid: None,
                 },
                 cash("cash-1", "Cash"),
                 cash("cash-2", "Petty Cash"),
@@ -4062,8 +4075,8 @@ mod tests {
                 opening_balance: None,
                 closing_balance: None,
                 link_group: group,
-                linked_company: None,
-                linked_ledger: None,
+                linked_company_guid: None,
+                linked_ledger_guid: None,
             }
         };
         crate::db::cache::upsert_ledgers(
@@ -4562,8 +4575,8 @@ mod tests {
             opening_balance: None,
             closing_balance: None,
             link_group: None,
-            linked_company: None,
-            linked_ledger: None,
+            linked_company_guid: None,
+            linked_ledger_guid: None,
         };
         crate::db::cache::upsert_ledgers(
             &conn,
@@ -4627,8 +4640,8 @@ mod tests {
         let mut conn = crate::db::open_in_memory().unwrap();
         seed_for_query(&mut conn);
         let ctx = entry_filter_context(&conn).unwrap();
-        assert!(ctx.companies.contains(&"Demo Co".to_string()));
-        assert!(ctx.companies.contains(&"Company B".to_string()));
+        assert!(ctx.companies.iter().any(|c| c.guid == "Demo Co"));
+        assert!(ctx.companies.iter().any(|c| c.guid == "Company B"));
         assert!(ctx.fields.contains(&"amount".to_string()));
         assert!(ctx.fields.contains(&"category".to_string()));
         assert!(ctx.expense_keys.contains(&"tags".to_string()));

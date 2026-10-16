@@ -191,7 +191,10 @@ pub fn set_refetch(conn: &Connection, security: Option<&str>, from: NaiveDate) -
 
 #[derive(Debug, Clone, Default)]
 pub struct MappingRow {
+    /// Company GUID.
     pub company: String,
+    /// The stock item's GUID (the key) and its name (display).
+    pub stock_item_guid: String,
     pub stock_item: String,
     pub nse: Option<String>,
     pub bse: Option<String>,
@@ -214,8 +217,9 @@ pub fn replace_mappings(conn: &Connection, companies: &[String], rows: &[Mapping
 
 pub fn upsert_mapping(conn: &Connection, r: &MappingRow) -> Result<()> {
     conn.execute(
-        "INSERT OR REPLACE INTO ca_stock_items (company, stock_item, nse, bse, security, status, detail, suggestions)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT OR REPLACE INTO ca_stock_items
+             (company, stock_item, nse, bse, security, status, detail, suggestions, stock_item_guid)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             r.company,
             r.stock_item,
@@ -225,6 +229,7 @@ pub fn upsert_mapping(conn: &Connection, r: &MappingRow) -> Result<()> {
             r.status,
             r.detail,
             (!r.suggestions.is_empty()).then(|| serde_json::to_string(&r.suggestions).unwrap_or_default()),
+            r.stock_item_guid,
         ],
     )?;
     Ok(())
@@ -239,15 +244,55 @@ pub fn set_mapping_status(conn: &Connection, security: &str, status: &str, detai
     Ok(())
 }
 
+/// SQL predicate on a `tally_stock_items` row aliased `s`: it plays the
+/// Shares or ETF role (`roles` is comma-separated role keys).
+const SHARES_OR_ETF: &str = "(',' || s.roles || ',' LIKE '%,shares,%' OR ',' || s.roles || ',' LIKE '%,etf,%')";
+
+/// Whether the Shares / ETF stock-group roles are configured, so corporate
+/// actions consider only stock items in those groups.
+fn stock_roles_active(conn: &Connection) -> Result<bool> {
+    let roles = super::cache::load_group_roles(conn)?;
+    Ok(roles.is_active(crate::group_roles::SHARES) || roles.is_active(crate::group_roles::ETF))
+}
+
+/// Names of a company's cached stock items outside the Shares / ETF groups
+/// (empty while those roles are unset; an item whose group isn't known yet
+/// counts as a share) — skipped by the corporate-actions
+/// fetch and hidden from the Stock mapping list.
+pub fn non_share_items(conn: &Connection, company: &str) -> Result<Vec<String>> {
+    if !stock_roles_active(conn)? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(&format!(
+        "SELECT s.name FROM tally_stock_items s
+         WHERE s.company = ?1 AND COALESCE(s.parent, '') <> '' AND NOT {SHARES_OR_ETF}"
+    ))?;
+    let rows = stmt.query_map([company], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// The mapping list. While the Shares / ETF roles are set, a stock item Tally
+/// files outside those groups is left out (one Tally no longer has, or whose
+/// group isn't known yet, stays).
 pub fn mappings(conn: &Connection) -> Result<Vec<MappingRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT company, stock_item, nse, bse, security, status, detail, suggestions FROM ca_stock_items
-         ORDER BY CASE WHEN status IN ('ok', 'filled') THEN 1 ELSE 0 END, company, stock_item",
-    )?;
+    let filter = if stock_roles_active(conn)? {
+        format!("WHERE s.guid IS NULL OR COALESCE(s.parent, '') = '' OR {SHARES_OR_ETF}")
+    } else {
+        String::new()
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT m.company, m.stock_item, m.nse, m.bse, m.security, m.status, m.detail, m.suggestions,
+                m.stock_item_guid
+         FROM ca_stock_items m
+         LEFT JOIN tally_stock_items s ON s.guid = m.stock_item_guid
+         {filter}
+         ORDER BY CASE WHEN m.status IN ('ok', 'filled') THEN 1 ELSE 0 END, m.company, m.stock_item"
+    ))?;
     let rows = stmt.query_map([], |r| {
         let sugg: Option<String> = r.get(7)?;
         Ok(MappingRow {
             company: r.get(0)?,
+            stock_item_guid: r.get(8)?,
             stock_item: r.get(1)?,
             nse: r.get(2)?,
             bse: r.get(3)?,
@@ -265,14 +310,19 @@ pub fn mapping_needs_user(status: &str) -> bool {
     !matches!(status, "ok" | "filled" | "unlisted")
 }
 
-/// Stock items this company traded (any import, active) on or after `from` —
-/// held at some point in the window even if sold out since.
-pub fn traded_items_since(conn: &Connection, company: &str, from: NaiveDate) -> Result<Vec<String>> {
+/// Stock items (GUID, current name) this company traded (any import, active)
+/// on or after `from` — held at some point in the window even if sold out
+/// since. The name is the cached current name (as Tally's snapshots name it),
+/// else the stored label for an item gone from Tally.
+pub fn traded_items_since(conn: &Connection, company: &str, from: NaiveDate) -> Result<Vec<(String, String)>> {
     let mut stmt = conn.prepare(
-        "SELECT DISTINCT l.stock_item FROM trade_lines l JOIN trade_groups g ON g.id = l.group_id
-         WHERE g.company = ?1 AND g.deleted = 0 AND g.trade_date >= ?2",
+        "SELECT DISTINCT l.stock_item_guid, COALESCE(s.name, l.stock_item)
+         FROM trade_lines l JOIN trade_groups g ON g.id = l.group_id
+         LEFT JOIN tally_stock_items s ON s.guid = l.stock_item_guid
+         WHERE g.company = ?1 AND g.deleted = 0 AND g.trade_date >= ?2
+           AND l.stock_item_guid IS NOT NULL",
     )?;
-    let rows = stmt.query_map(params![company, from], |r| r.get(0))?;
+    let rows = stmt.query_map(params![company, from], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
@@ -337,8 +387,12 @@ pub fn upsert_action(
 /// One entitled holding as computed by a fetch.
 #[derive(Debug, Clone)]
 pub struct HoldingCalc {
+    /// Company GUID.
     pub company: String,
+    pub stock_item_guid: String,
+    /// Display label (the current name).
     pub stock_item: String,
+    pub godown_guid: String,
     pub godown: String,
     pub qty: i64,
     pub warning: Option<String>,
@@ -351,24 +405,27 @@ pub struct HoldingCalc {
 pub fn sync_holdings(conn: &Connection, action_id: i64, checked: &[String], calc: &[HoldingCalc]) -> Result<()> {
     for h in calc {
         conn.execute(
-            "INSERT INTO corporate_action_holdings (action_id, company, stock_item, godown, eligible_qty, warning)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT (action_id, company, stock_item, godown) DO UPDATE SET
+            "INSERT INTO corporate_action_holdings
+                 (action_id, company, stock_item, godown, eligible_qty, warning, stock_item_guid, godown_guid)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (action_id, company, stock_item_guid, godown_guid) DO UPDATE SET
                eligible_qty = CASE WHEN group_id IS NULL THEN excluded.eligible_qty ELSE eligible_qty END,
-               warning = excluded.warning",
-            params![action_id, h.company, h.stock_item, h.godown, h.qty, h.warning],
+               warning = excluded.warning,
+               stock_item = excluded.stock_item,
+               godown = excluded.godown",
+            params![action_id, h.company, h.stock_item, h.godown, h.qty, h.warning, h.stock_item_guid, h.godown_guid],
         )?;
     }
     for company in checked {
         let mut stmt = conn.prepare(
-            "SELECT id, stock_item, godown FROM corporate_action_holdings
+            "SELECT id, stock_item_guid, godown_guid FROM corporate_action_holdings
              WHERE action_id = ?1 AND company = ?2 AND group_id IS NULL",
         )?;
         let rows: Vec<(i64, String, String)> = stmt
             .query_map(params![action_id, company], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<std::result::Result<_, _>>()?;
         for (id, item, godown) in rows {
-            if !calc.iter().any(|h| &h.company == company && h.stock_item == item && h.godown == godown) {
+            if !calc.iter().any(|h| &h.company == company && h.stock_item_guid == item && h.godown_guid == godown) {
                 conn.execute("DELETE FROM corporate_action_holdings WHERE id = ?1", [id])?;
             }
         }
@@ -380,7 +437,9 @@ pub fn sync_holdings(conn: &Connection, action_id: i64, checked: &[String], calc
 pub struct StoredHolding {
     pub id: i64,
     pub company: String,
+    pub stock_item_guid: String,
     pub stock_item: String,
+    pub godown_guid: String,
     pub godown: String,
     pub eligible_qty: i64,
     pub warning: Option<String>,
@@ -423,7 +482,8 @@ impl StoredAction {
 fn holdings_of(conn: &Connection, action_id: i64) -> Result<Vec<StoredHolding>> {
     let mut stmt = conn.prepare(
         "SELECT h.id, h.company, h.stock_item, h.godown, h.eligible_qty, h.warning, h.participated,
-                h.inputs, h.group_id, COALESCE(g.deleted, 0), g.tally_voucher_id
+                h.inputs, h.group_id, COALESCE(g.deleted, 0), g.tally_voucher_id,
+                h.stock_item_guid, h.godown_guid
          FROM corporate_action_holdings h LEFT JOIN trade_groups g ON g.id = h.group_id
          WHERE h.action_id = ?1 ORDER BY h.company, h.godown, h.stock_item",
     )?;
@@ -432,7 +492,9 @@ fn holdings_of(conn: &Connection, action_id: i64) -> Result<Vec<StoredHolding>> 
         Ok(StoredHolding {
             id: r.get(0)?,
             company: r.get(1)?,
+            stock_item_guid: r.get(11)?,
             stock_item: r.get(2)?,
+            godown_guid: r.get(12)?,
             godown: r.get(3)?,
             eligible_qty: r.get(4)?,
             warning: r.get(5)?,
@@ -618,12 +680,12 @@ pub fn previous_ledgers(conn: &Connection, company: &str, kind: &str) -> Result<
     Ok(out)
 }
 
-/// The broker ledgers this company's trades in a godown were booked against
-/// (most used first) — where buyback proceeds usually land.
+/// The broker ledgers this company's trades in a godown (GUID) were booked
+/// against (most used first) — where buyback proceeds usually land.
 pub fn broker_ledgers_for(conn: &Connection, company: &str, godown: &str) -> Result<Vec<(String, String)>> {
     let mut stmt = conn.prepare(
         "SELECT broker_ledger_guid, broker_ledger_name, COUNT(*) n FROM trade_groups
-         WHERE company = ?1 AND godown = ?2 AND deleted = 0 AND broker <> ?3
+         WHERE company = ?1 AND godown_guid = ?2 AND deleted = 0 AND broker <> ?3
            AND broker_ledger_guid IS NOT NULL AND broker_ledger_name IS NOT NULL
          GROUP BY broker_ledger_guid, broker_ledger_name ORDER BY n DESC LIMIT 3",
     )?;
@@ -711,11 +773,44 @@ pub fn create_groups(conn: &mut Connection, action_id: i64) -> Result<usize> {
         if !missing.is_empty() {
             return Err(Error::InvalidInput(format!(
                 "{} · {}: enter {} first",
-                h.company,
+                crate::db::cache::company_label(conn, &h.company),
                 h.godown,
                 missing.join(", ")
             )));
         }
+    }
+    // A demerger's / merger's new stock item, per holding, by GUID: the
+    // holding's own pick, else the action-level pick (a name, since one action
+    // spans companies) found among that company's stock items.
+    let mut new_items: HashMap<i64, Option<(String, String)>> = HashMap::new();
+    for h in &ready {
+        let item = match (&h.inputs.new_stock_item_guid, &h.inputs.new_stock_item) {
+            (Some(g), n) if !g.trim().is_empty() => {
+                let name = crate::db::cache::stock_item_name(conn, g)?.or_else(|| n.clone()).unwrap_or_default();
+                Some((g.clone(), name))
+            }
+            _ => match a.inputs.new_stock_item.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(name) => {
+                    let guid: Option<String> = conn
+                        .query_row(
+                            "SELECT guid FROM tally_stock_items WHERE company = ?1 AND lower(name) = lower(?2)",
+                            params![h.company, name],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    guid.map(|g| (g, name.to_string()))
+                }
+                None => None,
+            },
+        };
+        if matches!(a.kind.as_str(), "demerger" | "merger") && item.is_none() {
+            return Err(Error::InvalidInput(format!(
+                "{} · {}: choose the new stock item (it isn't a stock item of this company)",
+                crate::db::cache::company_label(conn, &h.company),
+                h.godown
+            )));
+        }
+        new_items.insert(h.id, item);
     }
     let routines = routine(conn)?;
     let symbol = a.symbol.clone().unwrap_or_else(|| a.security.rsplit(':').next().unwrap_or_default().to_string());
@@ -748,22 +843,17 @@ pub fn create_groups(conn: &mut Connection, action_id: i64) -> Result<usize> {
         let (etf_g, etf_n) = rl("etfLedger").unzip();
         let qty = ca::holding_qty(&a.kind, &a.inputs, &h.inputs, h.eligible_qty).unwrap_or(0);
         let rate = h.inputs.rate.or(a.inputs.rate).unwrap_or(0);
-        let new_item = h
-            .inputs
-            .new_stock_item
-            .clone()
-            .or_else(|| a.inputs.new_stock_item.clone())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let new_item = new_items.get(&h.id).cloned().flatten();
         let ratio = (a.inputs.ratio_old, a.inputs.ratio_new);
 
         // Per kind: (action, label, line stock item, line isin, rate, amount,
         // parent item, ledger columns …).
-        let (action, label, item, isin): (&str, &str, String, Option<String>) = match a.kind.as_str() {
-            "bonus" => ("corporateAction", "BONUS", h.stock_item.clone(), a.isin.clone()),
-            "split" => ("corporateAction", "SPLIT", h.stock_item.clone(), a.isin.clone()),
-            "rights" => ("corporateAction", "RIGHTS", h.stock_item.clone(), a.isin.clone()),
-            "buyback" => ("sell", "BUYBACK", h.stock_item.clone(), a.isin.clone()),
+        let held = (h.stock_item_guid.clone(), h.stock_item.clone());
+        let (action, label, (item_guid, item), isin): (&str, &str, (String, String), Option<String>) = match a.kind.as_str() {
+            "bonus" => ("corporateAction", "BONUS", held.clone(), a.isin.clone()),
+            "split" => ("corporateAction", "SPLIT", held.clone(), a.isin.clone()),
+            "rights" => ("corporateAction", "RIGHTS", held.clone(), a.isin.clone()),
+            "buyback" => ("sell", "BUYBACK", held.clone(), a.isin.clone()),
             "demerger" => ("corporateAction", "DEMERGER", new_item.clone().unwrap_or_default(), None),
             "merger" => ("corporateAction", "MERGER", new_item.clone().unwrap_or_default(), None),
             other => return Err(Error::InvalidInput(format!("a {other:?} action can't be booked"))),
@@ -783,7 +873,11 @@ pub fn create_groups(conn: &mut Connection, action_id: i64) -> Result<usize> {
                 date.format("%d-%m-%Y")
             )),
         };
-        let parent = matches!(a.kind.as_str(), "demerger" | "merger").then(|| h.stock_item.clone());
+        let parent = matches!(a.kind.as_str(), "demerger" | "merger").then(|| held.clone());
+        let (parent_guid, parent_name) = parent.clone().unzip();
+        // Text fields of a generated group: the company's and godown's names
+        // as labels (references are the GUID columns).
+        let investor = crate::db::cache::company_label(&tx, &h.company);
         let (hl_g, hl_n) = (h.inputs.ledger_guid.clone(), h.inputs.ledger_name.clone());
         let pick = |want: bool, v: &Option<String>| if want { v.clone() } else { None };
         let kind = a.kind.as_str();
@@ -800,13 +894,14 @@ pub fn create_groups(conn: &mut Connection, action_id: i64) -> Result<usize> {
                  parent_stock_item, demerger_cost_bps, split_ratio_from, split_ratio_to,
                  right_issue_rate, suspense_ledger_guid, suspense_ledger_name,
                  stcg_ledger_guid, stcg_ledger_name, ltcg_ledger_guid, ltcg_ledger_name,
-                 godown, narration, dividend_ledger_guid, dividend_ledger_name)
+                 godown, narration, dividend_ledger_guid, dividend_ledger_name,
+                 godown_guid, parent_stock_item_guid)
              VALUES (?1,?2,?3,?4,?5,NULL,'corporateAction',?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,
-                     ?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29)",
+                     ?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)",
             params![
                 import_id,
                 CA_BROKER,
-                h.company,
+                investor,
                 h.godown,
                 date,
                 h.company,
@@ -818,7 +913,7 @@ pub fn create_groups(conn: &mut Connection, action_id: i64) -> Result<usize> {
                 etf_n,
                 cap_g,
                 cap_n,
-                parent,
+                parent_name,
                 (kind == "demerger").then_some(a.inputs.cost_bps).flatten(),
                 matches!(kind, "split" | "merger").then_some(ratio.0).flatten(),
                 matches!(kind, "split" | "merger").then_some(ratio.1).flatten(),
@@ -833,16 +928,19 @@ pub fn create_groups(conn: &mut Connection, action_id: i64) -> Result<usize> {
                 narration,
                 div_g,
                 div_n,
+                h.godown_guid,
+                parent_guid,
             ],
         )?;
         let group_id = tx.last_insert_rowid();
         let line_symbol = if parent.is_some() { item.clone() } else { symbol.clone() };
-        let key = crate::trades::dedupe_key(CA_BROKER, Some(&h.godown), &h.company, isin.as_deref(), &line_symbol, date);
+        let key = crate::trades::dedupe_key(CA_BROKER, Some(&h.godown_guid), &h.company, isin.as_deref(), &line_symbol, date);
         tx.execute(
             "INSERT INTO trade_lines
                 (group_id, isin, symbol, security_name, action, corporate_action,
-                 quantity, rate, amount, exchange, order_no, trade_ref, stock_item, dedupe_key)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,NULL,NULL,?10,?11)",
+                 quantity, rate, amount, exchange, order_no, trade_ref, stock_item, dedupe_key,
+                 stock_item_guid)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,NULL,NULL,?10,?11,?12)",
             params![
                 group_id,
                 isin,
@@ -856,6 +954,7 @@ pub fn create_groups(conn: &mut Connection, action_id: i64) -> Result<usize> {
                 amount,
                 item,
                 key,
+                item_guid,
             ],
         )?;
         tx.execute("UPDATE corporate_action_holdings SET group_id = ?2 WHERE id = ?1", params![h.id, group_id])?;
@@ -886,7 +985,7 @@ mod tests {
     }
 
     fn calc(company: &str, godown: &str, qty: i64) -> HoldingCalc {
-        HoldingCalc { company: company.into(), stock_item: "Reliance Inds".into(), godown: godown.into(), qty, warning: None }
+        HoldingCalc { company: company.into(), stock_item_guid: "si-rel".into(), stock_item: "Reliance Inds".into(), godown_guid: format!("gd-{godown}"), godown: godown.into(), qty, warning: None }
     }
 
     #[test]

@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use tauri::State;
 
 use crate::error::{Error, Result};
-use crate::learn::{self, clean, Candidate, Config, Example, DOMAIN_TRADE};
+use crate::learn::{self, Candidate, Config, Example, DOMAIN_TRADE};
 use crate::models::{
     DeductibleDefault, ReviewSlot, RoutineLedger, SlotAssignment, SlotDecision, TradeAdvancedEdit, TradeClassifyResult,
     TradeGroupRow, TradeReviewItem, TradeReviewItems, TradeSourceInfo,
@@ -58,7 +58,7 @@ impl Masters {
             group_roles: db::cache::load_group_roles(conn)?,
             companies: companies
                 .into_iter()
-                .map(|c| Candidate { id: c.guid.unwrap_or_else(|| c.name.clone()), name: c.name })
+                .map(|c| Candidate { id: c.guid, name: c.name })
                 .collect(),
             per_company: HashMap::new(),
         })
@@ -71,7 +71,7 @@ impl Masters {
             let (godowns, _) = db::cache::read_godowns(conn, company)?;
             let named = |v: Vec<crate::models::TallyMasterRef>| -> Vec<(Candidate, Vec<String>)> {
                 v.into_iter()
-                    .map(|m| (Candidate { id: m.guid.unwrap_or_else(|| m.name.clone()), name: m.name }, m.roles))
+                    .map(|m| (Candidate { id: m.guid, name: m.name }, m.roles))
                     .collect()
             };
             self.per_company.insert(
@@ -125,25 +125,18 @@ impl History {
     }
 }
 
-/// The slot's current value as a candidate: matched by GUID, else by name
-/// (case/spacing-insensitive), else kept as-is (not in Tally's cache).
+/// The slot's current value as a candidate, by GUID only: the candidate (with
+/// its current name) when cached, else the stored GUID with its stored label
+/// (e.g. a master not in Tally's cache right now). No GUID = unassigned.
 fn resolve_current(spec: &SlotSpec, cands: &[Candidate]) -> Option<Candidate> {
-    if let Some(id) = spec.current_id.as_deref().filter(|s| !s.is_empty()) {
-        if let Some(c) = cands.iter().find(|c| c.id == id) {
-            return Some(c.clone());
-        }
-    }
-    let name = spec.current_name.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
-    let key = clean::compact(name);
-    cands
-        .iter()
-        .find(|c| clean::compact(&c.name) == key)
-        .cloned()
-        .or_else(|| Some(Candidate { id: spec.current_id.clone().unwrap_or_else(|| name.to_string()), name: name.to_string() }))
+    let id = spec.current_id.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    cands.iter().find(|c| c.id == id).cloned().or_else(|| {
+        Some(Candidate { id: id.to_string(), name: spec.current_name.clone().unwrap_or_else(|| id.to_string()) })
+    })
 }
 
 fn same(a: &Candidate, b: &Candidate) -> bool {
-    a.id == b.id || clean::compact(&a.name) == clean::compact(&b.name)
+    a.id == b.id
 }
 
 fn company_of(g: &TradeGroupRow, spec: &SlotSpec) -> Option<String> {
@@ -851,7 +844,7 @@ mod tests {
         let mut conn = crate::db::open_in_memory().unwrap();
         db::cache::upsert_companies(
             &conn,
-            &[crate::models::TallyCompany { name: "Navin Hasmukhlal Desai".into(), guid: Some("co1".into()) }],
+            &[crate::models::TallyCompany { name: "Navin Hasmukhlal Desai".into(), guid: "co1".into() }],
         )
         .unwrap();
         let led = |guid: &str, name: &str| TallyLedger {
@@ -866,12 +859,12 @@ mod tests {
             opening_balance: None,
             closing_balance: None,
             link_group: None,
-            linked_company: None,
-            linked_ledger: None,
+            linked_company_guid: None,
+            linked_ledger_guid: None,
         };
         db::cache::upsert_ledgers(
             &conn,
-            "Navin Hasmukhlal Desai",
+            "co1",
             &[
                 led("co1-1", "Broker - NJ India Invest"),
                 led("co1-2", "Broker - NJ Wealth"),
@@ -899,6 +892,7 @@ mod tests {
                 exchange: None,
                 order_no: None,
                 trade_ref: None,
+                stock_item_guid: None,
                 stock_item: "SBIN".into(),
                 dedupe_key: String::new(),
             }],
@@ -952,7 +946,8 @@ mod tests {
         run(&conn, first, false);
         let g = db::trades::group_row(&conn, first).unwrap().unwrap();
         // Unambiguous slots were filled…
-        assert_eq!(g.company.as_deref(), Some("Navin Hasmukhlal Desai"));
+        // The company is stored by GUID.
+        assert_eq!(g.company.as_deref(), Some("co1"));
         assert_eq!(g.shares_ledger_guid.as_deref(), Some("co1-3"));
         assert_eq!(g.charges[0].ledger_guid.as_deref(), Some("co1-4"));
         // …but the two overlapping NJ broker ledgers were not guessed.
@@ -987,7 +982,7 @@ mod tests {
         let id = db::trades::list_groups(&conn, false).unwrap()[0].id;
         run(&conn, id, false);
         // A routine Shares ledger (here deliberately not the name match).
-        apply_routine(&conn, "Navin Hasmukhlal Desai", "sharesLedger", Some("co1-5".into()), Some("Exps - (Trading) Brokerage".into()))
+        apply_routine(&conn, "co1", "sharesLedger", Some("co1-5".into()), Some("Exps - (Trading) Brokerage".into()))
             .unwrap();
         let g = db::trades::group_row(&conn, id).unwrap().unwrap();
         assert_eq!(g.shares_ledger_guid.as_deref(), Some("co1-5"));
@@ -997,10 +992,10 @@ mod tests {
         assert!(!item.slots.iter().any(|s| s.slot == "sharesLedger" && slotish_pending(s)));
         assert!(item.to_review + item.to_assign > 0, "other slots still pending");
         // Clearing the routine returns it to normal classification.
-        apply_routine(&conn, "Navin Hasmukhlal Desai", "sharesLedger", None, None).unwrap();
+        apply_routine(&conn, "co1", "sharesLedger", None, None).unwrap();
         let a = db::learn::assignment(&conn, DOMAIN_TRADE, id, "sharesLedger").unwrap().unwrap();
         assert_ne!(a.state, "routine");
-        assert!(apply_routine(&conn, "Navin Hasmukhlal Desai", "brokerLedger", None, None).is_err());
+        assert!(apply_routine(&conn, "co1", "brokerLedger", None, None).is_err());
 
         // Review a chip choice with its rewards recorded, then undo it.
         let g = db::trades::group_row(&conn, id).unwrap().unwrap();

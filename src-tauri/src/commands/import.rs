@@ -143,11 +143,11 @@ pub async fn import_statement(
             let hint = match &partner {
                 Some(_) => format!(
                     "matches {} in {} — will link as a fund transfer on save",
-                    ext.ledger_name, ext.company
+                    ext.ledger_name, db::cache::company_label(conn, &ext.company)
                 ),
                 None => format!(
                     "mentions your {} account in {} — possible fund transfer",
-                    ext.ledger_name, ext.company
+                    ext.ledger_name, db::cache::company_label(conn, &ext.company)
                 ),
             };
             Some(TransferCandidate {

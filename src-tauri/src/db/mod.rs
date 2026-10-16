@@ -36,7 +36,7 @@ pub fn open_encrypted(path: &Path, key: &[u8; 32]) -> Result<Connection> {
 
     migrations::apply(&conn)?;
     // Derive every cached master's roles/flags from the current group-role
-    // settings (cheap; also fills the columns migration 0027 added).
+    // settings (cheap).
     cache::reclassify(&conn, None)?;
     Ok(conn)
 }

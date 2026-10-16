@@ -188,6 +188,7 @@ fn parse_sheet(sheet: &Sheet, out: &mut ParsedTradeFile) {
         lines.push(TradeLine {
             id: 0,
             isin,
+            stock_item_guid: None,
             stock_item: symbol.clone(),
             symbol,
             security_name: None,

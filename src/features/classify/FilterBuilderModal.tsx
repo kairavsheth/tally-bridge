@@ -91,7 +91,7 @@ export function FilterBuilderModal({
           <select value={value} onChange={setV} autoFocus>
             <option value="">— select company —</option>
             {ctx.companies.map((c) => (
-              <option key={c} value={c}>{c}</option>
+              <option key={c.guid} value={c.guid}>{c.name}</option>
             ))}
           </select>
         );

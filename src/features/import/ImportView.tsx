@@ -117,7 +117,7 @@ export function ImportView() {
       const r = await fetchCompanies(refresh);
       setCompanies(r.companies);
       // Start blank; don't auto-select. Only clear a stale selection.
-      if (company && !r.companies.some((c) => c.name === company)) setCompany("");
+      if (company && !r.companies.some((c) => c.guid === company)) setCompany("");
       setCompanyNote(r.warning ?? (r.stale ? "cached (stale)" : null));
     } catch (e) {
       setError(String(e));
@@ -500,7 +500,7 @@ export function ImportView() {
   };
 
   const fileName = filePath ? filePath.split(/[\\/]/).pop() : null;
-  const companyOptions = companies.map((c) => ({ value: c.name, label: c.name }));
+  const companyOptions = companies.map((c) => ({ value: c.guid, label: c.name }));
   const ledgerOptions = ledgers.map((l) => ({
     value: l.guid,
     label: l.name,

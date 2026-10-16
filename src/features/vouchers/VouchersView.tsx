@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { pushSummary, pushVouchers } from "../../lib/ipc";
+import { requestIntercompanyCheck } from "../../lib/intercompanyMonitor";
 import type { PushAccountStatus, PushSummary, VoucherResult } from "../../lib/types";
 import { useDialogs } from "../../components/dialogs";
 import { companyHue } from "../classify/transactionType";
+import { companyName } from "../../lib/companies";
 
 function formatAmount(paise: number): string {
   return (Math.abs(paise) / 100).toLocaleString("en-IN", {
@@ -102,6 +104,8 @@ export function VouchersView() {
       setError(String(e));
     } finally {
       setPushing(false);
+      // Pushed transfers move intercompany balances — re-check they tally.
+      requestIntercompanyCheck();
     }
   };
 
@@ -176,7 +180,7 @@ export function VouchersView() {
                 <tr key={a.ledgerGuid} class={a.coveredToCutoff ? "" : "push-row-short"}>
                   <td>
                     <span class="company-chip" style={`--hue:${companyHue(a.company)}`}>
-                      {a.company}
+                      {companyName(a.company)}
                     </span>
                   </td>
                   <td>

@@ -29,12 +29,12 @@ pub async fn get_group_roles(state: State<'_, AppState>, refresh: bool) -> Resul
     let mut warnings = Vec::new();
     if refresh || !have_groups {
         for c in &companies {
-            match state.tally.fetch_account_groups(&c.name).await {
-                Ok(g) => super::tally::write_cached_groups(&state, &c.name, RoleKind::Ledger, &g)?,
+            match state.tally.fetch_account_groups(&c.guid).await {
+                Ok(g) => super::tally::write_cached_groups(&state, &c.guid, RoleKind::Ledger, &g)?,
                 Err(e) => warnings.push(format!("{}: couldn't read account groups ({e})", c.name)),
             }
-            match state.tally.fetch_stock_groups(&c.name).await {
-                Ok(g) => super::tally::write_cached_groups(&state, &c.name, RoleKind::Stock, &g)?,
+            match state.tally.fetch_stock_groups(&c.guid).await {
+                Ok(g) => super::tally::write_cached_groups(&state, &c.guid, RoleKind::Stock, &g)?,
                 Err(e) => warnings.push(format!("{}: couldn't read stock groups ({e})", c.name)),
             }
         }

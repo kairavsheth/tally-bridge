@@ -5,15 +5,23 @@
 //! per-entry acknowledgment (`tally_voucher_id` + `voucher_log`) immediately
 //! after each success — so a crash mid-run never re-creates earlier vouchers,
 //! and a re-run skips everything already pushed.
+//!
+//! Entries reference their company and ledgers by GUID. Right before posting,
+//! each company's current name and ledger names are re-fetched live from Tally
+//! (`TallyClient::live_masters`) and the voucher is rendered with those — a
+//! company or ledger renamed in Tally since classification still posts
+//! correctly, and one deleted from Tally fails that entry with a clear error.
+
+use std::collections::HashMap;
 
 use chrono::NaiveDate;
 use tauri::State;
 
 use crate::db::{cache, store};
 use crate::error::{Error, Result};
-use crate::models::{PushSummary, VoucherResult};
+use crate::models::{LedgerEntryRow, PushSummary, VoucherResult};
 use crate::state::AppState;
-use crate::tally::xml;
+use crate::tally::{xml, LiveMasters, MasterSet};
 use crate::vouchers;
 
 /// Whole-book push readiness up to an optional cutoff date: per-account
@@ -41,13 +49,28 @@ fn ledger_is_money(conn: &rusqlite::Connection, guid: Option<&str>) -> Result<bo
     }
 }
 
-/// One voucher to create, prepared while the DB lock is held so the network
-/// loop below holds no lock across an await.
+/// One entry to push, with its voucher-type inputs, prepared while the DB lock
+/// is held so the network loop below holds no lock across an await.
 struct Pending {
-    entry_id: i64,
-    company: String,
-    message: String,
-    remote_id: String,
+    entry: LedgerEntryRow,
+    debit_money: bool,
+    credit_money: bool,
+}
+
+/// Render an entry with its ledgers' **current** names from the live snapshot
+/// (the stored names are display labels only).
+fn render_live(p: &Pending, live: &LiveMasters) -> Result<vouchers::RenderedVoucher> {
+    let mut entry = p.entry.clone();
+    for (guid, name) in [
+        (&entry.debit_ledger_guid, &mut entry.debit_ledger_name),
+        (&entry.credit_ledger_guid, &mut entry.credit_ledger_name),
+    ] {
+        let guid = guid.as_deref().filter(|g| !g.is_empty()).ok_or_else(|| {
+            Error::InvalidInput(format!("entry {} is not fully classified", p.entry.id))
+        })?;
+        *name = Some(live.ledger(guid)?.to_string());
+    }
+    vouchers::render_tally_message(&entry, p.debit_money, p.credit_money)
 }
 
 /// Create vouchers in Tally for every ready entry on/before `cutoff`,
@@ -60,7 +83,7 @@ pub async fn push_vouchers(
     state: State<'_, AppState>,
     cutoff: NaiveDate,
 ) -> Result<Vec<VoucherResult>> {
-    // 1. Validate + render under a brief lock; never hold it across the network.
+    // 1. Validate + snapshot under a brief lock; never hold it across the network.
     let pending: Vec<Pending> = {
         let guard = state.db.lock().unwrap();
         let conn = guard
@@ -77,26 +100,55 @@ pub async fn push_vouchers(
 
         let entries = store::entries_to_push(conn, Some(cutoff))?;
         let mut pending = Vec::with_capacity(entries.len());
-        for e in &entries {
+        for entry in entries {
             // The voucher type depends on both ledgers' group roles.
-            let debit_money = ledger_is_money(conn, e.debit_ledger_guid.as_deref())?;
-            let credit_money = ledger_is_money(conn, e.credit_ledger_guid.as_deref())?;
-            let rendered = vouchers::render_tally_message(e, debit_money, credit_money)?;
-            pending.push(Pending {
-                entry_id: e.id,
-                company: e.company.clone(),
-                message: rendered.message,
-                remote_id: rendered.remote_id,
-            });
+            let debit_money = ledger_is_money(conn, entry.debit_ledger_guid.as_deref())?;
+            let credit_money = ledger_is_money(conn, entry.credit_ledger_guid.as_deref())?;
+            pending.push(Pending { entry, debit_money, credit_money });
         }
         pending
     };
 
-    // 2. Post one at a time, in chronological order, acknowledging each
+    // 2. Re-fetch each company's current name + ledger names live from Tally,
+    //    once per company per push, and refresh the cache with them.
+    let mut live: HashMap<String, std::result::Result<LiveMasters, String>> = HashMap::new();
+    for p in &pending {
+        if live.contains_key(&p.entry.company) {
+            continue;
+        }
+        let snapshot = state.tally.live_masters(&p.entry.company, MasterSet::LEDGERS).await;
+        if let Ok(snap) = &snapshot {
+            let guard = state.db.lock().unwrap();
+            if let Some(conn) = guard.as_ref() {
+                cache::upsert_companies(conn, &[crate::models::TallyCompany {
+                    guid: snap.company.guid.clone(),
+                    name: snap.company.name.clone(),
+                }])?;
+                cache::upsert_ledgers(conn, &snap.company.guid, &snap.ledger_list)?;
+            }
+        }
+        live.insert(p.entry.company.clone(), snapshot.map_err(|e| e.to_string()));
+    }
+
+    // 3. Post one at a time, in chronological order, acknowledging each
     //    immediately (durable per entry).
     let mut results = Vec::with_capacity(pending.len());
     for p in pending {
-        let outcome = state.tally.push_voucher(&p.company, &p.message).await;
+        let entry_id = p.entry.id;
+        let rendered = match live.get(&p.entry.company) {
+            Some(Ok(snap)) => render_live(&p, snap).map(|r| (snap, r)).map_err(|e| e.to_string()),
+            Some(Err(e)) => Err(e.clone()),
+            None => Err("company not resolved".into()),
+        };
+        let (snap, rendered) = match rendered {
+            Ok(x) => x,
+            Err(error) => {
+                results.push(VoucherResult { entry_id, ok: false, tally_response: None, error: Some(error) });
+                continue;
+            }
+        };
+        let p = Rendered { entry_id, message: rendered.message, remote_id: rendered.remote_id };
+        let outcome = state.tally.push_voucher(&snap.company, &p.message).await;
         let result = match outcome {
             Ok(body) => {
                 let parsed = xml::parse_voucher_response(&body);
@@ -144,4 +196,11 @@ pub async fn push_vouchers(
     }
 
     Ok(results)
+}
+
+/// A voucher rendered with live names, ready to post.
+struct Rendered {
+    entry_id: i64,
+    message: String,
+    remote_id: String,
 }

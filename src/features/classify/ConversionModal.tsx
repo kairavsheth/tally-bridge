@@ -29,6 +29,7 @@ import {
   linksForCompany,
   otherCompany,
 } from "./transactionType";
+import { companyName } from "../../lib/companies";
 
 export type ConversionMode = "contra" | "fundTransfer" | "crossPosting" | "regular";
 
@@ -132,7 +133,7 @@ export function ConversionModal({
         options={myLinks.map((l) => ({
           value: String(l.id),
           label: linkLabel(l, entry.company),
-          hint: otherCompany(l, entry.company),
+          hint: companyName(otherCompany(l, entry.company)),
         }))}
         value={linkId}
         onChange={setLinkId}

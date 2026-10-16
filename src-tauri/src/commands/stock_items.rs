@@ -175,7 +175,7 @@ pub async fn stock_item_draft(
         .unwrap_or_else(|| groups.first().cloned().unwrap_or_else(|| "Shares".into()));
     let etf_groups: Vec<String> = config.groups(crate::group_roles::ETF).iter().cloned().chain(["ETF".to_string()]).collect();
     if etf && !groups.is_empty() && !groups.iter().any(|g| etf_groups.iter().any(|e| e.eq_ignore_ascii_case(g))) {
-        warnings.push(format!("this looks like an ETF but {company} has no ETF stock group"));
+        warnings.push("this looks like an ETF but the company has no ETF stock group".to_string());
     }
 
     // An existing item with the same name already?
@@ -227,7 +227,7 @@ pub async fn create_stock_item(
     // Never create a second item of the same name.
     let before = state.tally.fetch_stock_items(&company).await?;
     if let Some(dup) = before.iter().find(|i| norm(&i.name) == norm(&name)) {
-        return Err(Error::InvalidInput(format!("\"{}\" already exists in {company}", dup.name)));
+        return Err(Error::InvalidInput(format!("\"{}\" already exists in this company", dup.name)));
     }
     state
         .tally
@@ -242,7 +242,7 @@ pub async fn create_stock_item(
     }
     after.into_iter().find(|i| norm(&i.name) == norm(&name)).ok_or_else(|| {
         Error::Tally(format!(
-            "Tally accepted the request but \"{name}\" isn't in {company}'s stock items — check the stock group \"{group}\" exists"
+            "Tally accepted the request but \"{name}\" isn't among the company's stock items — check the stock group \"{group}\" exists"
         ))
     })
 }

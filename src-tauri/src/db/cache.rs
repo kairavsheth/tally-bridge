@@ -23,16 +23,18 @@ pub fn is_stale(fetched_at: Option<NaiveDateTime>, ttl_secs: i64) -> bool {
     }
 }
 
+/// Upsert companies by GUID. Never wipes: a company not loaded in Tally right
+/// now keeps its last known name (its data still needs a label), and a renamed
+/// company just updates its name in place.
 pub fn upsert_companies(conn: &Connection, companies: &[TallyCompany]) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
-    tx.execute("DELETE FROM tally_companies", [])?;
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO tally_companies (name, guid, fetched_at)
-             VALUES (?1, ?2, datetime('now'))",
+            "INSERT INTO tally_companies (guid, name, fetched_at) VALUES (?1, ?2, datetime('now'))
+             ON CONFLICT(guid) DO UPDATE SET name = excluded.name, fetched_at = excluded.fetched_at",
         )?;
         for c in companies {
-            stmt.execute(params![c.name, c.guid])?;
+            stmt.execute(params![c.guid, c.name])?;
         }
     }
     tx.commit()?;
@@ -42,9 +44,9 @@ pub fn upsert_companies(conn: &Connection, companies: &[TallyCompany]) -> Result
 /// Cached companies and the oldest `fetched_at` among them.
 pub fn read_companies(conn: &Connection) -> Result<(Vec<TallyCompany>, Option<NaiveDateTime>)> {
     let mut stmt =
-        conn.prepare("SELECT name, guid, fetched_at FROM tally_companies ORDER BY name")?;
+        conn.prepare("SELECT guid, name, fetched_at FROM tally_companies ORDER BY name")?;
     let rows = stmt.query_map([], |r| {
-        Ok((TallyCompany { name: r.get(0)?, guid: r.get(1)? }, r.get::<_, Option<NaiveDateTime>>(2)?))
+        Ok((TallyCompany { guid: r.get(0)?, name: r.get(1)? }, r.get::<_, Option<NaiveDateTime>>(2)?))
     })?;
     let mut companies = Vec::new();
     let mut oldest: Option<NaiveDateTime> = None;
@@ -56,17 +58,30 @@ pub fn read_companies(conn: &Connection) -> Result<(Vec<TallyCompany>, Option<Na
     Ok((companies, oldest))
 }
 
-/// Replace a company's cached ledgers wholesale. Their roles/flags are then
-/// derived from the user's group roles (the parsed flags are only guesses).
+/// Last known name of a company (display only — never sent to Tally).
+pub fn company_name(conn: &Connection, guid: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT name FROM tally_companies WHERE guid = ?1", [guid], |r| r.get(0))
+        .optional()?)
+}
+
+/// A company's display label: its last known name, else the GUID itself.
+pub fn company_label(conn: &Connection, guid: &str) -> String {
+    company_name(conn, guid).ok().flatten().unwrap_or_else(|| guid.to_string())
+}
+
+/// Replace a company's (by GUID) cached ledgers wholesale. Their roles/flags
+/// are then derived from the user's group roles (the parsed flags are only
+/// guesses), and every stored display name pointing at them is refreshed.
 pub fn upsert_ledgers(conn: &Connection, company: &str, ledgers: &[TallyLedger]) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     tx.execute("DELETE FROM tally_ledgers WHERE company = ?1", [company])?;
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO tally_ledgers
+            "INSERT OR REPLACE INTO tally_ledgers
                  (guid, company, name, parent, is_bank, bank_account_no,
-                  opening_balance, closing_balance, link_group, linked_company,
-                  linked_ledger, fetched_at)
+                  opening_balance, closing_balance, link_group, linked_company_guid,
+                  linked_ledger_guid, fetched_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, datetime('now'))",
         )?;
         for l in ledgers {
@@ -80,18 +95,19 @@ pub fn upsert_ledgers(conn: &Connection, company: &str, ledgers: &[TallyLedger])
                 l.opening_balance,
                 l.closing_balance,
                 l.link_group.map(LinkGroupKind::as_str),
-                l.linked_company,
-                l.linked_ledger,
+                l.linked_company_guid,
+                l.linked_ledger_guid,
             ])?;
         }
     }
     tx.commit()?;
-    reclassify(conn, Some(company))
+    reclassify(conn, Some(company))?;
+    refresh_display_names(conn, company)
 }
 
 const LEDGER_COLUMNS: &str = "guid, name, parent, is_bank, is_od, is_cash, bank_account_no,
                       opening_balance, closing_balance, link_group,
-                      linked_company, linked_ledger, roles, fetched_at";
+                      linked_company_guid, linked_ledger_guid, roles, fetched_at";
 
 fn ledger_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(TallyLedger, Option<NaiveDateTime>)> {
     Ok((
@@ -106,8 +122,8 @@ fn ledger_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(TallyLedger, Opti
             opening_balance: r.get(7)?,
             closing_balance: r.get(8)?,
             link_group: r.get::<_, Option<String>>(9)?.and_then(|s| s.parse().ok()),
-            linked_company: r.get(10)?,
-            linked_ledger: r.get(11)?,
+            linked_company_guid: r.get(10)?,
+            linked_ledger_guid: r.get(11)?,
             roles: group_roles::split_roles(&r.get::<_, String>(12)?),
         },
         r.get::<_, Option<NaiveDateTime>>(13)?,
@@ -238,24 +254,88 @@ pub fn reclassify(conn: &Connection, company: Option<&str>) -> Result<()> {
 
         let tree = group_tree(&tx, company, RoleKind::Stock)?;
         let items: Vec<(String, Option<String>)> = {
-            let mut stmt = tx.prepare("SELECT name, parent FROM tally_stock_items WHERE company = ?1")?;
+            let mut stmt = tx.prepare("SELECT guid, parent FROM tally_stock_items WHERE company = ?1")?;
             let rows = stmt.query_map([company], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let mut upd =
-            tx.prepare("UPDATE tally_stock_items SET roles = ?3 WHERE company = ?1 AND name = ?2")?;
-        for (name, parent) in &items {
+        let mut upd = tx.prepare("UPDATE tally_stock_items SET roles = ?2 WHERE guid = ?1")?;
+        for (guid, parent) in &items {
             let roles = group_roles::roles_of(&config, &tree, RoleKind::Stock, parent.as_deref());
-            upd.execute(params![company, name, group_roles::join_roles(&roles)])?;
+            upd.execute(params![guid, group_roles::join_roles(&roles)])?;
         }
     }
     tx.commit()?;
     Ok(())
 }
 
-// --- name-only master caches (stock items, godowns) -------------------------
+// --- display names ------------------------------------------------------------
 
-/// The two name-keyed master caches share one shape; the table name is a
+/// Every stored display label of a master: (table, GUID column, name column,
+/// master cache table). The GUID column is the reference; the name column is
+/// refreshed from the cache so the UI shows the current Tally name.
+const DISPLAY_NAMES: &[(&str, &str, &str, &str)] = &[
+    ("ledger_entries", "debit_ledger_guid", "debit_ledger_name", "tally_ledgers"),
+    ("ledger_entries", "credit_ledger_guid", "credit_ledger_name", "tally_ledgers"),
+    ("intercompany_links", "ledger_a_guid", "ledger_a_name", "tally_ledgers"),
+    ("intercompany_links", "ledger_b_guid", "ledger_b_name", "tally_ledgers"),
+    ("rules", "ledger_guid", "ledger_name", "tally_ledgers"),
+    ("classification_history", "ledger_guid", "ledger_name", "tally_ledgers"),
+    ("trade_groups", "broker_ledger_guid", "broker_ledger_name", "tally_ledgers"),
+    ("trade_groups", "shares_ledger_guid", "shares_ledger_name", "tally_ledgers"),
+    ("trade_groups", "etf_ledger_guid", "etf_ledger_name", "tally_ledgers"),
+    ("trade_groups", "capital_ledger_guid", "capital_ledger_name", "tally_ledgers"),
+    ("trade_groups", "suspense_ledger_guid", "suspense_ledger_name", "tally_ledgers"),
+    ("trade_groups", "stcg_ledger_guid", "stcg_ledger_name", "tally_ledgers"),
+    ("trade_groups", "ltcg_ledger_guid", "ltcg_ledger_name", "tally_ledgers"),
+    ("trade_groups", "dividend_ledger_guid", "dividend_ledger_name", "tally_ledgers"),
+    ("trade_groups", "godown_guid", "godown", "tally_godowns"),
+    ("trade_groups", "parent_stock_item_guid", "parent_stock_item", "tally_stock_items"),
+    ("trade_charges", "ledger_guid", "ledger_name", "tally_ledgers"),
+    ("trade_lines", "stock_item_guid", "stock_item", "tally_stock_items"),
+    ("corporate_action_holdings", "stock_item_guid", "stock_item", "tally_stock_items"),
+    ("corporate_action_holdings", "godown_guid", "godown", "tally_godowns"),
+    ("ca_stock_items", "stock_item_guid", "stock_item", "tally_stock_items"),
+    ("learn_examples", "label_id", "label_name", "tally_ledgers"),
+    ("learn_examples", "label_id", "label_name", "tally_stock_items"),
+    ("learn_examples", "label_id", "label_name", "tally_godowns"),
+    ("learn_assignments", "label_id", "label_name", "tally_ledgers"),
+    ("learn_assignments", "label_id", "label_name", "tally_stock_items"),
+    ("learn_assignments", "label_id", "label_name", "tally_godowns"),
+];
+
+/// Refresh every stored display name that points (by GUID) at one company's
+/// cached masters — so a master renamed in Tally shows its new name everywhere
+/// after the next fetch. Names are labels only; nothing is keyed on them.
+pub fn refresh_display_names(conn: &Connection, company: &str) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    for (table, guid_col, name_col, master) in DISPLAY_NAMES {
+        // All identifiers are compile-time constants (never caller input).
+        tx.execute(
+            &format!(
+                "UPDATE {table} SET {name_col} = m.name FROM {master} m
+                 WHERE m.guid = {table}.{guid_col} AND m.company = ?1
+                   AND {table}.{name_col} IS NOT m.name"
+            ),
+            [company],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Current cached name of a ledger by GUID (display).
+pub fn ledger_name(conn: &Connection, guid: &str) -> Result<Option<String>> {
+    Ok(conn.query_row("SELECT name FROM tally_ledgers WHERE guid = ?1", [guid], |r| r.get(0)).optional()?)
+}
+
+/// Current cached name of a stock item by GUID (display).
+pub fn stock_item_name(conn: &Connection, guid: &str) -> Result<Option<String>> {
+    Ok(conn.query_row("SELECT name FROM tally_stock_items WHERE guid = ?1", [guid], |r| r.get(0)).optional()?)
+}
+
+// --- stock item / godown caches ---------------------------------------------
+
+/// The two GUID-keyed master caches share one shape; the table name is a
 /// compile-time constant (never interpolate caller input into SQL).
 #[derive(Clone, Copy)]
 enum MasterTable {
@@ -291,7 +371,8 @@ fn upsert_masters(
                  VALUES (?1, ?2, ?3, datetime('now'))"
             }
         })?;
-        for i in items {
+        // A master is only referenceable by GUID; skip any Tally sent without.
+        for i in items.iter().filter(|i| !i.guid.is_empty()) {
             match table {
                 MasterTable::StockItems => stmt.execute(params![company, i.name, i.guid, i.parent])?,
                 MasterTable::Godowns => stmt.execute(params![company, i.name, i.guid])?,
@@ -302,7 +383,7 @@ fn upsert_masters(
     if matches!(table, MasterTable::StockItems) {
         reclassify(conn, Some(company))?;
     }
-    Ok(())
+    refresh_display_names(conn, company)
 }
 
 fn read_masters(
@@ -419,11 +500,11 @@ mod tests {
     fn master_caches_roundtrip_per_company() {
         let conn = crate::db::open_in_memory().unwrap();
         let items = vec![
-            TallyMasterRef { name: "SBIN".into(), guid: Some("g1".into()), ..Default::default() },
-            TallyMasterRef { name: "GOLDETF".into(), guid: None, ..Default::default() },
+            TallyMasterRef { name: "SBIN".into(), guid: "s1".into(), ..Default::default() },
+            TallyMasterRef { name: "GOLDETF".into(), guid: "s2".into(), ..Default::default() },
         ];
         upsert_stock_items(&conn, "Acme", &items).unwrap();
-        upsert_godowns(&conn, "Acme", &[TallyMasterRef { name: "NJ India".into(), guid: None, ..Default::default() }])
+        upsert_godowns(&conn, "Acme", &[TallyMasterRef { name: "NJ India".into(), guid: "d1".into(), ..Default::default() }])
             .unwrap();
 
         let (si, ts) = read_stock_items(&conn, "Acme").unwrap();
@@ -434,9 +515,41 @@ mod tests {
         assert!(read_stock_items(&conn, "Other").unwrap().0.is_empty());
 
         // Wholesale replacement per company.
-        upsert_stock_items(&conn, "Acme", &[TallyMasterRef { name: "ITC".into(), guid: None, ..Default::default() }])
+        upsert_stock_items(&conn, "Acme", &[TallyMasterRef { name: "ITC".into(), guid: "s3".into(), ..Default::default() }])
             .unwrap();
         assert_eq!(read_stock_items(&conn, "Acme").unwrap().0.len(), 1);
+    }
+
+    /// Renaming a company or a ledger in Tally keeps every link: companies and
+    /// ledgers are keyed by GUID, and stored display names follow the rename.
+    #[test]
+    fn renames_keep_links_and_refresh_display_names() {
+        let conn = crate::db::open_in_memory().unwrap();
+        upsert_companies(&conn, &[TallyCompany { guid: "c1".into(), name: "Acme".into() }]).unwrap();
+        upsert_ledgers(&conn, "c1", &[ledger("c1-1", "HDFC", "Bank Accounts", None)]).unwrap();
+        conn.execute(
+            "INSERT INTO statements (id, file_name, file_hash, company, bank_ledger_guid) VALUES (1, 'f', 'h', 'c1', 'c1-1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ledger_entries (statement_id, entry_date, debit_ledger_guid, debit_ledger_name, amount, narration, dedupe_key)
+             VALUES (1, '2026-04-01', 'c1-1', 'HDFC', 100, '', 'k')",
+            [],
+        )
+        .unwrap();
+
+        // Company and ledger renamed in Tally: same GUIDs, new names.
+        upsert_companies(&conn, &[TallyCompany { guid: "c1".into(), name: "Acme Ltd".into() }]).unwrap();
+        upsert_ledgers(&conn, "c1", &[ledger("c1-1", "HDFC Bank A/c", "Bank Accounts", None)]).unwrap();
+
+        assert_eq!(company_name(&conn, "c1").unwrap().as_deref(), Some("Acme Ltd"));
+        assert_eq!(read_companies(&conn).unwrap().0.len(), 1);
+        assert_eq!(ledger_by_guid(&conn, "c1-1").unwrap().unwrap().name, "HDFC Bank A/c");
+        let shown: String = conn
+            .query_row("SELECT debit_ledger_name FROM ledger_entries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(shown, "HDFC Bank A/c");
     }
 
     #[test]
@@ -479,7 +592,7 @@ mod tests {
         let z = ledger_by_guid(&conn, "g2").unwrap().unwrap();
         assert_eq!(z.roles, vec!["broker".to_string()]);
 
-        upsert_stock_items(&conn, "Acme", &[grp("SBIN", "Equity")]).unwrap();
+        upsert_stock_items(&conn, "Acme", &[TallyMasterRef { guid: "s1".into(), ..grp("SBIN", "Equity") }]).unwrap();
         let cfg = GroupRoles([("shares".to_string(), vec!["Equity".to_string()])].into_iter().collect());
         crate::db::store::set_setting(&conn, group_roles::SETTING_KEY, &cfg.to_json()).unwrap();
         reclassify(&conn, Some("Acme")).unwrap();

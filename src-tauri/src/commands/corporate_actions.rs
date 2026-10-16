@@ -49,6 +49,8 @@ use crate::models::{
     CaOverview, CaStockMapping, CaSuggestion, StockBatchBalance, TradeGroupRow,
 };
 use crate::state::AppState;
+use crate::tally::{LiveMasters, MasterSet};
+use super::trade_vouchers::resolve_group;
 
 /// Run `f` against the unlocked database (never held across an await).
 fn with_db<T>(state: &AppState, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -190,7 +192,7 @@ pub async fn fetch_corporate_actions(app: AppHandle, state: State<'_, AppState>)
         Ok((
             cadb::api_keys(c)?,
             cadb::usage(c, &day)?,
-            db::cache::read_companies(c)?.0.into_iter().map(|c| c.name).collect::<Vec<_>>(),
+            db::cache::read_companies(c)?.0,
             cadb::initial_from(c, today)?,
             cadb::last_run(c)?,
             cadb::stock_states(c)?,
@@ -199,7 +201,7 @@ pub async fn fetch_corporate_actions(app: AppHandle, state: State<'_, AppState>)
     // BharatStock keys are only needed for BSE-only securities.
     let mut ring = KeyRing::new(&keys_list, |id| usage.get(id).copied().unwrap_or((0, false)));
     if companies.is_empty() {
-        companies = state.tally.fetch_companies().await?.into_iter().map(|c| c.name).collect();
+        companies = state.tally.fetch_companies().await?;
     }
     let since = last_run.unwrap_or(initial_from).min(today);
     let forced: HashSet<String> =
@@ -221,28 +223,65 @@ pub async fn fetch_corporate_actions(app: AppHandle, state: State<'_, AppState>)
     let mut by_security: BTreeMap<String, Held> = BTreeMap::new();
     let mut mapping: Vec<MappingRow> = Vec::new();
     let mut read_ok: Vec<String> = Vec::new();
-    for (n, company) in companies.iter().enumerate() {
-        progress(&app, "tally", n + 1, companies.len(), company);
+    // Per company (GUID): the live masters — Tally's snapshots name stock
+    // items and godowns, so names are mapped to GUIDs through these.
+    let mut lives: HashMap<String, LiveMasters> = HashMap::new();
+    let mut labels: HashMap<String, String> = HashMap::new();
+    for (n, co) in companies.iter().enumerate() {
+        let company = &co.guid;
+        labels.insert(co.guid.clone(), co.name.clone());
+        progress(&app, "tally", n + 1, companies.len(), &co.name);
         let (first_d, then_d, now_d) = (initial_from.min(today), since, today);
         let fetched = async {
+            let live = state.tally.live_masters(company, MasterSet::ALL).await?;
             let tickers = state.tally.fetch_stock_tickers(company).await?;
-            let first = state.tally.fetch_stock_holdings(company, first_d).await?;
-            let then = state.tally.fetch_stock_holdings(company, then_d).await?;
-            let now = state.tally.fetch_stock_holdings(company, now_d).await?;
-            Ok::<_, Error>((tickers, first, then, now))
+            let first = state.tally.fetch_stock_holdings_live(&live.company, first_d).await?;
+            let then = state.tally.fetch_stock_holdings_live(&live.company, then_d).await?;
+            let now = state.tally.fetch_stock_holdings_live(&live.company, now_d).await?;
+            Ok::<_, Error>((live, tickers, first, then, now))
         }
         .await;
-        let (tickers, first, then, now) = match fetched {
+        let (live, tickers, first, then, now) = match fetched {
             Ok(x) => x,
             Err(e) => {
-                result.warnings.push(format!("{company}: couldn't read stock from Tally ({e})"));
+                result.warnings.push(format!("{}: couldn't read stock from Tally ({e})", co.name));
                 incomplete = true;
                 continue;
             }
         };
-        let (traded, traded_ever) = with_db(&state, |c| {
-            Ok((cadb::traded_items_since(c, company, since)?, cadb::traded_items_since(c, company, initial_from)?))
+        labels.insert(co.guid.clone(), live.company.name.clone());
+        // Stock groups first, so the Shares / ETF roles cover subgroups.
+        let stock_groups = state.tally.fetch_stock_groups(&co.guid).await.ok();
+        let (traded, traded_ever, non_share) = with_db(&state, |c| {
+            if let Some(g) = &stock_groups {
+                db::cache::upsert_groups(c, company, crate::group_roles::RoleKind::Stock, g)?;
+            }
+            // Refresh the cache first so traded items carry their current names.
+            db::cache::upsert_companies(c, &[crate::models::TallyCompany {
+                guid: live.company.guid.clone(),
+                name: live.company.name.clone(),
+            }])?;
+            db::cache::upsert_ledgers(c, company, &live.ledger_list)?;
+            db::cache::upsert_stock_items(c, company, &live.stock_item_list)?;
+            db::cache::upsert_godowns(c, company, &live.godown_list)?;
+            Ok((
+                cadb::traded_items_since(c, company, since)?,
+                cadb::traded_items_since(c, company, initial_from)?,
+                cadb::non_share_items(c, company)?,
+            ))
         })?;
+        let non_share: HashSet<String> = non_share.iter().map(|n| norm(n)).collect();
+        // Stock item name (normalised) → GUID: Tally's own, else a traded
+        // line's (an item since deleted from Tally).
+        let mut item_guid: HashMap<String, String> = HashMap::new();
+        for (guid, name) in traded.iter().chain(traded_ever.iter()) {
+            item_guid.insert(norm(name), guid.clone());
+        }
+        for m in &live.stock_item_list {
+            item_guid.insert(norm(&m.name), m.guid.clone());
+        }
+        let traded: Vec<String> = traded.into_iter().map(|(_, n)| n).collect();
+        let traded_ever: Vec<String> = traded_ever.into_iter().map(|(_, n)| n).collect();
 
         // Held at some point in the window: in either snapshot, or traded.
         let mut held: BTreeMap<String, String> = BTreeMap::new();
@@ -272,11 +311,15 @@ pub async fn fetch_corporate_actions(app: AppHandle, state: State<'_, AppState>)
             }
         }
 
+        // Only Shares / ETF stock items (when those group roles are set).
+        held.retain(|key, _| !non_share.contains(key));
+
         let mut rows: Vec<MappingRow> = Vec::new();
         for (key, item) in &held {
             let Some(t) = by_name.get(key) else {
                 rows.push(MappingRow {
                     company: company.to_string(),
+                    stock_item_guid: item_guid.get(key).cloned().unwrap_or_else(|| format!("missing:{key}")),
                     stock_item: item.clone(),
                     status: "missing".into(),
                     detail: Some("traded, but there is no such stock item in Tally".into()),
@@ -286,6 +329,7 @@ pub async fn fetch_corporate_actions(app: AppHandle, state: State<'_, AppState>)
             };
             let mut row = MappingRow {
                 company: company.to_string(),
+                stock_item_guid: item_guid.get(key).cloned().unwrap_or_else(|| format!("missing:{key}")),
                 stock_item: t.name.clone(),
                 nse: non_blank(t.nse.as_deref()),
                 bse: non_blank(t.bse.as_deref()),
@@ -343,6 +387,7 @@ pub async fn fetch_corporate_actions(app: AppHandle, state: State<'_, AppState>)
         snaps.insert((company.to_string(), first_d), first);
         snaps.insert((company.to_string(), then_d), then);
         snaps.insert((company.to_string(), now_d), now);
+        lives.insert(company.to_string(), live);
         read_ok.push(company.to_string());
     }
     result.companies = read_ok.len();
@@ -540,30 +585,47 @@ pub async fn fetch_corporate_actions(app: AppHandle, state: State<'_, AppState>)
             let mut calc = Vec::new();
             let mut checked = Vec::new();
             for (company, stock_item) in &f.holders {
+                let label = labels.get(company).cloned().unwrap_or_else(|| company.clone());
+                let Some(live) = lives.get(company) else { continue };
                 let key = (company.clone(), d);
                 if !snaps.contains_key(&key) {
-                    match state.tally.fetch_stock_holdings(company, d).await {
+                    match state.tally.fetch_stock_holdings_live(&live.company, d).await {
                         Ok(rows) => {
                             snaps.insert(key.clone(), rows);
                         }
                         Err(e) => {
-                            result.warnings.push(format!("{company}: couldn't read the holding on {d} ({e})"));
+                            result.warnings.push(format!("{label}: couldn't read the holding on {d} ({e})"));
                             ok = false;
                             continue;
                         }
                     }
                 }
                 if !pending.contains_key(company) {
+                    // Unpushed trades, with their *current* names (as the
+                    // Tally snapshots name stock items and godowns).
                     let groups = with_db(&state, |c| db::trades::groups_to_push(c, company))?;
+                    let groups = groups.iter().map(|g| resolve_group(g, live).0).collect();
                     pending.insert(company.clone(), groups);
                 }
+                let Some(item_guid) = live.stock_item_list.iter().find(|m| m.name == *stock_item).map(|m| m.guid.clone())
+                else {
+                    result.warnings.push(format!("{label}: \"{stock_item}\" is no longer a stock item in Tally"));
+                    continue;
+                };
                 let at_ex = &snaps[&key];
                 let now = snaps.get(&(company.clone(), today)).map(Vec::as_slice).unwrap_or(&[]);
                 let ex_by = eligibility::tally_by_godown(at_ex, stock_item);
                 let now_by = eligibility::tally_by_godown(now, stock_item);
                 for (godown, qty) in eligibility::entitled(stock_item, d, at_ex, &pending[company]) {
+                    let Some(godown_guid) = live.godown_list.iter().find(|m| m.name == godown).map(|m| m.guid.clone())
+                    else {
+                        result.warnings.push(format!("{label}: godown \"{godown}\" is not in Tally — holding skipped"));
+                        continue;
+                    };
                     calc.push(HoldingCalc {
                         company: company.clone(),
+                        stock_item_guid: item_guid.clone(),
+                        godown_guid,
                         stock_item: stock_item.clone(),
                         warning: eligibility::moved_after(
                             ex_by.get(&godown).copied().unwrap_or(0),
@@ -702,6 +764,7 @@ fn mapping_rows(conn: &Connection) -> Result<Vec<CaStockMapping>> {
             });
             CaStockMapping {
                 company: m.company,
+                stock_item_guid: m.stock_item_guid,
                 stock_item: m.stock_item,
                 nse: m.nse,
                 bse: m.bse,
@@ -734,7 +797,7 @@ pub async fn ca_stock_mappings(state: State<'_, AppState>) -> Result<Vec<CaStock
 pub async fn set_ca_stock_tickers(
     state: State<'_, AppState>,
     company: String,
-    stock_item: String,
+    stock_item_guid: String,
     nse: Option<String>,
     bse: Option<String>,
 ) -> Result<Vec<CaStockMapping>> {
@@ -750,14 +813,16 @@ pub async fn set_ca_stock_tickers(
     let (nse, bse) = (clean(nse)?, clean(bse)?);
     state
         .tally
-        .set_stock_tickers(&company, &stock_item, nse.as_deref().unwrap_or(""), bse.as_deref().unwrap_or(""))
+        .set_stock_tickers(&company, &stock_item_guid, nse.as_deref().unwrap_or(""), bse.as_deref().unwrap_or(""))
         .await?;
     with_db(&state, |c| {
+        let stock_item = db::cache::stock_item_name(c, &stock_item_guid)?.unwrap_or_else(|| stock_item_guid.clone());
         let security = cadb::security_key(nse.as_deref(), bse.as_deref());
         cadb::upsert_mapping(
             c,
             &MappingRow {
                 company,
+                stock_item_guid,
                 stock_item,
                 status: if security.is_some() { "ok" } else { "missing" }.into(),
                 detail: Some(if security.is_some() {
@@ -935,7 +1000,9 @@ fn build_rows(conn: &Connection, actions: Vec<StoredAction>) -> Result<Vec<CaAct
             holdings.push(CaHoldingRow {
                 id: h.id,
                 company: h.company.clone(),
+                stock_item_guid: h.stock_item_guid.clone(),
                 stock_item: h.stock_item.clone(),
+                godown_guid: h.godown_guid.clone(),
                 godown: h.godown.clone(),
                 eligible_qty: h.eligible_qty,
                 warning: h.warning.clone().filter(|_| ca::is_reallocation_kind(&a.kind)),
@@ -947,7 +1014,7 @@ fn build_rows(conn: &Connection, actions: Vec<StoredAction>) -> Result<Vec<CaAct
                 group_deleted: h.group_deleted,
                 pushed: h.pushed,
                 ledger_suggestions: if takes_ledger && !h.pushed {
-                    ledger_suggestions(conn, &mut ledger_cache, &a.kind, &h.company, &h.godown)?
+                    ledger_suggestions(conn, &mut ledger_cache, &a.kind, &h.company, &h.godown_guid)?
                 } else {
                     Vec::new()
                 },
@@ -1082,7 +1149,9 @@ mod tests {
         CaHoldingRow {
             id: 1,
             company: "A".into(),
+            stock_item_guid: "x".into(),
             stock_item: "X".into(),
+            godown_guid: "g".into(),
             godown: "G".into(),
             eligible_qty: 10,
             warning: None,

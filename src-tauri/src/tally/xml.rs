@@ -587,7 +587,7 @@ pub fn parse_masters(xml: &str, tag: &str) -> Result<Vec<crate::models::TallyMas
                     if !name.is_empty() {
                         items.push(crate::models::TallyMasterRef {
                             name,
-                            guid: cur_guid.take(),
+                            guid: cur_guid.take().unwrap_or_default(),
                             parent: cur_parent.take(),
                             roles: Vec::new(),
                         });
@@ -642,9 +642,10 @@ pub fn parse_companies(xml: &str) -> Result<Vec<TallyCompany>> {
             Ok(Event::End(e)) => {
                 let tag = local_name(e.name().as_ref());
                 if tag == "COMPANY" {
-                    if let Some(name) = cur_name.take() {
-                        if !name.is_empty() {
-                            companies.push(TallyCompany { name, guid: cur_guid.take() });
+                    // A company is identified by its GUID; one without is unusable.
+                    if let (Some(name), Some(guid)) = (cur_name.take(), cur_guid.take()) {
+                        if !name.is_empty() && !guid.is_empty() {
+                            companies.push(TallyCompany { guid, name });
                         }
                     }
                     in_company = false;
@@ -754,8 +755,8 @@ pub fn parse_ledgers(xml: &str) -> Result<Vec<TallyLedger>> {
                             opening_balance: opening.take(),
                             closing_balance: closing.take(),
                             link_group: flags.link_group,
-                            linked_company: linked_company.take(),
-                            linked_ledger: linked_ledger.take(),
+                            linked_company_guid: linked_company.take(),
+                            linked_ledger_guid: linked_ledger.take(),
                         });
                     }
                     depth_in_ledger = false;
@@ -1019,7 +1020,7 @@ mod tests {
         let items = parse_masters(xml, "STOCKITEM").unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].name, "SBIN");
-        assert_eq!(items[0].guid.as_deref(), Some("g-1"));
+        assert_eq!(items[0].guid, "g-1");
         // Name falls back to the element attribute when no child <NAME>.
         assert_eq!(items[1].name, "GOLDETF");
 
@@ -1052,7 +1053,7 @@ mod tests {
         let items = parse_masters(xml, "STOCKITEM").unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "ITC Hotels Ltd.");
-        assert_eq!(items[0].guid.as_deref(), Some("1f13d647-7005-41f6-ab20-dfd12638ff00-00000111"));
+        assert_eq!(items[0].guid, "1f13d647-7005-41f6-ab20-dfd12638ff00-00000111");
     }
 
     #[test]
@@ -1194,7 +1195,7 @@ mod tests {
         let c = parse_companies(xml).unwrap();
         assert_eq!(c.len(), 2);
         assert_eq!(c[0].name, "Acme Pvt Ltd");
-        assert_eq!(c[0].guid.as_deref(), Some("abc-1"));
+        assert_eq!(c[0].guid, "abc-1");
     }
 
     #[test]
@@ -1248,10 +1249,10 @@ mod tests {
         </COLLECTION></DATA></BODY></ENVELOPE>"#;
         let l = parse_ledgers(xml).unwrap();
         assert_eq!(l[0].link_group, Some(LinkGroupKind::FamilyLoan));
-        assert_eq!(l[0].linked_company.as_deref(), Some("Company B"));
-        assert_eq!(l[0].linked_ledger.as_deref(), Some("Loan from A"));
+        assert_eq!(l[0].linked_company_guid.as_deref(), Some("Company B"));
+        assert_eq!(l[0].linked_ledger_guid.as_deref(), Some("Loan from A"));
         assert_eq!(l[1].link_group, Some(LinkGroupKind::AddonCard));
-        assert_eq!(l[1].linked_company, None);
+        assert_eq!(l[1].linked_company_guid, None);
     }
 
     #[test]

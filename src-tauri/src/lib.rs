@@ -13,6 +13,7 @@
 //!   vouchers/    voucher XML generation from classified transactions
 //!   tally/       HTTP client + XML envelopes for Tally's local XML API
 //!   auth/        passkey login and DB key derivation
+//!   intercompany  linked-account discovery + balance agreement (pure)
 //!   group_roles  which Tally groups play which role (bank, OD, cash, shares, ETF …)
 //!   ------------------------------------------------------------------
 //!   db/          encrypted SQLite (SQLCipher) connection + migrations
@@ -29,6 +30,7 @@ mod error;
 mod expense;
 mod group_roles;
 mod ingest;
+mod intercompany;
 mod learn;
 mod models;
 mod rules;
@@ -98,7 +100,9 @@ pub fn run() {
             commands::intercompany::list_intercompany_links,
             commands::intercompany::save_intercompany_link,
             commands::intercompany::delete_intercompany_link,
-            commands::intercompany::discover_intercompany_links,
+            commands::intercompany::scan_intercompany_links,
+            commands::intercompany::check_intercompany_balances,
+            commands::intercompany::last_intercompany_balance_check,
             commands::trades::import_trade_files,
             commands::trades::confirm_trade_import,
             commands::trades::list_trade_groups,

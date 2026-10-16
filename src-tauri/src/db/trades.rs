@@ -283,8 +283,9 @@ pub fn save_file(conn: &mut Connection, file: &NewTradeFile) -> Result<FileSaveO
             tx.execute(
                 "INSERT INTO trade_lines
                     (group_id, isin, symbol, security_name, action, corporate_action,
-                     quantity, rate, amount, exchange, order_no, trade_ref, stock_item, dedupe_key)
-                 VALUES (?1,?2,?3,?4,?5,NULL,?6,?7,?8,?9,?10,?11,?12,?13)",
+                     quantity, rate, amount, exchange, order_no, trade_ref, stock_item, dedupe_key,
+                     stock_item_guid)
+                 VALUES (?1,?2,?3,?4,?5,NULL,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                 params![
                     group_id,
                     t.isin,
@@ -299,6 +300,7 @@ pub fn save_file(conn: &mut Connection, file: &NewTradeFile) -> Result<FileSaveO
                     t.trade_ref,
                     if t.stock_item.trim().is_empty() { &t.symbol } else { &t.stock_item },
                     key,
+                    t.stock_item_guid,
                 ],
             )?;
             out.saved_trades += 1;
@@ -366,7 +368,8 @@ pub fn group_row(conn: &Connection, id: i64) -> Result<Option<TradeGroupRow>> {
                     g.right_issue_rate, g.suspense_ledger_guid, g.suspense_ledger_name,
                     g.stcg_ledger_guid, g.stcg_ledger_name,
                     g.ltcg_ledger_guid, g.ltcg_ledger_name, g.import_id,
-                    g.dividend_ledger_guid, g.dividend_ledger_name
+                    g.dividend_ledger_guid, g.dividend_ledger_name,
+                    g.godown_guid, g.parent_stock_item_guid
              FROM trade_groups g JOIN trade_imports i ON i.id = g.import_id
              WHERE g.id = ?1",
             [id],
@@ -389,6 +392,7 @@ pub fn group_row(conn: &Connection, id: i64) -> Result<Option<TradeGroupRow>> {
                     etf_ledger_name: r.get(21)?,
                     capital_ledger_guid: r.get(22)?,
                     capital_ledger_name: r.get(23)?,
+                    parent_stock_item_guid: r.get(39)?,
                     parent_stock_item: r.get(24)?,
                     demerger_cost_bps: r.get(25)?,
                     split_ratio_from: r.get(26)?,
@@ -402,6 +406,7 @@ pub fn group_row(conn: &Connection, id: i64) -> Result<Option<TradeGroupRow>> {
                     ltcg_ledger_name: r.get(34)?,
                     dividend_ledger_guid: r.get(36)?,
                     dividend_ledger_name: r.get(37)?,
+                    godown_guid: r.get(38)?,
                     godown: r.get(12)?,
                     net_obligation: r.get(13)?,
                     narration: r.get(14)?,
@@ -420,7 +425,7 @@ pub fn group_row(conn: &Connection, id: i64) -> Result<Option<TradeGroupRow>> {
 
     let mut stmt = conn.prepare(
         "SELECT id, isin, symbol, security_name, action, corporate_action, quantity, rate,
-                amount, exchange, order_no, trade_ref, stock_item, dedupe_key
+                amount, exchange, order_no, trade_ref, stock_item, dedupe_key, stock_item_guid
          FROM trade_lines WHERE group_id = ?1 ORDER BY id",
     )?;
     head.trades = stmt
@@ -438,6 +443,7 @@ pub fn group_row(conn: &Connection, id: i64) -> Result<Option<TradeGroupRow>> {
                 exchange: r.get(9)?,
                 order_no: r.get(10)?,
                 trade_ref: r.get(11)?,
+                stock_item_guid: r.get(14)?,
                 stock_item: r.get(12)?,
                 dedupe_key: r.get(13)?,
             })
@@ -553,11 +559,15 @@ pub fn set_slot_value(
         return Ok(());
     }
     match slot {
+        // The company is stored by GUID (its name is looked up for display).
         "company" => {
-            conn.execute("UPDATE trade_groups SET company = ?2 WHERE id = ?1", params![group_id, name])?;
+            conn.execute("UPDATE trade_groups SET company = ?2 WHERE id = ?1", params![group_id, guid])?;
         }
         "godown" => {
-            conn.execute("UPDATE trade_groups SET godown = ?2 WHERE id = ?1", params![group_id, name])?;
+            conn.execute(
+                "UPDATE trade_groups SET godown_guid = ?2, godown = ?3 WHERE id = ?1",
+                params![group_id, guid, name],
+            )?;
         }
         _ => {
             if let Some(id) = slot.strip_prefix("chargeLedger:").and_then(|s| s.parse::<i64>().ok()) {
@@ -571,9 +581,10 @@ pub fn set_slot_value(
                 }
             } else if let Some(id) = slot.strip_prefix("stockItem:").and_then(|s| s.parse::<i64>().ok()) {
                 let n = conn.execute(
-                    "UPDATE trade_lines SET stock_item = COALESCE(NULLIF(TRIM(?2), ''), symbol)
-                     WHERE id = ?1 AND group_id = ?3",
-                    params![id, name, group_id],
+                    "UPDATE trade_lines SET stock_item_guid = ?2,
+                            stock_item = COALESCE(NULLIF(TRIM(?3), ''), symbol)
+                     WHERE id = ?1 AND group_id = ?4",
+                    params![id, guid, name, group_id],
                 )?;
                 if n == 0 {
                     return Err(Error::InvalidInput(format!("trade line {id} is not in this group")));
@@ -600,12 +611,18 @@ pub fn clear_company_bound(conn: &Connection, group_id: i64) -> Result<()> {
             ltcg_ledger_guid = NULL, ltcg_ledger_name = NULL,
             dividend_ledger_guid = NULL, dividend_ledger_name = NULL,
             suspense_ledger_guid = NULL, suspense_ledger_name = NULL,
-            godown = NULL
+            godown_guid = NULL, godown = NULL,
+            parent_stock_item_guid = NULL, parent_stock_item = NULL
          WHERE id = ?1",
         [group_id],
     )?;
     conn.execute(
         "UPDATE trade_charges SET ledger_guid = NULL, ledger_name = NULL WHERE group_id = ?1",
+        [group_id],
+    )?;
+    // Stock items belong to a company too (their GUIDs are company-scoped).
+    conn.execute(
+        "UPDATE trade_lines SET stock_item_guid = NULL, stock_item = symbol WHERE group_id = ?1",
         [group_id],
     )?;
     Ok(())
@@ -762,7 +779,8 @@ pub fn apply_advanced_edit(conn: &mut Connection, edit: &TradeAdvancedEdit) -> R
                 let n = tx.execute(
                     "UPDATE trade_lines SET isin = ?3, symbol = ?4, security_name = ?5, action = ?6,
                             corporate_action = ?7, quantity = ?8, rate = ?9, amount = ?10,
-                            exchange = ?11, stock_item = ?12, dedupe_key = ?13
+                            exchange = ?11, stock_item = ?12, dedupe_key = ?13,
+                            stock_item_guid = ?14
                      WHERE id = ?1 AND group_id = ?2",
                     params![
                         id,
@@ -778,6 +796,7 @@ pub fn apply_advanced_edit(conn: &mut Connection, edit: &TradeAdvancedEdit) -> R
                         opt_trim(&l.exchange),
                         stock,
                         key,
+                        l.stock_item_guid,
                     ],
                 )?;
                 if n == 0 {
@@ -788,8 +807,8 @@ pub fn apply_advanced_edit(conn: &mut Connection, edit: &TradeAdvancedEdit) -> R
                 tx.execute(
                     "INSERT INTO trade_lines
                         (group_id, isin, symbol, security_name, action, corporate_action,
-                         quantity, rate, amount, exchange, stock_item, dedupe_key)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                         quantity, rate, amount, exchange, stock_item, dedupe_key, stock_item_guid)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
                     params![
                         edit.group_id,
                         opt_trim(&l.isin),
@@ -803,6 +822,7 @@ pub fn apply_advanced_edit(conn: &mut Connection, edit: &TradeAdvancedEdit) -> R
                         opt_trim(&l.exchange),
                         stock,
                         key,
+                        l.stock_item_guid,
                     ],
                 )?;
             }
@@ -1031,6 +1051,7 @@ mod tests {
             exchange: Some("NSE".into()),
             order_no: None,
             trade_ref: None,
+            stock_item_guid: None,
             stock_item: symbol.into(),
             dedupe_key: String::new(),
         }
@@ -1232,8 +1253,9 @@ mod tests {
         // Assign a company.
         set_slot_value(&conn, gid, "company", Some(("co", "Navin Hasmukhlal Desai 2425"))).unwrap();
 
-        assert_eq!(companies_with_pending(&conn).unwrap(), vec!["Navin Hasmukhlal Desai 2425"]);
-        let pending = groups_to_push(&conn, "Navin Hasmukhlal Desai 2425").unwrap();
+        // Keyed by the company's GUID, never its name.
+        assert_eq!(companies_with_pending(&conn).unwrap(), vec!["co"]);
+        let pending = groups_to_push(&conn, "co").unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].id, gid);
 
@@ -1271,7 +1293,7 @@ mod tests {
         assert!(set_slot_value(&conn, gid, "chargeLedger:999", None).is_err());
         assert!(set_slot_value(&conn, gid, "bogus", None).is_err());
         let g = group_row(&conn, gid).unwrap().unwrap();
-        assert_eq!(g.company.as_deref(), Some("Navin 2425"));
+        assert_eq!(g.company.as_deref(), Some("co"));
         assert_eq!(g.broker_ledger_guid.as_deref(), Some("bl"));
         assert_eq!(g.charges[0].ledger_name.as_deref(), Some("Exps STT"));
         assert_eq!(g.trades[0].stock_item, "Asian Paints Ltd.");
@@ -1303,6 +1325,7 @@ mod tests {
                     rate: 30_769_000,
                     amount: 15_384_500,
                     exchange: None,
+                    stock_item_guid: None,
                     stock_item: "ASIANPAINT".into(),
                 },
                 crate::models::AdvancedLine {
@@ -1316,6 +1339,7 @@ mod tests {
                     rate: 4_000_000,
                     amount: 40_000,
                     exchange: None,
+                    stock_item_guid: None,
                     stock_item: "".into(),
                 },
             ],

@@ -5,7 +5,6 @@ import { Combobox, type ComboOption } from "../../components/Combobox";
 import {
   authStatus,
   deleteIntercompanyLink,
-  discoverIntercompanyLinks,
   enrollBackupKey,
   fetchCompanies,
   fetchLedgers,
@@ -20,10 +19,19 @@ import {
 import type {
   AuthStatus,
   EnrolledKeyInfo,
+  IntercompanyBalance,
   IntercompanyLink,
   TallyCompany,
   TallyLedger,
 } from "../../lib/types";
+import { companyName } from "../../lib/companies";
+import { formatRupees } from "../trades/format";
+import {
+  CHECK_INTERVAL_MS,
+  requestIntercompanyCheck,
+  scanAllIntercompanyLinks,
+  useIntercompanyMonitor,
+} from "../../lib/intercompanyMonitor";
 
 function keyKindLabel(k: EnrolledKeyInfo): string {
   if (k.kind === "recoveryCode") return "Recovery code";
@@ -463,7 +471,31 @@ function ledgerOptions(ledgers: TallyLedger[]): ComboOption[] {
   }));
 }
 
+/** A Tally balance (negative = debit) as "1,000.00 Dr" / "Cr". */
+function drCr(paise: number | null): string {
+  if (paise === null) return "—";
+  if (paise === 0) return "0.00";
+  return `${formatRupees(Math.abs(paise))} ${paise < 0 ? "Dr" : "Cr"}`;
+}
+
+function balanceStatusLabel(b: IntercompanyBalance): string {
+  switch (b.status) {
+    case "matched":
+      return b.projectedDifference
+        ? `Tallies (pending entries would shift it by ${drCr(b.projectedDifference)})`
+        : "Tallies";
+    case "pendingPush":
+      return `Differs by ${drCr(b.difference)} — tallies once pending entries are pushed`;
+    case "mismatch":
+      return `Mismatch: differs by ${drCr(b.difference)}`;
+    case "unknown":
+      return "Balance unavailable";
+  }
+}
+
 function IntercompanyLinksSection() {
+  const monitor = useIntercompanyMonitor();
+  const balanceOf = new Map((monitor.report?.balances ?? []).map((b) => [b.linkId, b]));
   const [links, setLinks] = useState<IntercompanyLink[]>([]);
   const [companies, setCompanies] = useState<TallyCompany[]>([]);
   const [busy, setBusy] = useState(false);
@@ -531,7 +563,7 @@ function IntercompanyLinksSection() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [companyB]);
 
-  const companyOptions: ComboOption[] = companies.map((c) => ({ value: c.name, label: c.name }));
+  const companyOptions: ComboOption[] = companies.map((c) => ({ value: c.guid, label: c.name }));
   const ledgerA = ledgersA.find((l) => l.guid === ledgerAGuid) ?? null;
   const ledgerB = ledgersB.find((l) => l.guid === ledgerBGuid) ?? null;
 
@@ -580,6 +612,7 @@ function IntercompanyLinksSection() {
       setLedgerAGuid("");
       setLedgerBGuid("");
       await loadLinks();
+      requestIntercompanyCheck();
       await loadLedgers(companyA, true, setLedgersA, setLedgerAGuid);
       await loadLedgers(companyB, true, setLedgersB, setLedgerBGuid);
     } catch (e) {
@@ -595,6 +628,7 @@ function IntercompanyLinksSection() {
     try {
       await deleteIntercompanyLink(id);
       await loadLinks();
+      requestIntercompanyCheck();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -602,18 +636,17 @@ function IntercompanyLinksSection() {
     }
   };
 
-  const discover = async () => {
-    if (!companyA || !companyB || companyA === companyB) return;
+  const scanAll = async () => {
     setBusy(true);
     setError(null);
     setNote(null);
     try {
-      const found = await discoverIntercompanyLinks(companyA, companyB);
-      setNote(
-        found.length > 0
-          ? `Found ${found.length} existing link(s) already set in Tally.`
-          : "No new links found."
-      );
+      const scan = await scanAllIntercompanyLinks();
+      const found =
+        scan.discovered.length > 0
+          ? `Found ${scan.discovered.length} link(s) already set in Tally across ${scan.companiesScanned} companies.`
+          : `No new links found across ${scan.companiesScanned} companies.`;
+      setNote([found, ...scan.warnings].join(" "));
       await loadLinks();
     } catch (e) {
       setError(String(e));
@@ -628,7 +661,10 @@ function IntercompanyLinksSection() {
       <p class="placeholder small">
         Links a "Family Loans" or "Add-on Cards" ledger in one company to its
         counterpart in another. Linking writes the LINKEDCOMPANY/LINKEDLEDGER
-        custom fields to both ledgers in Tally.
+        custom fields to both ledgers in Tally. The two ledgers' balances must
+        be equal and opposite; they are checked against Tally every{" "}
+        {CHECK_INTERVAL_MS / 60000} minutes and after each push, and a mismatch
+        raises an alert.
       </p>
 
       <div class="intercompany-row">
@@ -673,13 +709,24 @@ function IntercompanyLinksSection() {
         </button>
         <button
           class="ghost"
-          disabled={busy || !companyA || !companyB || companyA === companyB}
-          onClick={discover}
-          title="Scan both companies for LINKEDCOMPANY/LINKEDLEDGER pairs already set in Tally but not tracked here"
+          disabled={busy}
+          onClick={scanAll}
+          title="Scan every combination of companies for LINKEDCOMPANY/LINKEDLEDGER pairs already set in Tally but not tracked here"
         >
-          Scan for existing links
+          Scan all companies for links
+        </button>
+        <button class="ghost" disabled={monitor.checking} onClick={() => requestIntercompanyCheck()}>
+          {monitor.checking ? "Checking balances…" : "Check balances now"}
         </button>
       </div>
+      {monitor.report && (
+        <p class="cache-note">
+          Balances last checked {new Date(monitor.report.checkedAt).toLocaleString("en-IN")}
+          {monitor.report.mismatches > 0 ? ` — ${monitor.report.mismatches} mismatch(es).` : "."}
+          {monitor.report.warnings.length > 0 && ` ${monitor.report.warnings.join(" ")}`}
+        </p>
+      )}
+      {monitor.error && <p class="error">Balance check failed: {monitor.error}</p>}
 
       {note && <p class="cache-note">{note}</p>}
       {error && <p class="error">{error}</p>}
@@ -694,33 +741,42 @@ function IntercompanyLinksSection() {
             <th>Ledger B</th>
             <th>Group</th>
             <th>Synced</th>
+            <th class="num">Balance A</th>
+            <th class="num">Balance B</th>
+            <th>Balances</th>
             <th></th>
           </tr>
         </thead>
         <tbody>
           {links.length === 0 && (
             <tr>
-              <td colSpan={8} class="placeholder">
+              <td colSpan={11} class="placeholder">
                 No links yet.
               </td>
             </tr>
           )}
-          {links.map((l) => (
-            <tr key={l.id}>
-              <td>{l.companyA}</td>
-              <td>{l.ledgerAName}</td>
-              <td>{groupLabel(l.groupKindA)}</td>
-              <td>{l.companyB}</td>
-              <td>{l.ledgerBName}</td>
-              <td>{groupLabel(l.groupKindB)}</td>
-              <td>{l.syncedToTally ? "Yes" : "No"}</td>
-              <td>
-                <button class="link-btn" disabled={busy} onClick={() => unlink(l.id)}>
-                  Unlink
-                </button>
-              </td>
-            </tr>
-          ))}
+          {links.map((l) => {
+            const b = balanceOf.get(l.id);
+            return (
+              <tr key={l.id}>
+                <td>{companyName(l.companyA)}</td>
+                <td>{l.ledgerAName}</td>
+                <td>{groupLabel(l.groupKindA)}</td>
+                <td>{companyName(l.companyB)}</td>
+                <td>{l.ledgerBName}</td>
+                <td>{groupLabel(l.groupKindB)}</td>
+                <td>{l.syncedToTally ? "Yes" : "No"}</td>
+                <td class="num">{b ? drCr(b.balanceA) : "—"}</td>
+                <td class="num">{b ? drCr(b.balanceB) : "—"}</td>
+                <td class={b ? `ic-status-${b.status}` : undefined}>{b ? balanceStatusLabel(b) : "Not checked yet"}</td>
+                <td>
+                  <button class="link-btn" disabled={busy} onClick={() => unlink(l.id)}>
+                    Unlink
+                  </button>
+                </td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
     </>

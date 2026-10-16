@@ -132,6 +132,7 @@ mod tests {
             exchange: None,
             order_no: None,
             trade_ref: None,
+            stock_item_guid: None,
             stock_item: "Reliance Inds".into(),
             dedupe_key: String::new(),
         }];

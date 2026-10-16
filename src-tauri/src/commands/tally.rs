@@ -74,6 +74,9 @@ pub fn apply_tally_endpoint(state: &AppState) -> Result<()> {
         state
             .tally
             .set_endpoint(TallyClient::build_endpoint(&host, &port));
+        // Last known company names, for messages about a company not open in
+        // Tally (never used to address one — that is always resolved live).
+        state.tally.seed_company_names(&cache::read_companies(conn)?.0);
     }
     Ok(())
 }

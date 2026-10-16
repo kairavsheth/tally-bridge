@@ -55,6 +55,7 @@ import {
   toggleStar,
   type SavedQuery,
 } from "./savedQueries";
+import { companyName } from "../../lib/companies";
 
 function formatAmount(paise: number): string {
   return (Math.abs(paise) / 100).toLocaleString("en-IN", {
@@ -491,7 +492,7 @@ export function ClassifyView() {
                       <td class="small">{e.entryDate}</td>
                       <td>
                         <span class="company-chip" style={`--hue:${companyHue(e.company)}`}>
-                          {e.company}
+                          {companyName(e.company)}
                         </span>
                       </td>
                       <LedgerCell
@@ -601,7 +602,7 @@ export function ClassifyView() {
                         <td class="small"></td>
                         <td>
                           <span class="company-chip" style={`--hue:${companyHue(expandedPartner.company)}`}>
-                            {expandedPartner.company}
+                            {companyName(expandedPartner.company)}
                           </span>
                         </td>
                         <LedgerCell
@@ -730,7 +731,7 @@ function LedgerCell({
             options={pairLinks.map((l) => ({
               value: String(l.id),
               label: linkOwnLedger(l, entry.company).name,
-              hint: otherCompany(l, entry.company),
+              hint: companyName(otherCompany(l, entry.company)),
             }))}
             value={currentLink ? String(currentLink.id) : ""}
             onChange={commitPair}

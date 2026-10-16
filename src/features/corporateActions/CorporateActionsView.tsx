@@ -26,6 +26,7 @@ import type {
   CaStatus,
   CaStockMapping,
   LedgerList,
+  TallyMasterRef,
 } from "../../lib/types";
 import { formatRate, formatRupees } from "../trades/format";
 import { CaFetchButton } from "./CaFetchButton";
@@ -46,6 +47,7 @@ import {
   STATUS_LABEL,
   STATUS_PILL,
 } from "./caFormat";
+import { companyName } from "../../lib/companies";
 
 type Filter = "open" | CaStatus | "all";
 
@@ -78,7 +80,10 @@ const LEDGER_ROLES: Partial<Record<string, string[]>> = {
  *  Shares / ETF groups. */
 function useMasters() {
   const [ledgerLists, setLedgerLists] = useState<Record<string, LedgerList>>({});
+  // Shares / ETF stock items per company (GUID): `items` valued by name (the
+  // action-level default spans companies), `itemRefs` valued by GUID.
   const [items, setItems] = useState<Record<string, ComboOption[]>>({});
+  const [itemRefs, setItemRefs] = useState<Record<string, ComboOption[]>>({});
   const loading = useRef(new Set<string>());
   const load = (company: string, refresh = false) => {
     const key = `${company}`;
@@ -88,15 +93,11 @@ function useMasters() {
       .then((l) => setLedgerLists((m) => ({ ...m, [company]: l })))
       .catch(() => {});
     fetchStockItems(company, refresh)
-      .then((l) =>
-        setItems((m) => ({
-          ...m,
-          [company]: filterByRoles(l.items, [ROLE.shares, ROLE.etf], l.activeRoles).map((x) => ({
-            value: x.name,
-            label: x.name,
-          })),
-        }))
-      )
+      .then((l) => {
+        const shown = filterByRoles(l.items, [ROLE.shares, ROLE.etf], l.activeRoles);
+        setItems((m) => ({ ...m, [company]: shown.map((x) => ({ value: x.name, label: x.name })) }));
+        setItemRefs((m) => ({ ...m, [company]: shown.map((x) => ({ value: x.guid, label: x.name })) }));
+      })
       .catch(() => {});
   };
   /** A company's ledger options for a picker drawing on `roles`. */
@@ -105,7 +106,7 @@ function useMasters() {
     if (!l) return [];
     return filterByRoles(l.ledgers, roles, l.activeRoles).map((x) => ({ value: x.guid, label: x.name, hint: x.parent }));
   };
-  return { ledgers, items, load };
+  return { ledgers, items, itemRefs, load };
 }
 
 /**
@@ -128,7 +129,7 @@ export function CorporateActionsView({ onOpenPush }: { onOpenPush?: () => void }
   const listRef = useRef<HTMLDivElement>(null);
   const masters = useMasters();
   /** "Create stock item" from a picker: the seed + what to do with the result. */
-  const [creating, setCreating] = useState<{ seed: StockItemSeed; apply: (name: string) => void } | null>(null);
+  const [creating, setCreating] = useState<{ seed: StockItemSeed; apply: (item: TallyMasterRef) => void } | null>(null);
   const createItem: CreateItem = (company, typed, apply) =>
     setCreating({ seed: { company, typed: typed || null }, apply });
 
@@ -271,7 +272,7 @@ export function CorporateActionsView({ onOpenPush }: { onOpenPush?: () => void }
                     {a.holdings.length > 0 && (
                       <span class="muted ca-item-sub">
                         {a.holdings.length} holding{a.holdings.length === 1 ? "" : "s"} ·{" "}
-                        {[...new Set(a.holdings.map((h) => h.company))].join(", ")}
+                        {[...new Set(a.holdings.map((h) => h.company))].map(companyName).join(", ")}
                       </span>
                     )}
                   </button>
@@ -335,8 +336,8 @@ export function CorporateActionsView({ onOpenPush }: { onOpenPush?: () => void }
           setCreating(null);
           if (!c) return;
           masters.load(c.seed.company, true);
-          c.apply(item.name);
-          setNote(`Created “${item.name}” in ${c.seed.company}.`);
+          c.apply(item);
+          setNote(`Created “${item.name}” in ${companyName(c.seed.company)}.`);
         }}
       />
     </section>
@@ -346,7 +347,7 @@ export function CorporateActionsView({ onOpenPush }: { onOpenPush?: () => void }
 type Masters = ReturnType<typeof useMasters>;
 
 /** Open the create-stock-item form for a company; `apply` receives the name. */
-type CreateItem = (company: string, typed: string, apply: (name: string) => void) => void;
+type CreateItem = (company: string, typed: string, apply: (item: TallyMasterRef) => void) => void;
 
 function ActionDetail({
   action: a,
@@ -473,7 +474,7 @@ function ActionDetail({
               createLabel={firstCompany ? "Create stock item" : undefined}
               onCreate={
                 firstCompany
-                  ? (typed) => createItem(firstCompany, typed, (name) => save({ newStockItem: name }))
+                  ? (typed) => createItem(firstCompany, typed, (item) => save({ newStockItem: item.name }))
                   : undefined
               }
             />
@@ -568,9 +569,9 @@ function ActionDetail({
 }
 
 /** Make sure the current value shows even if the master list hasn't loaded it. */
-function withValue(options: ComboOption[], value: string | null): ComboOption[] {
+function withValue(options: ComboOption[], value: string | null, label?: string | null): ComboOption[] {
   if (!value || options.some((o) => o.value === value)) return options;
-  return [{ value, label: value }, ...options];
+  return [{ value, label: label ?? value }, ...options];
 }
 
 function HoldingRow({
@@ -601,7 +602,7 @@ function HoldingRow({
   return (
     <tr class={h.missing.length ? "ca-row-missing" : ""}>
       <td>
-        {h.company}
+        {companyName(h.company)}
         <div class="muted small">{h.godown}</div>
       </td>
       <td>
@@ -699,14 +700,25 @@ function HoldingRow({
           <div class="ca-inline">
             <span>New stock item here</span>
             <Combobox
-              options={withValue(masters.items[h.company] ?? [], h.inputs.newStockItem)}
-              value={h.inputs.newStockItem ?? ""}
+              options={withValue(
+                masters.itemRefs[h.company] ?? [],
+                h.inputs.newStockItemGuid ?? null,
+                h.inputs.newStockItem
+              )}
+              value={h.inputs.newStockItemGuid ?? ""}
               disabled={lock}
               placeholder={a.inputs.newStockItem ?? "same as above"}
               onRefresh={() => masters.load(h.company, true)}
-              onChange={(v) => save({ newStockItem: v || null })}
+              onChange={(v) =>
+                save({
+                  newStockItemGuid: v || null,
+                  newStockItem: v ? masters.itemRefs[h.company]?.find((o) => o.value === v)?.label ?? null : null,
+                })
+              }
               createLabel="Create stock item"
-              onCreate={(typed) => createItem(h.company, typed, (name) => save({ newStockItem: name }))}
+              onCreate={(typed) =>
+                createItem(h.company, typed, (item) => save({ newStockItemGuid: item.guid, newStockItem: item.name }))
+              }
             />
           </div>
         )}
@@ -840,7 +852,7 @@ function MappingTab() {
     setBusy(true);
     setError(null);
     try {
-      setRows(await setCaStockTickers(m.company, m.stockItem, nse, bse));
+      setRows(await setCaStockTickers(m.company, m.stockItemGuid, nse, bse));
     } catch (e) {
       setError(String(e));
     } finally {
@@ -915,7 +927,7 @@ function MappingTab() {
           </thead>
           <tbody>
             {rows.map((m) => (
-              <tr key={`${m.company}|${m.stockItem}`}>
+              <tr key={`${m.company}|${m.stockItemGuid}`}>
                 <td>
                   <span
                     class={
@@ -925,7 +937,7 @@ function MappingTab() {
                     {MAPPING_LABEL[m.status]}
                   </span>
                 </td>
-                <td>{m.company}</td>
+                <td>{companyName(m.company)}</td>
                 <td>{m.stockItem}</td>
                 <td class="mono">{m.nse ?? "—"}</td>
                 <td class="mono">{m.bse ?? "—"}</td>

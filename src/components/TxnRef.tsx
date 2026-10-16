@@ -2,6 +2,7 @@
 // account (+ masked tail) · amount + direction · date. The underlying id is
 // used only to open the full entry — the statement it came from is irrelevant.
 import type { EntryRef } from "../lib/types";
+import { companyName } from "../lib/companies";
 
 const MONTHS = [
   "Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -38,7 +39,7 @@ export function TxnRef({ r, onOpen }: { r: EntryRef; onOpen?: (id: number) => vo
       <button
         class="txn-ref link-btn"
         tabIndex={-1}
-        title={`${r.company} — open transaction`}
+        title={`${companyName(r.company)} — open transaction`}
         onClick={() => onOpen(r.id)}
       >
         {text}
@@ -46,7 +47,7 @@ export function TxnRef({ r, onOpen }: { r: EntryRef; onOpen?: (id: number) => vo
     );
   }
   return (
-    <span class="txn-ref" title={r.company}>
+    <span class="txn-ref" title={companyName(r.company)}>
       {text}
     </span>
   );

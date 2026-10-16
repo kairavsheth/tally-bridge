@@ -6,6 +6,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { entryDetail } from "../../lib/ipc";
 import type { EntryDetail, LedgerEntryRow } from "../../lib/types";
+import { companyName } from "../../lib/companies";
 
 function fmtPaise(p: number | null | undefined): string {
   if (p == null) return "—";
@@ -145,7 +146,7 @@ export function RowDetail({
         <div class="row-detail-linked">
           <h4 class="detail-h linked-h">
             {entry.entryType === "contra" ? "Merged transaction" : "Linked transaction"} ·{" "}
-            {partner.company}
+            {companyName(partner.company)}
           </h4>
           <EntryFacts entry={partner} detail={partnerDetail} />
         </div>

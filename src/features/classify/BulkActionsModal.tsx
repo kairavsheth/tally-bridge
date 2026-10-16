@@ -27,6 +27,7 @@ import {
 import { externalLedgers, isOpenEditable, isTyped, linkLabel, linksForCompany, otherCompany } from "./transactionType";
 import { MentionInput } from "./MentionInput";
 import { loadTemplates, normalizeSegments, removeTemplate, saveTemplate, templateLabel, type SavedTemplate } from "./narrationTemplates";
+import { companyName } from "../../lib/companies";
 
 /** Which bulk actions are valid for the whole selection. */
 interface Caps {
@@ -267,7 +268,7 @@ export function BulkActionsModal({
             {typeChange === "crosspost" && company && (
               <div class="bulk-xpost">
                 <Combobox
-                  options={myLinks.map((l) => ({ value: String(l.id), label: linkLabel(l, company), hint: otherCompany(l, company) }))}
+                  options={myLinks.map((l) => ({ value: String(l.id), label: linkLabel(l, company), hint: companyName(otherCompany(l, company)) }))}
                   value={linkId}
                   onChange={setLinkId}
                   placeholder="Linked pair…"

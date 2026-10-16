@@ -226,6 +226,7 @@ mod tests {
             exchange: None,
             order_no: None,
             trade_ref: None,
+            stock_item_guid: None,
             stock_item: "ASIANPAINT".into(),
             dedupe_key: String::new(),
         }

@@ -439,6 +439,7 @@ fn from_ai(ai: AiFile) -> Result<ParsedTradeFile> {
                 TradeLine {
                     id: 0,
                     isin: opt(&t.isin).map(|s| s.to_uppercase().replace(' ', "")),
+                    stock_item_guid: None,
                     stock_item: symbol.clone(),
                     symbol,
                     security_name: opt(&t.security_name),

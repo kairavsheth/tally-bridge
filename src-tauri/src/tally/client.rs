@@ -1,5 +1,6 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::models::{TallyCompany, TallyLedger, TallyMasterRef};
@@ -17,10 +18,24 @@ fn is_unreachable(err: &Error) -> bool {
 pub struct TallyClient {
     http: reqwest::Client,
     endpoint: RwLock<String>,
+    /// The last company list seen (GUID → name), for read-path resolution and
+    /// friendly errors. Writes always re-fetch.
+    companies: RwLock<CompanyMemo>,
+}
+
+#[derive(Default)]
+struct CompanyMemo {
+    fetched: Option<Instant>,
+    names: HashMap<String, String>,
+    /// GUIDs loaded in Tally as of `fetched`.
+    loaded: HashSet<String>,
 }
 
 impl TallyClient {
     pub const DEFAULT_ENDPOINT: &'static str = "http://localhost:9000";
+
+    /// How long a fetched company list resolves GUIDs for *reads*.
+    const READ_RESOLVE_TTL: Duration = Duration::from_secs(20);
 
     /// Settings keys holding the configurable Tally host and port.
     pub const HOST_SETTING_KEY: &'static str = "tally.host";
@@ -58,6 +73,7 @@ impl TallyClient {
                 .build()
                 .expect("reqwest client"),
             endpoint: RwLock::new(endpoint.to_string()),
+            companies: RwLock::new(CompanyMemo::default()),
         }
     }
 
@@ -117,111 +133,309 @@ impl TallyClient {
             .is_ok()
     }
 
+    // --- company resolution -------------------------------------------------
+
+    /// The companies loaded in Tally (GUID + current name).
     pub async fn fetch_companies(&self) -> Result<Vec<TallyCompany>> {
         let response = self.post_xml(super::xml::companies_request()).await?;
-        super::xml::parse_companies(&response)
+        let companies = super::xml::parse_companies(&response)?;
+        self.remember_companies(&companies);
+        Ok(companies)
     }
 
-    /// All ledgers for a company (caller filters to bank groups as needed).
-    pub async fn fetch_ledgers(&self, company: &str) -> Result<Vec<TallyLedger>> {
+    fn remember_companies(&self, companies: &[TallyCompany]) {
+        let mut memo = self.companies.write().unwrap();
+        memo.fetched = Some(Instant::now());
+        for c in companies {
+            memo.names.insert(c.guid.clone(), c.name.clone());
+        }
+        memo.loaded = companies.iter().map(|c| c.guid.clone()).collect();
+    }
+
+    /// Seed the friendly-name memo from the DB cache (names of companies not
+    /// currently loaded), so errors can name them. Never used for writes.
+    pub fn seed_company_names(&self, companies: &[TallyCompany]) {
+        let mut memo = self.companies.write().unwrap();
+        for c in companies {
+            memo.names.entry(c.guid.clone()).or_insert_with(|| c.name.clone());
+        }
+    }
+
+    /// Resolve a company GUID to its **current** name, fetched live from Tally
+    /// (the name is what `SVCURRENTCOMPANY` needs). Used before every write so
+    /// a renamed company is still addressed correctly.
+    pub async fn resolve_company(&self, guid: &str) -> Result<LiveCompany> {
+        let companies = self.fetch_companies().await?;
+        match companies.into_iter().find(|c| c.guid == guid) {
+            Some(c) => Ok(LiveCompany { guid: c.guid, name: c.name }),
+            None => Err(self.company_not_loaded(guid)),
+        }
+    }
+
+    /// Resolve a company GUID for a *read*: reuses a company list fetched in
+    /// the last few seconds (a burst of reads shouldn't re-list companies every
+    /// time), else fetches it live.
+    async fn company_name_for_read(&self, guid: &str) -> Result<String> {
+        {
+            let memo = self.companies.read().unwrap();
+            let fresh = memo.fetched.is_some_and(|t| t.elapsed() < Self::READ_RESOLVE_TTL);
+            if fresh && memo.loaded.contains(guid) {
+                if let Some(name) = memo.names.get(guid) {
+                    return Ok(name.clone());
+                }
+            }
+        }
+        Ok(self.resolve_company(guid).await?.name)
+    }
+
+    fn company_not_loaded(&self, guid: &str) -> Error {
+        let known = self.companies.read().unwrap().names.get(guid).cloned();
+        Error::Tally(match known {
+            Some(name) => format!("company \"{name}\" is not open in Tally — open it and retry"),
+            None => format!("company {guid} is not open in Tally — open it and retry"),
+        })
+    }
+
+    /// Live snapshot of a company's current master names keyed by GUID, fetched
+    /// right before a write so every name in the request is current.
+    pub async fn live_masters(&self, company_guid: &str, want: MasterSet) -> Result<LiveMasters> {
+        let company = self.resolve_company(company_guid).await?;
+        let ledger_list = if want.ledgers {
+            self.fetch_ledgers_named(&company.name).await?
+        } else {
+            Vec::new()
+        };
+        let stock_item_list = if want.stock_items {
+            self.fetch_masters_named(&company.name, MasterKind::StockItem).await?
+        } else {
+            Vec::new()
+        };
+        let godown_list = if want.godowns {
+            self.fetch_masters_named(&company.name, MasterKind::Godown).await?
+        } else {
+            Vec::new()
+        };
+        Ok(LiveMasters::from_lists(company, ledger_list, stock_item_list, godown_list))
+    }
+
+    // --- reads ----------------------------------------------------------------
+
+    async fn fetch_ledgers_named(&self, company: &str) -> Result<Vec<TallyLedger>> {
         let response = self.post_xml(super::xml::ledgers_request(company)).await?;
         super::xml::parse_ledgers(&response)
     }
 
+    async fn fetch_masters_named(&self, company: &str, kind: MasterKind) -> Result<Vec<TallyMasterRef>> {
+        let (request, tag) = match kind {
+            MasterKind::StockItem => (super::xml::stock_items_request(company), "STOCKITEM"),
+            MasterKind::Godown => (super::xml::godowns_request(company), "GODOWN"),
+            MasterKind::StockGroup => (super::xml::stock_groups_request(company), "STOCKGROUP"),
+            MasterKind::AccountGroup => (super::xml::account_groups_request(company), "GROUP"),
+        };
+        let response = self.post_xml(request).await?;
+        super::xml::parse_masters(&response, tag)
+    }
+
+    /// All ledgers for a company (caller filters to bank groups as needed).
+    pub async fn fetch_ledgers(&self, company_guid: &str) -> Result<Vec<TallyLedger>> {
+        let company = self.company_name_for_read(company_guid).await?;
+        self.fetch_ledgers_named(&company).await
+    }
+
     /// Stock items of a company (trade import: per-trade stock item picker).
-    pub async fn fetch_stock_items(&self, company: &str) -> Result<Vec<TallyMasterRef>> {
-        let response = self.post_xml(super::xml::stock_items_request(company)).await?;
-        super::xml::parse_masters(&response, "STOCKITEM")
+    pub async fn fetch_stock_items(&self, company_guid: &str) -> Result<Vec<TallyMasterRef>> {
+        let company = self.company_name_for_read(company_guid).await?;
+        self.fetch_masters_named(&company, MasterKind::StockItem).await
     }
 
     /// Godowns of a company — they represent the brokers/demat accounts the
     /// holdings sit in (trade import: per-group godown picker).
-    pub async fn fetch_godowns(&self, company: &str) -> Result<Vec<TallyMasterRef>> {
-        let response = self.post_xml(super::xml::godowns_request(company)).await?;
-        super::xml::parse_masters(&response, "GODOWN")
+    pub async fn fetch_godowns(&self, company_guid: &str) -> Result<Vec<TallyMasterRef>> {
+        let company = self.company_name_for_read(company_guid).await?;
+        self.fetch_masters_named(&company, MasterKind::Godown).await
     }
 
     /// Batch-wise closing stock of every stock item, company-wide, as of
-    /// `as_of` (trade push: FIFO source + the Stock Summary baseline). Always
-    /// fetched live — never cached.
-    pub async fn fetch_stock_holdings(
+    /// `as_of` (trade push: FIFO source + the Stock Summary baseline; corporate
+    /// actions: the holding at an ex-date), for a company resolved live. Always
+    /// fetched live — never cached. Stock items and godowns come back under
+    /// their *current* Tally names (match them via the same [`LiveMasters`]).
+    pub async fn fetch_stock_holdings_live(
+        &self,
+        company: &LiveCompany,
+        as_of: chrono::NaiveDate,
+    ) -> Result<Vec<crate::models::StockBatchBalance>> {
+        self.fetch_stock_holdings_named(&company.name, as_of).await
+    }
+
+    async fn fetch_stock_holdings_named(
         &self,
         company: &str,
         as_of: chrono::NaiveDate,
     ) -> Result<Vec<crate::models::StockBatchBalance>> {
-        let response =
-            self.post_xml(super::xml::stock_holdings_request(company, as_of)).await?;
+        let response = self.post_xml(super::xml::stock_holdings_request(company, as_of)).await?;
         super::xml::parse_stock_holdings(&response)
     }
 
     /// Every stock item of a company with its NSE/BSE ticker fields (the Tally
     /// Bridge TDL's `TBNSE`/`TBBSE`). Always fetched live.
-    pub async fn fetch_stock_tickers(&self, company: &str) -> Result<Vec<super::xml::StockTickers>> {
-        let response = self.post_xml(super::xml::stock_tickers_request(company)).await?;
+    pub async fn fetch_stock_tickers(&self, company_guid: &str) -> Result<Vec<super::xml::StockTickers>> {
+        let company = self.company_name_for_read(company_guid).await?;
+        let response = self.post_xml(super::xml::stock_tickers_request(&company)).await?;
         super::xml::parse_stock_tickers(&response)
     }
 
     /// Stock groups of a company (the new-stock-item group picker).
-    pub async fn fetch_stock_groups(&self, company: &str) -> Result<Vec<TallyMasterRef>> {
-        let response = self.post_xml(super::xml::stock_groups_request(company)).await?;
-        super::xml::parse_masters(&response, "STOCKGROUP")
+    pub async fn fetch_stock_groups(&self, company_guid: &str) -> Result<Vec<TallyMasterRef>> {
+        let company = self.company_name_for_read(company_guid).await?;
+        self.fetch_masters_named(&company, MasterKind::StockGroup).await
     }
 
     /// Account groups of a company with their parents (group roles cover
     /// subgroups through this tree).
-    pub async fn fetch_account_groups(&self, company: &str) -> Result<Vec<TallyMasterRef>> {
-        let response = self.post_xml(super::xml::account_groups_request(company)).await?;
-        super::xml::parse_masters(&response, "GROUP")
+    pub async fn fetch_account_groups(&self, company_guid: &str) -> Result<Vec<TallyMasterRef>> {
+        let company = self.company_name_for_read(company_guid).await?;
+        self.fetch_masters_named(&company, MasterKind::AccountGroup).await
     }
 
-    /// Create a stock item (the user's investment-item shape + tickers).
-    pub async fn create_stock_item(&self, company: &str, name: &str, group: &str, nse: &str, bse: &str) -> Result<()> {
-        let envelope = super::xml::create_stock_item_envelope(company, name, group, nse, bse);
+    // --- writes (names always resolved live) --------------------------------
+
+    /// Create a stock item (the user's investment-item shape + tickers). The
+    /// company is resolved live; `group` is a stock-group name the user just
+    /// picked from a live list, and `name` is the new item's own name.
+    pub async fn create_stock_item(&self, company_guid: &str, name: &str, group: &str, nse: &str, bse: &str) -> Result<()> {
+        let company = self.resolve_company(company_guid).await?;
+        let envelope = super::xml::create_stock_item_envelope(&company.name, name, group, nse, bse);
         let response = self.post_xml(envelope).await?;
         super::xml::parse_import_response(&response)
     }
 
-    /// Write a stock item's NSE/BSE ticker fields (blank clears one).
-    pub async fn set_stock_tickers(&self, company: &str, stock_item: &str, nse: &str, bse: &str) -> Result<()> {
-        let envelope = super::xml::alter_stock_tickers_envelope(company, stock_item, nse, bse);
+    /// Write a stock item's NSE/BSE ticker fields (blank clears one). The
+    /// company and stock item names are re-fetched live by GUID first.
+    pub async fn set_stock_tickers(&self, company_guid: &str, stock_item_guid: &str, nse: &str, bse: &str) -> Result<()> {
+        let live = self.live_masters(company_guid, MasterSet::STOCK_ITEMS).await?;
+        let stock_item = live.stock_item(stock_item_guid)?;
+        let envelope = super::xml::alter_stock_tickers_envelope(&live.company.name, stock_item, nse, bse);
         let response = self.post_xml(envelope).await?;
         super::xml::parse_import_response(&response)
     }
 
-    /// Post one voucher `<TALLYMESSAGE>` to a company and return the **raw**
-    /// response body, so the caller can both log it and parse it for errors.
-    /// One voucher per envelope keeps per-entry acknowledgment isolated.
-    pub async fn push_voucher(&self, company: &str, tally_message: &str) -> Result<String> {
-        let envelope = super::xml::import_vouchers_envelope(company, tally_message);
+    /// Post one voucher `<TALLYMESSAGE>` to a live-resolved company and return
+    /// the **raw** response body, so the caller can both log it and parse it
+    /// for errors. The message must have been rendered with names from a
+    /// [`LiveMasters`] snapshot. One voucher per envelope keeps per-entry
+    /// acknowledgment isolated.
+    pub async fn push_voucher(&self, company: &LiveCompany, tally_message: &str) -> Result<String> {
+        let envelope = super::xml::import_vouchers_envelope(&company.name, tally_message);
         self.post_xml(envelope).await
     }
 
-    /// Push LINKEDCOMPANY/LINKEDLEDGER onto a single ledger (set them, or
-    /// pass empty strings to clear/unlink). `company` is the ledger's own
-    /// company — the request runs with that company set current.
+    /// Set (or, with `None`, clear) a ledger's LINKEDCOMPANY/LINKEDLEDGER UDFs
+    /// to the linked company's and ledger's **GUIDs** (rename-proof). The
+    /// ledger's own company and current name are re-fetched live first.
     pub async fn alter_ledger_link(
         &self,
-        company: &str,
-        ledger_name: &str,
+        company_guid: &str,
         ledger_guid: &str,
-        linked_company: &str,
-        linked_ledger: &str,
+        linked: Option<(&str, &str)>,
     ) -> Result<()> {
+        let live = self.live_masters(company_guid, MasterSet::LEDGERS).await?;
+        let ledger_name = live.ledger(ledger_guid)?;
+        let (linked_company_guid, linked_ledger_guid) = linked.unwrap_or(("", ""));
         let envelope = super::xml::alter_ledger_link_envelope(
-            company,
+            &live.company.name,
             ledger_name,
             ledger_guid,
-            linked_company,
-            linked_ledger,
+            linked_company_guid,
+            linked_ledger_guid,
         );
         let response = self.post_xml(envelope).await?;
         super::xml::parse_import_response(&response)
     }
 }
 
+#[derive(Clone, Copy)]
+enum MasterKind {
+    StockItem,
+    Godown,
+    StockGroup,
+    AccountGroup,
+}
+
+/// Which master lists [`TallyClient::live_masters`] fetches.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MasterSet {
+    pub ledgers: bool,
+    pub stock_items: bool,
+    pub godowns: bool,
+}
+
+impl MasterSet {
+    pub const LEDGERS: MasterSet = MasterSet { ledgers: true, stock_items: false, godowns: false };
+    pub const STOCK_ITEMS: MasterSet = MasterSet { ledgers: false, stock_items: true, godowns: false };
+    pub const ALL: MasterSet = MasterSet { ledgers: true, stock_items: true, godowns: true };
+}
+
+/// A company as Tally names it right now.
+#[derive(Debug, Clone, Default)]
+pub struct LiveCompany {
+    pub guid: String,
+    pub name: String,
+}
+
+/// Current names of a company's masters, fetched live — the only source of
+/// names for anything written to Tally.
+#[derive(Debug, Clone, Default)]
+pub struct LiveMasters {
+    pub company: LiveCompany,
+    pub ledger_list: Vec<TallyLedger>,
+    pub stock_item_list: Vec<TallyMasterRef>,
+    pub godown_list: Vec<TallyMasterRef>,
+    ledgers: HashMap<String, String>,
+    stock_items: HashMap<String, String>,
+    godowns: HashMap<String, String>,
+}
+
+impl LiveMasters {
+    /// Build from already-fetched lists.
+    pub fn from_lists(
+        company: LiveCompany,
+        ledger_list: Vec<TallyLedger>,
+        stock_item_list: Vec<TallyMasterRef>,
+        godown_list: Vec<TallyMasterRef>,
+    ) -> Self {
+        let ledgers = ledger_list.iter().map(|l| (l.guid.clone(), l.name.clone())).collect();
+        let stock_items = stock_item_list.iter().map(|m| (m.guid.clone(), m.name.clone())).collect();
+        let godowns = godown_list.iter().map(|m| (m.guid.clone(), m.name.clone())).collect();
+        LiveMasters { company, ledger_list, stock_item_list, godown_list, ledgers, stock_items, godowns }
+    }
+
+    fn missing(&self, what: &str, guid: &str) -> Error {
+        Error::Tally(format!(
+            "a {what} ({guid}) no longer exists in \"{}\" in Tally — it was deleted or re-created; reassign it",
+            self.company.name
+        ))
+    }
+
+    /// Current name of a ledger by GUID (error if it is gone from Tally).
+    pub fn ledger(&self, guid: &str) -> Result<&str> {
+        self.ledgers.get(guid).map(String::as_str).ok_or_else(|| self.missing("ledger", guid))
+    }
+
+    /// Current name of a stock item by GUID.
+    pub fn stock_item(&self, guid: &str) -> Result<&str> {
+        self.stock_items.get(guid).map(String::as_str).ok_or_else(|| self.missing("stock item", guid))
+    }
+
+    /// Current name of a godown by GUID.
+    pub fn godown(&self, guid: &str) -> Result<&str> {
+        self.godowns.get(guid).map(String::as_str).ok_or_else(|| self.missing("godown", guid))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::TallyClient;
+    use super::*;
 
     #[test]
     fn build_endpoint_applies_defaults_and_strips_scheme() {
@@ -242,5 +456,20 @@ mod tests {
             TallyClient::build_endpoint("http://desktop/", "9000"),
             "http://desktop:9000"
         );
+    }
+
+    #[test]
+    fn live_masters_resolve_current_names_by_guid() {
+        let live = LiveMasters::from_lists(
+            LiveCompany { guid: "c1".into(), name: "Acme (renamed)".into() },
+            vec![TallyLedger { guid: "c1-1".into(), name: "HDFC Bank (new)".into(), ..Default::default() }],
+            vec![TallyMasterRef { guid: "c1-2".into(), name: "SBI Ltd.".into(), ..Default::default() }],
+            vec![TallyMasterRef { guid: "c1-3".into(), name: "Zerodha".into(), ..Default::default() }],
+        );
+        assert_eq!(live.ledger("c1-1").unwrap(), "HDFC Bank (new)");
+        assert_eq!(live.stock_item("c1-2").unwrap(), "SBI Ltd.");
+        assert_eq!(live.godown("c1-3").unwrap(), "Zerodha");
+        let err = live.ledger("gone").unwrap_err().to_string();
+        assert!(err.contains("Acme (renamed)"), "{err}");
     }
 }

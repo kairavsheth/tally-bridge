@@ -5,6 +5,7 @@
 // still type explicit `field:value` tokens. The backend only ever sees the
 // structured EntryQuery; the string form is purely for the UI.
 import type { EntryFilterContext, EntryQuery, FilterClause } from "../../lib/types";
+import { companyName } from "../../lib/companies";
 
 export type Clause = FilterClause;
 export type QueryItem = Clause | { text: string };
@@ -350,6 +351,7 @@ export function clauseChipLabel(c: Clause): string {
     return `${not}${verb[c.op] ?? c.op} ${humanDate(c.value)}`;
   }
   if (c.field === "addon") return `${not}add-on: ${c.value}`;
+  if (c.field === "company") return `${not}company: ${companyName(c.value)}`;
   const head = c.key ? `${c.field}.${c.key}` : c.field;
   const sym = COMPARATOR_FIELDS.has(c.field) && c.op !== "eq" ? `${OP_TO_SYMBOL[c.op] ?? c.op} ` : "";
   return `${not}${head}: ${sym}${c.value}`;
@@ -449,8 +451,11 @@ export function computeSuggestions(input: string, ctx: EntryFilterContext): Sugg
         }
       }
       // 2) Live values: company / ledger names typed directly.
+      // Companies are filtered by GUID (rename-proof); the name is the label.
       for (const c of ctx.companies) {
-        if (c.toLowerCase().includes(lead)) out.push({ display: `company: ${c}`, apply: `${neg}company:${quoteIfNeeded(c)}`, commit: true });
+        if (c.name.toLowerCase().includes(lead)) {
+          out.push({ display: `company: ${c.name}`, apply: `${neg}company:${quoteIfNeeded(c.guid)}`, commit: true });
+        }
       }
       const seenLedger = new Set<string>();
       for (const l of ctx.ledgers) {
@@ -497,9 +502,14 @@ export function computeSuggestions(input: string, ctx: EntryFilterContext): Sugg
       .map((t) => ({ display: t.label, apply: `${negPrefix}${field}:${t.value}`, commit: true }));
   }
 
+  if (field === "company") {
+    return ctx.companies
+      .filter((c) => c.name.toLowerCase().includes(partial))
+      .slice(0, 30)
+      .map((c) => ({ display: c.name, apply: `${negPrefix}${cleanHead}:${quoteIfNeeded(c.guid)}`, commit: true }));
+  }
   let values: string[] = [];
-  if (field === "company") values = ctx.companies;
-  else if (field === "ledger") values = ctx.ledgers.map((l) => l.name);
+  if (field === "ledger") values = ctx.ledgers.map((l) => l.name);
   else if (field === "addon") values = ctx.addonValues;
   else if (field === "category") values = ctx.expenseValues.category;
   else if (field === "expense" && key)

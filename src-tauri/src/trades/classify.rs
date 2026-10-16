@@ -147,7 +147,8 @@ pub fn slots(g: &TradeGroupRow) -> Vec<SlotSpec> {
             label: "Company".into(),
             required: true,
             query: Query { features: bag.build(), keywords: kw, required: vec![], exact: vec![] },
-            current_id: None,
+            // Stored by GUID; the command layer resolves the display name.
+            current_id: g.company.clone(),
             current_name: g.company.clone(),
         });
     }
@@ -339,8 +340,8 @@ pub fn slots(g: &TradeGroupRow) -> Vec<SlotSpec> {
             label: "Godown (broker / demat)".into(),
             required: true,
             query: Query { features: bag.build(), required: kw.clone(), keywords: kw, exact: vec![] },
-            current_id: None,
-            current_name: g.godown.clone(),
+            current_id: g.godown_guid.clone(),
+            current_name: g.godown_guid.as_ref().and(g.godown.clone()),
         });
     }
 
@@ -364,8 +365,10 @@ pub fn slots(g: &TradeGroupRow) -> Vec<SlotSpec> {
             label: format!("Stock item · {}", t.symbol),
             required: true,
             query: Query { features: bag.build(), keywords: kw, required: vec![], exact },
-            current_id: None,
-            current_name: Some(t.stock_item.clone()).filter(|s| !s.trim().is_empty()),
+            // Assigned only once it has a GUID (the name alone defaults to the
+            // symbol and is just a label).
+            current_id: t.stock_item_guid.clone(),
+            current_name: t.stock_item_guid.as_ref().map(|_| t.stock_item.clone()),
         });
     }
 
@@ -532,6 +535,7 @@ mod tests {
             exchange: None,
             order_no: None,
             trade_ref: None,
+            stock_item_guid: None,
             stock_item: symbol.into(),
             dedupe_key: String::new(),
         }

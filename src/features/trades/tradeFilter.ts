@@ -7,6 +7,7 @@
 // Unlike the Day Book (SQL-backed), trade groups are all loaded client-side, so
 // the filter is applied here by `applyTradeFilter`.
 import type { TradeGroupRow } from "../../lib/types";
+import { companyName } from "../../lib/companies";
 import {
   humanDate,
   isClause,
@@ -29,6 +30,7 @@ export { isClause, dateAnchorEnd, isDateModeInput, parseDateExpression } from ".
 
 /** Distinct values for autocomplete, drawn from the loaded groups. */
 export interface TradeFilterContext {
+  /** Company GUIDs (the filter value; shown by name). */
   companies: string[];
   investors: string[];
   brokers: string[];
@@ -140,6 +142,7 @@ export function tradeChipLabel(c: Clause): string {
     }
     return `${not}on ${humanDate(c.value)}`;
   }
+  if (c.field === "company") return `${not}company: ${companyName(c.value)}`;
   return `${not}${c.field}: ${c.value}`;
 }
 
@@ -178,8 +181,10 @@ export function tradeComputeSuggestions(input: string, ctx: TradeFilterContext):
         ["broker", ctx.brokers],
       ] as const) {
         for (const v of values) {
-          if (v.toLowerCase().includes(lead)) {
-            out.push({ display: `${field}: ${v}`, apply: `${neg}${field}:${quoteIfNeeded(v)}`, commit: true });
+          // A company is matched by name but filtered by its GUID.
+          const label = field === "company" ? companyName(v) : v;
+          if (label.toLowerCase().includes(lead)) {
+            out.push({ display: `${field}: ${label}`, apply: `${neg}${field}:${quoteIfNeeded(v)}`, commit: true });
           }
         }
       }
@@ -210,10 +215,11 @@ export function tradeComputeSuggestions(input: string, ctx: TradeFilterContext):
   else if (field === "investor") values = ctx.investors;
   else if (field === "broker") values = ctx.brokers;
 
+  const label = (v: string) => (field === "company" ? companyName(v) : v);
   return values
-    .filter((v) => v.toLowerCase().includes(partial))
+    .filter((v) => label(v).toLowerCase().includes(partial))
     .slice(0, 30)
-    .map((v) => ({ display: v, apply: `${negPrefix}${field}:${quoteIfNeeded(v)}`, commit: true }));
+    .map((v) => ({ display: label(v), apply: `${negPrefix}${field}:${quoteIfNeeded(v)}`, commit: true }));
 }
 
 /** Distinct company/investor/broker values for autocomplete. */
@@ -264,8 +270,12 @@ function inRange(date: string, start: string, end: string): boolean {
  *  applies the AND-NOT). */
 function matchClause(g: TradeGroupRow, c: Clause, statusOf: StatusResolver): boolean {
   switch (c.field) {
+    // The GUID (suggestions, saved queries), or a typed part of the name.
     case "company":
-      return (g.company ?? "").toLowerCase().includes(c.value.toLowerCase());
+      return (
+        (g.company ?? "") === c.value ||
+        companyName(g.company).toLowerCase().includes(c.value.toLowerCase())
+      );
     case "investor":
       return g.investor.toLowerCase().includes(c.value.toLowerCase());
     case "broker":
@@ -296,7 +306,7 @@ function matchClause(g: TradeGroupRow, c: Clause, statusOf: StatusResolver): boo
 function haystack(g: TradeGroupRow): string {
   return [
     g.investor,
-    g.company ?? "",
+    companyName(g.company),
     g.broker,
     g.contractNo ?? "",
     g.fileName,

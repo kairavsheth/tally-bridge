@@ -2,6 +2,7 @@
 // this module so commands stay discoverable and consistently typed.
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { rememberCompanies } from "./companies";
 import type {
   AuthStatus,
   GroupRolesView,
@@ -47,8 +48,10 @@ import type {
   TradeImportPreview,
   TradeImportProgress,
   TradeImportSaveResult,
+  IntercompanyBalanceReport,
   IntercompanyLink,
   IntercompanyLinkInput,
+  IntercompanyScan,
   LedgerEntryRow,
   LedgerList,
   PushSummary,
@@ -103,8 +106,11 @@ export function removeEnrolledKey(id: string): Promise<AuthStatus> {
 
 // --- Tally masters (cached; GUID-keyed) ------------------------------------
 
-export function fetchCompanies(refresh = false): Promise<CompanyList> {
-  return invoke("fetch_companies", { refresh });
+/** Companies (GUID + current name). Every `company` argument below is a GUID. */
+export async function fetchCompanies(refresh = false): Promise<CompanyList> {
+  const list = await invoke<CompanyList>("fetch_companies", { refresh });
+  rememberCompanies(list.companies);
+  return list;
 }
 
 export function fetchLedgers(
@@ -267,8 +273,10 @@ export function entryDetail(entryId: number): Promise<EntryDetail | null> {
 }
 
 /** Live data context (companies, ledgers, keys, values) for the query bar. */
-export function entryFilterContext(): Promise<EntryFilterContext> {
-  return invoke("entry_filter_context", {});
+export async function entryFilterContext(): Promise<EntryFilterContext> {
+  const ctx = await invoke<EntryFilterContext>("entry_filter_context", {});
+  rememberCompanies(ctx.companies);
+  return ctx;
 }
 
 /** Read a UI setting (saved/recent Day Book queries live here). */
@@ -480,12 +488,19 @@ export function deleteIntercompanyLink(id: number): Promise<void> {
   return invoke("delete_intercompany_link", { id });
 }
 
-/** Scan two companies' ledgers for reciprocal UDFs not yet tracked locally. */
-export function discoverIntercompanyLinks(
-  companyA: string,
-  companyB: string
-): Promise<IntercompanyLink[]> {
-  return invoke("discover_intercompany_links", { companyA, companyB });
+/** Scan every company combination for reciprocal UDFs not yet tracked locally. */
+export function scanIntercompanyLinks(): Promise<IntercompanyScan> {
+  return invoke("scan_intercompany_links");
+}
+
+/** Compare both sides of every link live in Tally; the report is stored. */
+export function checkIntercompanyBalances(): Promise<IntercompanyBalanceReport> {
+  return invoke("check_intercompany_balances");
+}
+
+/** The last stored balance report, if a check has ever run. */
+export function lastIntercompanyBalanceCheck(): Promise<IntercompanyBalanceReport | null> {
+  return invoke("last_intercompany_balance_check");
 }
 
 // --- Push to Tally ---------------------------------------------------------
@@ -661,13 +676,14 @@ export function refetchCaStock(security: string | null, from: string): Promise<v
 }
 
 /** Set a stock item's NSE / BSE tickers (saved to Tally's custom fields). */
+/** Write a stock item's tickers to Tally (company + stock item by GUID). */
 export function setCaStockTickers(
   company: string,
-  stockItem: string,
+  stockItemGuid: string,
   nse: string | null,
   bse: string | null
 ): Promise<CaStockMapping[]> {
-  return invoke("set_ca_stock_tickers", { company, stockItem, nse, bse });
+  return invoke("set_ca_stock_tickers", { company, stockItemGuid, nse, bse });
 }
 
 export function listCorporateActions(): Promise<CaActionRow[]> {

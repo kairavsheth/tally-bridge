@@ -61,10 +61,11 @@ Strict layering in the Rust backend (`src-tauri/src/lib.rs` documents it):
 | `classify/` | Suggestion engine: rules first, then narration history. (history side still a stub.) **PARKED — inert no-op; see *Current status*.** |
 | `rules/` | Pure matching engine (contains/exact/regex), `CompiledRule`, `first_match`. No I/O. **PARKED — inert no-op; see *Current status*.** |
 | `vouchers/` | Classified entry → Tally voucher `<TALLYMESSAGE>` (`render_tally_message`): voucher type from **both ledgers' group roles** via `tally::xml::voucher_type(debit_money, credit_money)` (money=Cash/Bank-not-OD, `group_roles::is_money`: money↔money=Contra, money debit=Receipt, money credit=Payment, else Journal); stable `REMOTEID` for idempotent re-push. Driven by `commands/vouchers` (`push_summary` + chronological, resumable `push_vouchers`). `vouchers/trade.rs` renders a trade group as a Journal voucher (verified template shape; consumed once trade push wires in). |
-| `tally/` | HTTP client + XML envelope builders/parsers. `xml.rs` builds the company/ledger export envelopes and parses GUID, `<BANKDETAILS>` account no, parent group, opening/closing balances, plus the account-/stock-group trees (`account_groups_request`, `stock_groups_request`, `PARENT` on every master). The parsed bank/cash/link flags are only provisional guesses — the cache re-derives them from the user's **group roles**. All Tally XML quirks stay here. **Verified against a live Tally version.** |
+| `tally/` | HTTP client + XML envelope builders/parsers. **Every `TallyClient` method takes a company GUID** and resolves its current name (writes: always live; reads: a ≤20 s memo); writes take names only from a live `LiveMasters` snapshot (`live_masters(company, MasterSet)` → `ledger(guid)` / `stock_item(guid)` / `godown(guid)`, an error if the GUID is gone from Tally) — see *Tally entity identity*. `xml.rs` builds the company/ledger export envelopes and parses GUID, `<BANKDETAILS>` account no, parent group, opening/closing balances, plus the account-/stock-group trees (`account_groups_request`, `stock_groups_request`, `PARENT` on every master). The parsed bank/cash/link flags are only provisional guesses — the cache re-derives them from the user's **group roles**. All Tally XML quirks stay here. **Verified against a live Tally version.** |
+| `intercompany` | **Intercompany linked accounts** (pure): `reciprocal_links` finds Family-Loan / Add-on-Card ledger pairs whose `LINKEDCOMPANY`/`LINKEDLEDGER` UDFs point at each other across **every** company combination; `compare_balances` checks the two closing balances are equal and opposite (Tally sign ⇒ `a + b = 0`), net of the app's unpushed entries (`db::intercompany::pending_net`) → `matched` / `pendingPush` / `mismatch` / `unknown`. See *Intercompany accounts*. |
 | `group_roles` | **Which Tally groups play which role** (pure; replaces the old hard-coded group-name checks). `ROLES`: ledger roles bank / bankOd / cash / familyLoan / addonCard / broker / investment / capital / capitalGains / dividend / tradeExpense, stock roles shares / etf. Config = setting `masters.groupRoles` `{role: [group names]}` (names, not GUIDs — shared across companies). A master plays a role when its parent group **or any ancestor** (`GroupTree.lineage`) is configured; an **unset** role uses its built-in guess (`guess_bank` etc. — banking roles only) or filters nothing. `ledger_flags` → `is_bank`/`is_od`/`is_cash`/`link_group`; `filter_by_roles` (falls back to everything when nothing matches). See *Group roles*. |
 | `auth/` | Key management: master DB key wrapped (XChaCha20-Poly1305) under authenticator-derived KEKs (HKDF-SHA256) in `vault.json`. Authenticators implement `SecretSource` (FIDO2 hmac-secret semantics): `windows_passkey.rs` (native WebAuthn dialog), `fido2.rs` (raw CTAP2/USB-HID, Linux/macOS), `recovery.rs` (one-time recovery code), INSECURE dev secret when `TALLY_BRIDGE_INSECURE_DEV_AUTH=1`. |
-| `db/` | Encrypted connection (`mod.rs`), forward-only migrations (`db/sql/NNNN_*.sql`, **never edit shipped ones**), `cache.rs` (Tally masters cache + TTL), `store.rs` (statement/entry persistence, dedupe, contra merge/fund-transfer link + `transfer_signatures` lookup, `entry_ref` references, soft-delete). |
+| `db/` | Encrypted connection (`mod.rs`), migrations (one flattened baseline `db/sql/0001_schema.sql`; forward-only from the first release — **never edit a shipped one**), `cache.rs` (Tally masters cache + TTL, keyed by GUID; `refresh_display_names` re-labels every stored reference after a fetch), `store.rs` (statement/entry persistence, dedupe, contra merge/fund-transfer link + `transfer_signatures` lookup, `entry_ref` references, soft-delete). |
 | `models.rs` | Serde types crossing IPC, all `#[serde(rename_all = "camelCase")]`. **Must stay in sync with `src/lib/types.ts`.** |
 | `error.rs` | Single `Error` enum; every command returns `Result<T, Error>` (serialized as its display string). |
 
@@ -410,9 +411,8 @@ trades share the note's net charges).
   unchanged) — never `.abs()`, which would silently turn a credit into a cost.
   The voucher renderer's `-c.amount` per charge line then does the right thing
   either way (Tally: negative = debit, positive = credit) with no special
-  casing. `trade_charges.amount` has no non-negative `CHECK` (migration
-  `0013` dropped the one migration `0010` shipped with, which had assumed the
-  same wrong always-positive convention). The tight obligation − charges vs
+  casing. `trade_charges.amount` has no non-negative `CHECK` (an early schema had
+  one, assuming the same wrong always-positive convention). The tight obligation − charges vs
   net check (see *Reconciliation*) is what catches a mis-parsed charge — e.g. a
   charge parsed with the wrong sign, or a scrambled "Settlement Number" row
   misread as a bogus charge (its label-only detection scans the whole row, not
@@ -465,7 +465,7 @@ every DB duplicate has a reason and nothing pushed. `db::trades::save_file`
 soft-deletes the overwritten groups ("Overwritten by re-import of X: reason"),
 releases a reused file hash on the old `trade_imports` row (renamed
 `{hash}~superseded~{id}`, kept for audit), records `override_comment` /
-`ai_corrected` (migration `0023`), refuses any non buy/sell line, stores the
+`ai_corrected`, refuses any non buy/sell line, stores the
 original document (`trade_import_sources`) and assigns nothing. The result
 carries the new `importIds`; the app then **opens Classify Trades filtered to
 them** (`import:<id>` clauses — `tradeFilter`'s hidden `import` field, chip
@@ -532,7 +532,7 @@ per line), and every inventory line carries a `BATCHALLOCATIONS.LIST`. A stable
 STT; overridable in Classify Trades → *Deductible charges · all companies*,
 setting `trades.deductibleDefaults`, applied to every unpushed charge of the
 kind) and a **per-charge toggle** in the Expense ledgers list (sets
-`trade_charges.deductible_by_user`, migration `0022`, so later default changes
+`trade_charges.deductible_by_user`, so later default changes
 skip it) — and each is split across the group's scrips by a per-charge method
 (`trades::charge_split`: brokerage **evenly**, everything else **proportional**
 by trade value, or **custom** per-scrip amounts). On a **buy**, a scrip's
@@ -641,8 +641,7 @@ blocks a group missing the `Shares`/`ETF` ledger it needs — surfaced as the
 group's blocked reason). Both are auto-suggested at import
 (`suggest_shares_ledger` = a "Shares" ledger, `suggest_etf_ledger` = an "ETF"
 ledger) — now assigned by the learner on Classify Trades (or set as routine
-ledgers); migration `0014`
-added `trade_groups.etf_ledger_guid/name`.
+ledgers) into `trade_groups.etf_ledger_guid/name`.
 
 **Batches** (`trades::holdings`): a **buy** creates a new batch
 `"{YYYYMMDD} Pur"`, a **bonus** receipt a `"{YYYYMMDD} Bonus"` batch, and a
@@ -685,7 +684,7 @@ allocation.
 
 `push_trade_vouchers(company)` re-fetches holdings, re-renders, and posts **one
 voucher per envelope** in date order, stamping `trade_groups.tally_voucher_id`
-+ a `trade_voucher_log` row (migration `0012`) immediately after each success
++ a `trade_voucher_log` row immediately after each success
 (durable, resumable) — the pattern of `commands/vouchers.rs`. Corporate-action
 trade vouchers still await their format review.
 
@@ -701,7 +700,7 @@ the security, completed with the user's inputs on **Corporate Actions**
 (Alt+A, `CorporateActionsView`), and booked as ordinary **trade groups**
 (`source_kind = corporateAction`) that Push Trades to Tally pushes with the
 FIFO / Stock Summary machinery. Commands in `commands/corporate_actions.rs`,
-persistence in `db/corporate_actions.rs` (migration `0024`).
+persistence in `db/corporate_actions.rs`.
 
 - **Keys** (BSE-only stocks; `corporate_actions::keys`, setting `corporateActions.apiKeys` = JSON
   array; **Settings → Corporate actions**, `add_ca_api_key`/`remove_ca_api_key`,
@@ -728,7 +727,8 @@ persistence in `db/corporate_actions.rs` (migration `0024`).
   `mismatch` / `notFound`) vs the Tally name (`names::score` ≥ 0.6, else
   `needsConfirmation` until confirmed on **Stock mapping**). A BSE-only security
   with no BharatStock key configured is skipped (`error`). The user can set tickers there
-  (`set_ca_stock_tickers` → Tally + the list) or click a suggestion. Actions
+  (`set_ca_stock_tickers(company, stockItemGuid, …)` → Tally, the item's
+  current name re-fetched by GUID, + the list) or click a suggestion. Actions
   are fetched by the resolved symbol + exchange (cached in `ca_stocks`, with the
   listing's current ISIN for display / ETF routing).
 - **Fetch** (`fetch_corporate_actions`, `ca-fetch-progress` events): (1) Tally,
@@ -778,8 +778,7 @@ persistence in `db/corporate_actions.rs` (migration `0024`).
   **buyback → a `sell` line labelled `BUYBACK`** (`trades::is_buyback_line`;
   FIFO draws the shares out) rendered by `vouchers::trade::build_buyback` as
   the post-1-Oct-2024 tax treatment: **Dr received-in ledger / Cr dividend income
-  ledger** for the consideration (`trade_groups.dividend_ledger_*`, migration
-  `0025`, from the routine *Dividend income ledger*), and the shares **out at
+  ledger** for the consideration (`trade_groups.dividend_ledger_*`, from the routine *Dividend income ledger*), and the shares **out at
   their FIFO cost** (Cr Shares/ETF) against **Dr STCG / LTCG = the cost as a
   capital loss**, per batch by holding period (> 365 days long-term). One
   voucher; no separate CG voucher. Learner kind `buyback` (slots: received-in,
@@ -879,7 +878,7 @@ wired** to it (planned once it proves itself).
   for the chosen and −1 for the rejected. Rewards accumulate per (context,
   master) in one row, clamped to [−3, 5]. Clearing a slot drops its verdict so
   it is re-proposed. Each reviewed slot stores the context + rewards it applied
-  (`learn_assignments.context/rewards`, migration `0021`) so **un-review**
+  (`learn_assignments.context/rewards`,) so **un-review**
   (`unreview_trade_slots`, ↺ per row / "Un-review all") reverses them exactly
   (`db::learn::record_delta`), drops the verdict and re-classifies the slot. A company change clears the group's ledgers/godown and
   re-classifies.
@@ -923,6 +922,34 @@ wired** to it (planned once it proves itself).
   extra context) producing `SlotSpec`-like queries; the engine, store, chips,
   slot rows and layout need no change.
 
+## Intercompany accounts (Settings → Intercompany Accounts)
+
+A link pairs company A's Family-Loan / Add-on-Card ledger for B with B's ledger
+for A (`intercompany_links`; saving writes the `LINKEDCOMPANY`/`LINKEDLEDGER`
+UDFs to both ledgers). Commands in `commands/intercompany.rs`; the frontend
+driver is `src/lib/intercompanyMonitor.ts` (started by `App` on unlock).
+
+- **First-run scan** (`scan_intercompany_links`, no arguments): fetches every
+  company's ledgers live and records each reciprocal UDF pair not yet tracked,
+  across **all** company combinations. Runs automatically on unlock while the
+  setting `intercompany.scannedAt` is absent — written only by a scan that
+  reached Tally for every company, so a partial (offline) scan retries next
+  unlock. Settings → "Scan all companies for links" re-runs it on demand.
+- **Balance check** (`check_intercompany_balances`): re-fetches the linked
+  companies' ledgers live (cached balances + a warning when Tally is down)
+  and compares each pair's closing balances. A gap the app's pending
+  (unpushed) entries would close is `pendingPush`, not a mismatch. The report
+  is stored in `intercompany.lastBalanceCheck` (`last_intercompany_balance_check`)
+  so an alert survives restart.
+- **Monitoring**: checked on unlock, every 15 min (`CHECK_INTERVAL_MS`),
+  after every bank push and link change (`requestIntercompanyCheck`). A
+  mismatch shows a red title-bar badge and an alert strip under the title bar
+  (Review → Settings; Dismiss hides it until the set of mismatches changes).
+  Deliberately **not** a modal — the dialog service shows one dialog at a
+  time and a background alert would clobber the user's open prompt.
+- Balances are Tally's ledger `CLOSINGBALANCE` without a date range — each
+  company's current period end; companies on different periods can differ.
+
 ## Group roles (Settings → Tally groups)
 
 Which Tally groups are banks, overdrafts, cash, family loans, add-on cards,
@@ -960,16 +987,50 @@ own parent groups are offered too, so the picker works regardless).
   use `routine_roles`; Corporate Actions' bonus capital / buyback received-in
   pickers and new-stock-item pickers (shares ∪ etf) too. New stock items
   default to the first configured Shares / ETF group (`stock_item_draft`).
+- **Corporate actions** consider only Shares / ETF stock items once either
+  role is set: the fetch skips the rest (`db::corporate_actions::
+  non_share_items`) and the Stock mapping list hides them (`mappings` joins
+  `tally_stock_items.roles`; an item Tally no longer has still shows).
 
 ## Domain conventions
 
 - **Money is integer paise** (`i64`), never floats. Parsed amount: positive =
   credit (deposit), negative = debit (withdrawal). Convert to decimal strings
   only at the Tally XML boundary.
-- **Ledgers are referenced by Tally GUID everywhere.** Name/parent/balances
-  are cached (`tally_ledgers`) with a TTL (`db::cache::DEFAULT_TTL_SECS`,
-  24h), refreshed on demand, and served stale (with a warning) when Tally is
-  unreachable. Every ledger dropdown has a refresh affordance (Ctrl+R / ↻).
+- **Tally entity identity — everything by GUID; names are re-fetched before
+  any write.** (A company rename once broke every ledger link, so this is a
+  hard rule.)
+  - **Stored**: every `company` column / setting key / IPC `company` argument
+    is the **company GUID** (`TallyCompany.guid`); ledgers, stock items and
+    godowns are stored by `*_guid`. A name stored beside a GUID is a **display
+    label only** — `db::cache::refresh_display_names` rewrites them from the
+    cache after every master fetch — and is never a key, a join or a match
+    target. A slot with no GUID is *unassigned* (the learner never matches a
+    current value by name).
+  - **Written**: Tally's XML API addresses everything by *name*, so every write
+    re-fetches names live by GUID first — `TallyClient::resolve_company` /
+    `live_masters`. Bank push (`push_vouchers`) renders each entry with live
+    ledger names; trade push / preview work on a **name-resolved copy** of each
+    group (`commands::trade_vouchers::resolve_group`), which is also how the
+    live batch holdings name stock items/godowns, so FIFO matching survives
+    renames; a GUID gone from Tally blocks that group/entry with a clear
+    reason. Ticker edits, intercompany UDF writes and stock-item creation
+    resolve the same way. The intercompany UDFs (`LINKEDCOMPANY` /
+    `LINKEDLEDGER`) store the counterpart's **GUIDs**.
+  - **Cache**: masters are cached by GUID (`tally_companies` upserted, never
+    wiped; ledgers/stock items/godowns replaced per company GUID) with a TTL
+    (`db::cache::DEFAULT_TTL_SECS`, 24h), refreshed on demand, and served stale
+    (with a warning) when Tally is unreachable. Every dropdown has a refresh
+    affordance (Ctrl+R / ↻).
+  - **UI**: show a stored company with `companyName(guid)` / `useCompanyNames`
+    (`src/lib/companies.ts`, fed by every company list the backend returns);
+    company pickers are valued by GUID; the Day Book / trade `company:` filters
+    take the GUID (a typed current name also matches).
+  - **By design still by name**: group roles (`masters.groupRoles` — group
+    *names* shared across companies; a renamed group drops its role until
+    re-picked) and a corporate action's action-level *new stock item* (one
+    action spans companies; matched per company at creation, then stored by
+    GUID — a holding can pin its own by GUID).
 - **Double entry in `ledger_entries`** (by GUID): a statement Cr (deposit)
   puts the bank ledger on the **debit** side; a Dr (withdrawal) on the
   **credit** side. `amount` is always positive (direction carried by which
@@ -1049,7 +1110,7 @@ own parent groups are offered too, so the picker works regardless).
   books) — link/unlink are the fund-transfer equivalents of merge/unmerge.
 - **Cross-posting**: `cross_post_status` is `none | posted`;
   `cross_post_partner_id` is the 2-way cross-reference between the paying entry
-  and its generated mirror (migration `0008`). Converting to regular drops the
+  and its generated mirror. Converting to regular drops the
   mirror and reopens the source.
 - **Potential transfers are disabled**: an entry with `contra_status` /
   `fund_transfer_status` = `potential` rejects open-side classification
@@ -1073,166 +1134,143 @@ own parent groups are offered too, so the picker works regardless).
 
 ## Data schema
 
-Forward-only migrations in `db/sql/` (applied by `db/migrations.rs`; never
-edit a shipped file — append a new one). Current shape comes from
-`0004_tally_core.sql` (it rebuilt the draft tables) plus `0001`'s
-`rules` / `classification_history` / `settings`, `0005`'s intercompany
-links, `0006`'s `expense_imports`, `0007`'s `transfer_signatures` (+
-`fund_transfer_*` columns), `0008`'s `cross_post_*` columns, `0009`'s
-`statements.raw_headers` (preserved statement column headers), `0010`'s
-trade-import tables, `0011`'s stock-item/godown caches +
-`trade_groups.godown`, `0012`'s `trade_voucher_log` (trade-voucher push
-audit), `0013`'s `trade_charges.amount` sign fix (dropped the non-negative
-`CHECK` so a charge can be a credit), `0014`'s `trade_groups.etf_ledger_*`
-(the ETF inventory ledger alongside `shares_ledger_*`), `0015`'s
-`trade_groups.capital_ledger_*` (the investor's capital ledger that carries a
-bonus voucher's balancing 1-paise entry), `0016`'s
-`trade_groups.parent_stock_item` + `demerger_cost_bps` (the demerger's parent
-stock and cost-split ratio), `0017`'s `trade_groups.split_ratio_from` +
-`split_ratio_to` (a split's old : new quantity ratio), `0018`'s
-`trade_groups.right_issue_rate` + `suspense_ledger_*` (a rights issue's
-subscription rate and the suspense ledger it credits), and `0019`'s
-`trade_charges.deductible`/`split_method`/`split_custom` (capital-gains
-deductibility + how a charge splits across scrips) plus
-`trade_groups.stcg_ledger_*`/`ltcg_ledger_*` (the short-/long-term
-capital-gains income ledgers a sell group's CG voucher credits), and `0020`'s
-assignment-learner tables (`learn_examples`, `learn_assignments`) plus
-`trade_import_sources` (the original imported document, kept encrypted for the
-review screen) and `trade_edit_log` (audited advanced edits), and `0021`'s
-`learn_assignments.context`/`rewards` (what a reviewed decision taught, for
-exact undo), and `0022`'s `trade_charges.deductible_by_user` (a charge whose
-deductible flag the user set by hand, so per-kind default changes skip it), and
-`0023`'s `trade_imports.override_comment`/`ai_corrected` (the overwrite reason
-of a duplicate import; figures corrected by the Claude Code fallback) plus an
-index on `trade_groups(broker, contract_no)`, and `0024`'s corporate-actions
-tables (`ca_stocks`, `corporate_actions`, `corporate_action_holdings`,
-`ca_stock_items`, `ca_api_usage`), and `0025`'s
-`trade_groups.dividend_ledger_*` (a buyback's dividend income ledger), and
-`0026`'s rebuild of the corporate-actions tables keyed by **security (ticker)**
-instead of ISIN, and `0027`'s group roles: `tally_groups` (each company's
-account/stock group tree) plus `tally_ledgers.is_od`/`is_cash`/`roles` and
-`tally_stock_items.parent`/`roles` (derived by `db::cache::reclassify`).
+One baseline migration, `db/sql/0001_schema.sql` (applied by
+`db/migrations.rs`). The history was flattened on 2026-10-15 while still
+building v0 (all data was test data, wiped). From the first real release on
+migrations are **forward-only — never edit a shipped file, append a new one**.
 
-- **`tally_companies`** `(name PK, guid, fetched_at)` — cached company list.
-- **`tally_ledgers`** `(guid PK, company, name, parent, is_bank,
-  bank_account_no, opening_balance, closing_balance, fetched_at)`,
-  `UNIQUE(company,name)` — cached ledgers. `is_bank` / `is_od` / `is_cash` /
-  `link_group` / `roles` (comma-separated role keys) are **derived** from the
-  group roles by `db::cache::reclassify` (on every upsert, group refresh,
-  settings save and DB open) — never trust the parsed values; `bank_account_no` from `<BANKDETAILS>` (may be masked); balances in
-  paise (Tally's sign — negative = debit/asset).
+**Identity rule (see *Tally entity identity* under Domain conventions):**
+every `company` column holds the **company GUID**; ledgers / stock items /
+godowns are referenced by `*_guid`; a name column beside a GUID is a display
+label refreshed by `db::cache::refresh_display_names` and never a key.
+
+- **`tally_companies`** `(guid PK, name, fetched_at)` — upserted by GUID,
+  never wiped (a company not open in Tally keeps its last known name).
+- **`tally_ledgers`** `(guid PK, company, name, parent, is_bank, is_od,
+  is_cash, link_group, roles, bank_account_no, opening_balance,
+  closing_balance, linked_company_guid, linked_ledger_guid, fetched_at)` —
+  `is_bank` / `is_od` / `is_cash` / `link_group` / `roles` are **derived** from
+  the group roles by `db::cache::reclassify` (on every upsert, group refresh,
+  settings save and DB open) — never trust the parsed values;
+  `bank_account_no` from `<BANKDETAILS>` (may be masked); balances in paise
+  (Tally's sign — negative = debit/asset); `linked_*_guid` are the intercompany
+  UDFs as read from Tally.
 - **`tally_groups`** `(company, kind 'ledger'|'stock', name, parent,
   fetched_at, PK(company, kind, name))` — each company's group tree, refreshed
   with the ledgers / stock items (and from Settings → Tally groups), so a role
-  picked at a group covers its subgroups. Migration `0027`.
-- **`tally_stock_items`** / **`tally_godowns`** `(company, name PK(company,
-  name), guid, fetched_at)` (+ stock items' `parent`, `roles`, migration `0027`) — name-keyed master caches for the trade module's
-  stock-item/godown pickers (voucher XML references both by **name**; the
-  GUID is cache metadata only). Migration `0011`.
+  picked at a group covers its subgroups.
+- **`tally_stock_items`** `(guid PK, company, name, parent, roles, fetched_at)`
+  / **`tally_godowns`** `(guid PK, company, name, fetched_at)` — masters for the
+  trade module's pickers (a master Tally sends without a GUID is skipped).
 - **`statements`** `(id PK, file_name, file_hash UNIQUE, company,
-  bank_ledger_guid, entity, entity_verified, imported_at, from_date,
-  to_date, opening_balance, closing_balance, total_debits, total_credits,
-  debit_count, credit_count, overridden, override_comment, raw_headers)` — one
-  per import. `raw_headers` (migration `0009`) is the JSON array of parsed
-  column headers, zipped with each entry's `metadata.raw` for the expanded row
-  and @mention fields.
+  bank_ledger_guid, entity, entity_verified, imported_at, from_date, to_date,
+  opening_balance, closing_balance, total_debits, total_credits, debit_count,
+  credit_count, overridden, override_comment, raw_headers)` — one per import.
+  `raw_headers` is the JSON array of parsed column headers, zipped with each
+  entry's `metadata.raw` for the expanded row and @mention fields.
 - **`ledger_entries`** `(id PK, statement_id→statements, entry_date,
   debit_ledger_guid, credit_ledger_guid, debit_ledger_name,
   credit_ledger_name, debit_locked, credit_locked, amount≥0, narration,
   running_balance, status, txn_ref, occurrence_index, dedupe_key, deleted,
   deleted_comment, deleted_at, overridden, override_comment, contra_status,
-  contra_partner_id→ledger_entries, fund_transfer_status,
-  fund_transfer_partner_id→ledger_entries,
-  cross_post_status, cross_post_partner_id→ledger_entries, is_mirror,
-  mirror_source_id→ledger_entries, tally_voucher_id, metadata JSON,
-  created_at)` (`cross_post_*` from migration `0008`; a generated mirror is
+  contra_partner_id, fund_transfer_status, fund_transfer_partner_id,
+  cross_post_status, cross_post_partner_id, is_mirror, mirror_source_id,
+  tally_voucher_id, metadata JSON, created_at)` — a generated mirror is
   `is_mirror=1` + `mirror_source_id`/`cross_post_partner_id`, dedupe_key
-  `XPOST|{sourceId}`, hung off a synthetic `'__generated__:{company}'`
-  statement). Indexes on statement, status, contra_status, cross_post_status,
-  dedupe_key, and the partial-unique `idx_entries_dedupe_active`. `metadata` JSON holds `{ raw:
-  [...], statementNarration (preserved original; `narration` itself defaults
-  blank), suggested: [{ledger, ledgerGuid, source, ruleId}], reference,
+  `XPOST|{sourceId}`, hung off a synthetic `'__generated__:{company GUID}'`
+  statement. Indexes on statement, status, contra_status, cross_post_status,
+  dedupe_key, both ledger GUIDs, and the partial-unique
+  `idx_entries_dedupe_active`. `metadata` JSON holds `{ raw: [...],
+  statementNarration (preserved original; `narration` itself defaults blank),
+  suggested: [{ledger, ledgerGuid, source, ruleId}], reference,
   transferDetection: {kind, counterpartGuid, counterpartLedger,
   counterpartCompany, clearedByUser} }`, plus `expense: {category, tags,
-  comment, source, fileHash, fileName, columns:[{key,value}…] (full original
-  expense row)}` once an expense report enriches the entry. The expanded-row
-  detail is fetched on demand via `entry_detail` (raw columns kept off the grid
-  payload).
+  comment, source, fileHash, fileName, columns:[{key,value}…]}` once an expense
+  report enriches the entry. The expanded-row detail is fetched on demand via
+  `entry_detail` (raw columns kept off the grid payload).
 - **`transfer_signatures`** `(id PK, entry_id→ledger_entries, company,
   own_guid, counterpart_guid, counterpart_company, entry_date, amount,
   direction, kind, created_at)` — a potential contra/fund transfer whose
   opposite side is not yet imported leaves one here; a later import matches it
   by `(counterpart_guid = own account, entry_date, amount, inverted
-  direction)`. Removed on match/merge/link/clear/delete (migration `0007`).
+  direction)`. Removed on match/merge/link/clear/delete.
+- **`intercompany_links`** `(id PK, company_a, ledger_a_guid, ledger_a_name,
+  group_kind_a, company_b, ledger_b_guid, ledger_b_name, group_kind_b,
+  synced_to_tally, created_at)` — a Family-Loan / Add-on pair across two
+  companies (each ledger on at most one link).
 - **`expense_imports`** `(id PK, file_name, file_hash UNIQUE, company,
   imported_at, matched_count)` — audit/idempotency guard for applied expense
-  reports (migration `0006`). The enrichment itself lives on the affected
-  `ledger_entries`; unmatched expense rows are not persisted.
+  reports. The enrichment itself lives on the affected `ledger_entries`;
+  unmatched expense rows are not persisted.
 - **`trade_imports`** `(id PK, file_name, file_hash UNIQUE, broker,
   imported_at, group_count, override_comment, ai_corrected)` — one per
-  imported contract-note file (migration `0010`; `0023` added the overwrite
-  reason + AI-corrected flag). Re-importing an identical file whose groups are
-  all deleted/overwritten renames the old row's hash `{hash}~superseded~{id}`.
+  imported contract-note file (or corporate-action run). Re-importing an
+  identical file whose groups are all deleted/overwritten renames the old
+  row's hash `{hash}~superseded~{id}`. **`trade_import_sources`** keeps the
+  original document (encrypted) for the review screen.
 - **`trade_groups`** `(id PK, import_id→trade_imports, broker, investor,
-  demat, trade_date, contract_no, source_kind, company, broker_ledger_guid,
-  broker_ledger_name, shares_ledger_guid, shares_ledger_name, etf_ledger_guid,
-  etf_ledger_name, capital_ledger_guid, capital_ledger_name, parent_stock_item,
-  demerger_cost_bps, split_ratio_from, split_ratio_to, right_issue_rate,
-  suspense_ledger_guid, suspense_ledger_name, stcg_ledger_guid, stcg_ledger_name,
-  ltcg_ledger_guid, ltcg_ledger_name, godown, net_obligation,
+  demat, trade_date, contract_no, source_kind, company, {broker, shares, etf,
+  capital, suspense, stcg, ltcg, dividend}_ledger_{guid,name}, godown_guid,
+  godown, parent_stock_item_guid, parent_stock_item, demerger_cost_bps,
+  split_ratio_from, split_ratio_to, right_issue_rate, net_obligation,
   narration, tally_voucher_id, deleted, deleted_comment, created_at)` — one
-  voucher-to-be per group; the two
-  inventory ledgers (`shares_*` equity, `etf_*` mutual-fund units, migration
-  `0014`) are chosen per trade line by ISIN, `capital_*` (migration `0015`) is
-  the investor's capital ledger that carries a bonus voucher's balancing 1-paise
-  entry, and `parent_stock_item` + `demerger_cost_bps` (migration `0016`) are the
-  demerger's review inputs (the parent stock whose lots are split, and the cost %
-  in basis points moving to the demerged company), `split_ratio_from/to`
-  (migration `0017`) are a split's old : new quantity ratio, and
-  `right_issue_rate` (1e-4 rupees) + `suspense_ledger_*` (migration `0018`) are a
-  rights issue's subscription rate and the suspense ledger it credits, and
-  `stcg_ledger_*`/`ltcg_ledger_*` (migration `0019`) are the short-/long-term
-  capital-gains income ledgers a sell group's separate CG voucher credits.
-  Soft-deleted when
-  superseded by a conflicting re-import or deleted on review (comment required).
+  voucher-to-be per group. `shares_*` / `etf_*` are the inventory ledgers
+  chosen per trade line by ISIN; `capital_*` is the investor's capital ledger
+  (bonus balancing pair) or, on a sell, the ledger to capitalise deductible
+  expenses; `parent_stock_item_*` + `demerger_cost_bps` are a demerger's /
+  merger's old stock and cost split; `split_ratio_*` a split's / merger's old
+  : new ratio; `right_issue_rate` (1e-4 rupees) + `suspense_*` a rights issue's
+  price and paid-from ledger; `stcg_*`/`ltcg_*` the CG voucher's income
+  ledgers; `dividend_*` a buyback's dividend income ledger. Soft-deleted when
+  superseded by a conflicting re-import or deleted on review (comment
+  required). **`trade_edit_log`** audits advanced edits (before/after JSON).
 - **`trade_lines`** `(id PK, group_id→trade_groups, isin, symbol,
   security_name, action, corporate_action, quantity≥0, rate, amount≥0,
-  exchange, order_no, trade_ref, stock_item, dedupe_key)` — `rate` is 1e-4
-  rupees (4-dp WAP); `dedupe_key` = broker|demat|share|date|investor is the
-  trade-level idempotency identity (indexed, deliberately not unique — lots
-  repeat within a file).
+  exchange, order_no, trade_ref, stock_item_guid, stock_item, dedupe_key)` —
+  `rate` is 1e-4 rupees (4-dp WAP); `stock_item_guid` is the assignment (NULL =
+  unassigned; `stock_item` defaults to the symbol as a label); `dedupe_key` =
+  broker|demat|share|date|investor is the trade-level idempotency identity
+  (indexed, deliberately not unique — lots repeat within a file).
 - **`trade_charges`** `(id PK, group_id→trade_groups, kind, name, amount,
-  ledger_guid, ledger_name, deductible, split_method, split_custom)` — one row
-  per levy, each booked to its own expense ledger. `amount` is signed (positive
-  = cost, negative = a credit, e.g. a rounding reversal) — migration `0013`
-  dropped the original non-negative `CHECK`. `deductible` (1/0, default STT-off)
-  marks a charge deductible from capital gains; `split_method`
-  (`evenly`/`proportional`/`custom`, brokerage defaults to `evenly` else
-  `proportional`) + `split_custom` (JSON `{lineId: paise}`) say how the charge
-  is attributed across the group's scrips (migration `0019`).
+  ledger_guid, ledger_name, deductible, deductible_by_user, split_method,
+  split_custom)` — one row per levy, each booked to its own expense ledger.
+  `amount` is signed (positive = cost, negative = a credit, e.g. a rounding
+  reversal; no non-negative `CHECK`). `deductible` (1/0, default STT-off) marks
+  a charge deductible from capital gains (`deductible_by_user` = set by hand,
+  so per-kind default changes skip it); `split_method`
+  (`evenly`/`proportional`/`custom`) + `split_custom` (JSON `{lineId: paise}`)
+  say how the charge is attributed across the group's scrips.
 - **`voucher_log`** `(id PK, entry_id→ledger_entries, request_xml,
-  response_xml, ok, created_at)`.
-- **`trade_voucher_log`** `(id PK, group_id→trade_groups, request_xml,
-  response_xml, ok, created_at)` — trade-voucher push audit (migration `0012`);
-  the trade analogue of `voucher_log`. Batch/holding data is never stored (FIFO
-  is recomputed live from Tally).
-- **`rules`** `(id PK, pattern, match_kind, ledger_name, ledger_guid,
-  voucher_type, enabled, auto_apply, created_at)` — classification rules.
-- **`classification_history`** `(narration_key, ledger_name, use_count, …)` —
-  for the history suggestion source (not yet wired).
+  response_xml, ok, created_at)` / **`trade_voucher_log`** `(…, group_id→
+  trade_groups, …)` — push audits. Batch/holding data is never stored (FIFO is
+  recomputed live from Tally).
+- **`learn_examples`** `(domain, field, company, feature_key, features,
+  label_id, label_name, weight, last_outcome, uses, …)` / **`learn_assignments`**
+  `(domain, entity_id, slot, field, label_id, label_name, state, confidence,
+  suggestions, reason, context, rewards, …)` — the assignment learner; labels
+  are master GUIDs, `company` the company GUID.
+- **`rules`** `(id PK, pattern, match_kind, ledger_guid, ledger_name,
+  voucher_type, enabled, auto_apply, created_at)` /
+  **`classification_history`** `(narration_key, ledger_guid, ledger_name,
+  use_count, …)` — parked.
 - **`ca_stocks`** `(security PK, exchange, symbol, company_name, isin,
   resolved_at, confirmed, last_ex_date, refetch_from, last_fetched_at,
-  last_error)` — per-security API identity + fetch cursor.
+  last_error)` — per-security API identity + fetch cursor (`company_name` is
+  the *listed* company's name per the API, not a Tally company).
   **`corporate_actions`** `(id PK, security, isin, symbol, company_name,
   action_type, kind, subject, ex_date, record_date, ratio_from, ratio_to,
   face_value, raw, inputs JSON, ignored, ignore_comment, fetched_at,
   UNIQUE(security, action_type, ex_date, subject))`.
-  **`corporate_action_holdings`** `(id PK, action_id, company, stock_item,
-  godown, eligible_qty, warning, participated, inputs JSON,
-  group_id→trade_groups)`. **`ca_stock_items`** `(company, stock_item PK, nse,
-  bse, security, status, detail, suggestions JSON)` — the held-stock mapping
-  list. **`ca_api_usage`** `(key_id, day PK, count, exhausted)`.
-- **`settings`** `(key PK, value)`; **`schema_migrations`** `(version, …)`.
+  **`corporate_action_holdings`** `(id PK, action_id, company,
+  stock_item_guid, stock_item, godown_guid, godown, eligible_qty, warning,
+  participated, inputs JSON, group_id→trade_groups, UNIQUE(action_id, company,
+  stock_item_guid, godown_guid))`. **`ca_stock_items`** `(company,
+  stock_item_guid PK, stock_item, nse, bse, security, status, detail,
+  suggestions JSON)` — the held-stock mapping list. **`ca_api_usage`**
+  `(key_id, day PK, count, exhausted)`.
+- **`settings`** `(key PK, value)` — JSON settings keyed by company use the
+  company GUID (e.g. `trades.routineLedgers`); **`schema_migrations`**
+  `(version, …)`.
 
 ## Design goals to preserve
 

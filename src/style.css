@@ -7,6 +7,13 @@
   --accent-2: #d6a200;
   --line: #d9d6c3;
   --bar: #134e4a;
+  --field-border: #cfccb8;
+  --field-border-hover: #b9b59c;
+  --field-bg: #fff;
+  --field-bg-hover: #f4f3ea;
+  --field-disabled: #f1f0e8;
+  --focus-ring: 0 0 0 2px rgba(14, 124, 123, 0.18);
+  accent-color: var(--accent);
   font-family: ui-sans-serif, system-ui, "Segoe UI", sans-serif;
   font-size: 14px;
   color: var(--ink);
@@ -19,6 +26,111 @@
 
 body {
   margin: 0;
+}
+
+/* --- Themed base for native controls ---
+   Wrapped in :where() (zero specificity) so every class rule below still
+   wins; this only replaces the browser defaults on otherwise-unstyled
+   buttons, inputs, selects and textareas. No `display` is set, so the
+   `hidden` attribute keeps working. */
+
+:where(button) {
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.3;
+  padding: 5px 12px;
+  border: 1px solid var(--field-border);
+  border-radius: 6px;
+  background: var(--field-bg);
+  color: var(--ink);
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+
+:where(button):hover:not(:disabled) {
+  background: var(--field-bg-hover);
+  border-color: var(--field-border-hover);
+}
+
+:where(button):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+:where(button):disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+:where(
+    input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"],
+      [type="color"], [type="button"], [type="submit"], [type="reset"]),
+    select,
+    textarea
+  ) {
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.3;
+  padding: 5px 9px;
+  border: 1px solid var(--field-border);
+  border-radius: 6px;
+  background: var(--field-bg);
+  color: var(--ink);
+  min-width: 0;
+}
+
+:where(select) {
+  cursor: pointer;
+}
+
+:where(textarea) {
+  resize: vertical;
+}
+
+:where(input, select, textarea):hover:not(:disabled, :focus) {
+  border-color: var(--field-border-hover);
+}
+
+:where(input, select, textarea):focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+
+:where(input, select, textarea):disabled {
+  background: var(--field-disabled);
+  color: #7a7766;
+  cursor: default;
+}
+
+:where(input[type="checkbox"], input[type="radio"]) {
+  margin: 0 4px 0 0;
+  vertical-align: middle;
+  cursor: pointer;
+}
+
+:where(input[type="checkbox"], input[type="radio"]):focus {
+  box-shadow: none;
+}
+
+:where(input[type="checkbox"], input[type="radio"]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+::placeholder {
+  color: #9a9681;
+}
+
+/* Compact controls inside table cells keep grid rows tight. */
+:where(td, th) :where(button) {
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
+:where(td, th)
+  :where(input:not([type="checkbox"], [type="radio"]), select, textarea) {
+  padding: 3px 6px;
 }
 
 /* --- Tally-style application shell --- */
@@ -63,6 +175,58 @@ body {
 
 .title-lock:hover {
   background: var(--navy-2);
+}
+
+.title-alert {
+  margin-left: auto;
+  background: #b00020;
+  border: 1px solid #ff8a80;
+  color: #fff;
+  border-radius: 4px;
+  padding: 3px 10px;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.title-alert + .title-lock {
+  margin-left: 0;
+}
+
+/* App-wide alert strip under the title bar (intercompany balance mismatch). */
+.app-alert {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 14px;
+  background: #fdecea;
+  border-bottom: 1px solid #f3b6b0;
+  color: #b00020;
+  font-size: 13px;
+}
+
+.app-alert > span {
+  flex: 1;
+}
+
+.app-alert.info {
+  background: #e8f1fb;
+  border-bottom-color: #b6cdea;
+  color: #1d3f6e;
+}
+
+.ic-status-mismatch {
+  color: #b00020;
+  font-weight: 600;
+}
+
+.ic-status-pendingPush,
+.ic-status-unknown {
+  color: #8a5a00;
+}
+
+.ic-status-matched {
+  color: #1b7a3a;
 }
 
 .tally-body {
@@ -583,7 +747,7 @@ body {
 .file-btn {
   font: inherit;
   padding: 7px 10px;
-  border: 1px solid #ccc;
+  border: 1px solid var(--field-border);
   border-radius: 6px;
   background: #fff;
   text-align: left;
@@ -736,7 +900,7 @@ button.primary:disabled {
   font: inherit;
   width: 100%;
   padding: 7px 10px;
-  border: 1px solid #ccc;
+  border: 1px solid var(--field-border);
   border-radius: 6px;
   background: #fff;
 }
@@ -823,7 +987,7 @@ button.primary:disabled {
 button.ghost {
   font: inherit;
   padding: 4px 8px;
-  border: 1px solid #ccc;
+  border: 1px solid var(--field-border);
   border-radius: 6px;
   background: #fff;
   cursor: pointer;
@@ -880,7 +1044,7 @@ button.ghost {
 .override-box input[type="text"] {
   font: inherit;
   padding: 6px 8px;
-  border: 1px solid #ccc;
+  border: 1px solid var(--field-border);
   border-radius: 6px;
 }
 
@@ -949,7 +1113,7 @@ button.txn-ref {
   font: inherit;
   font-size: 13px;
   padding: 3px 6px;
-  border: 1px solid #ccc;
+  border: 1px solid var(--field-border);
   border-radius: 4px;
 }
 
@@ -1327,7 +1491,7 @@ button.txn-ref {
   font: inherit;
   width: 100%;
   padding: 7px 10px;
-  border: 1px solid #ccc;
+  border: 1px solid var(--field-border);
   border-radius: 6px;
 }
 
@@ -1432,6 +1596,7 @@ button.txn-ref {
 }
 
 .query-input {
+  box-shadow: none;
   width: 100%;
   border: none;
   outline: none;
@@ -2056,6 +2221,8 @@ button.txn-ref {
   padding: 0 2px;
 }
 .mention-input {
+  box-shadow: none;
+  background: transparent;
   flex: 1;
   min-width: 80px;
   border: none;
@@ -3488,7 +3655,7 @@ button.primary.danger-bg {
   width: 28px;
   height: 28px;
   padding: 0;
-  border: 1px solid #ccc;
+  border: 1px solid var(--field-border);
   border-radius: 5px;
   background: #fff;
   color: #555;
@@ -3595,7 +3762,7 @@ button.primary.danger-bg {
 .narration-field input {
   font: inherit;
   padding: 5px 8px;
-  border: 1px solid #ccc;
+  border: 1px solid var(--field-border);
   border-radius: 5px;
   min-width: 0;
 }

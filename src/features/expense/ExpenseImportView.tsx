@@ -90,7 +90,7 @@ export function ExpenseImportView() {
     try {
       const r = await fetchCompanies(refresh);
       setCompanies(r.companies);
-      if (company && !r.companies.some((c) => c.name === company)) setCompany("");
+      if (company && !r.companies.some((c) => c.guid === company)) setCompany("");
       setCompanyNote(r.warning ?? (r.stale ? "cached (stale)" : null));
     } catch (e) {
       setError(String(e));
@@ -287,7 +287,7 @@ export function ExpenseImportView() {
   };
 
   const fileName = filePath ? filePath.split(/[\\/]/).pop() : null;
-  const companyOptions = companies.map((c) => ({ value: c.name, label: c.name }));
+  const companyOptions = companies.map((c) => ({ value: c.guid, label: c.name }));
   const ledgerOptions = ledgers.map((l) => ({ value: l.guid, label: l.name, hint: l.parent ?? undefined }));
   const bankOptions = bankLedgers.map((l) => ({
     value: l.guid,

@@ -62,8 +62,10 @@ pub struct CaActionInputs {
     /// in basis points (13.51 % = 1351).
     pub cost_bps: Option<i64>,
     /// Demerger / merger: the Tally stock item the new shares book to (the
-    /// demerged company / the merged-into company). Name-keyed, like every
-    /// stock item in vouchers; a holding may override it per company.
+    /// demerged company / the merged-into company). One action spans
+    /// companies, so this is a **name** default, matched against each
+    /// company's stock items when the vouchers are created (they then store the
+    /// item's GUID); a holding may pin its own item by GUID instead.
     pub new_stock_item: Option<String>,
     /// Rights: the subscription price paid; buyback: the buyback price. 1e-4
     /// rupees, like every trade rate. A holding may override it.
@@ -85,7 +87,8 @@ pub struct CaHoldingInputs {
     pub ledger_guid: Option<String>,
     pub ledger_name: Option<String>,
     /// Demerger / merger: overrides the action's new stock item for this
-    /// company (stock item names can differ between companies).
+    /// company — by GUID (stock items are per company); the name is a label.
+    pub new_stock_item_guid: Option<String>,
     pub new_stock_item: Option<String>,
 }
 
