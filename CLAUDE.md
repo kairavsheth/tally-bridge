@@ -1719,3 +1719,12 @@ into the bank side is **pending implementation**:
   matched rows;
 - classification of newly imported statement entries (import itself still
   leaves the open side NULL — `save_import` assigns nothing).
+
+**Design (agreed 2026-10-17, not yet built):** `docs/daybook-classifier.md` —
+a new **Classify Bank** screen (Alt+B; Classify Trades UI + flow, Day Book
+functionality, gradually replacing the Day Book), everything learned (no
+standard ledgers), type-change chips, learned narration templates, and a push
+gate requiring every entry to be fully reviewed. Import (statement / expense)
+is out of scope. Starting knowledge comes from a seed file extracted from a
+live Tally by a CLI agent following `docs/daybook-seed.md` (never committed —
+`*daybook-seed*.json` is git-ignored).
