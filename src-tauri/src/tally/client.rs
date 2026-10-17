@@ -310,7 +310,7 @@ impl TallyClient {
         let mut rows = Vec::new();
         for chunk in items.chunks(200) {
             let response =
-                self.post_xml(super::xml::stock_holdings_request(&live.company.name, chunk, as_of)).await?;
+                self.post_xml(super::xml::stock_holdings_request(&live.company.name, chunk, as_of)?).await?;
             rows.extend(super::xml::parse_stock_holdings(&response)?);
         }
         Ok(rows)

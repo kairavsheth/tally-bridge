@@ -28,6 +28,23 @@ pub fn escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// A master name as a **TDL string literal**, XML-escaped, for elements Tally
+/// evaluates as a formula (`CHILDOF` is the only one we send). Unquoted, a
+/// name is parsed as a formula — "Yes Bank Ltd." starts with the logical
+/// constant `Yes`, "63 Moons Ltd." with a number, others may hold `-`, `:`,
+/// `$`, `(` … — and Tally pops a modal "Bad formula!" and stops answering.
+/// Quoted, any name is a plain string. A `"` inside the name can't be written
+/// in a TDL literal; it is refused (dropping it would silently match nothing).
+pub fn tdl_string(name: &str) -> Result<String> {
+    if name.contains('"') {
+        return Err(Error::InvalidInput(format!(
+            "Tally master \"{name}\" has a double quote (\") in its name, which can't be sent \
+             in a Tally formula — rename it in Tally (e.g. use ' instead)"
+        )));
+    }
+    Ok(format!("\"{}\"", escape(name)))
+}
+
 /// Envelope requesting the list of companies currently open in Tally.
 pub fn companies_request() -> String {
     r#"<ENVELOPE>
@@ -408,7 +425,7 @@ pub fn alter_stock_tickers_envelope(company: &str, stock_item: &str, nse: &str, 
 /// `GODOWNNAME`. This replaces a `StockItem` + `BatchAllocations.*` request,
 /// which only ever returned the batches typed into the stock item *master* as
 /// opening balances, never batches created by vouchers.
-pub fn stock_holdings_request(company: &str, items: &[String], as_of: chrono::NaiveDate) -> String {
+pub fn stock_holdings_request(company: &str, items: &[String], as_of: chrono::NaiveDate) -> Result<String> {
     let date = as_of.format("%Y%m%d").to_string();
     let methods = "<NATIVEMETHOD>Name</NATIVEMETHOD><NATIVEMETHOD>Parent</NATIVEMETHOD>\
                    <NATIVEMETHOD>MfdOn</NATIVEMETHOD><NATIVEMETHOD>GodownName</NATIVEMETHOD>\
@@ -419,10 +436,10 @@ pub fn stock_holdings_request(company: &str, items: &[String], as_of: chrono::Na
         union.push_str(&format!("<COLLECTION>TBBatch{i}</COLLECTION>"));
         parts.push_str(&format!(
             "<COLLECTION NAME=\"TBBatch{i}\"><TYPE>Batch</TYPE><CHILDOF>{}</CHILDOF>{methods}</COLLECTION>\n",
-            escape(item)
+            tdl_string(item)?
         ));
     }
-    format!(
+    Ok(format!(
         r#"<ENVELOPE>
     <HEADER>
         <VERSION>1</VERSION>
@@ -447,7 +464,7 @@ pub fn stock_holdings_request(company: &str, items: &[String], as_of: chrono::Na
     </BODY>
 </ENVELOPE>"#,
         company = escape(company),
-    )
+    ))
 }
 
 /// Parse the batch-holdings response into typed rows: each `<BATCH>` carries
@@ -1243,13 +1260,43 @@ mod tests {
     fn stock_holdings_request_unions_one_batch_collection_per_item() {
         let xml = stock_holdings_request(
             "Acme & Co",
-            &["SBIN".to_string(), "L&T".to_string()],
+            &["SBIN".to_string(), "L&T".to_string(), "Yes Bank Ltd.".to_string()],
             chrono::NaiveDate::from_ymd_opt(2026, 6, 11).unwrap(),
-        );
+        )
+        .unwrap();
         assert!(xml.contains("<SVCURRENTCOMPANY>Acme &amp; Co</SVCURRENTCOMPANY>"));
         assert!(xml.contains("<SVFROMDATE TYPE=\"Date\">20260611</SVFROMDATE>"));
         assert!(xml.contains("<COLLECTION>TBBatch0</COLLECTION><COLLECTION>TBBatch1</COLLECTION>"));
-        assert!(xml.contains("<TYPE>Batch</TYPE><CHILDOF>L&amp;T</CHILDOF>"));
+        // CHILDOF is a formula: names go in as quoted TDL string literals.
+        assert!(xml.contains("<TYPE>Batch</TYPE><CHILDOF>\"L&amp;T\"</CHILDOF>"));
+        assert!(xml.contains("<CHILDOF>\"Yes Bank Ltd.\"</CHILDOF>"));
+    }
+
+    #[test]
+    fn tdl_string_quotes_names_tally_would_parse_as_formulas() {
+        // Logical constants, numbers, operators, `$$`, `@`, brackets: all a
+        // plain string once quoted.
+        for (name, want) in [
+            ("Yes Bank Ltd.", "\"Yes Bank Ltd.\""),
+            ("No Name", "\"No Name\""),
+            ("On Mobile", "\"On Mobile\""),
+            ("63 Moons Ltd.", "\"63 Moons Ltd.\""),
+            ("3M India", "\"3M India\""),
+            ("Bajaj-Auto", "\"Bajaj-Auto\""),
+            ("A + B : C", "\"A + B : C\""),
+            ("$$Name @x (1)", "\"$$Name @x (1)\""),
+            ("M&M <x>", "\"M&amp;M &lt;x&gt;\""),
+        ] {
+            assert_eq!(tdl_string(name).unwrap(), want, "{name}");
+        }
+        // A double quote can't live inside a TDL literal: refuse, don't mangle.
+        assert!(tdl_string("Say \"Hi\" Ltd").is_err());
+        assert!(stock_holdings_request(
+            "Acme",
+            &["Say \"Hi\" Ltd".to_string()],
+            chrono::NaiveDate::from_ymd_opt(2026, 6, 11).unwrap()
+        )
+        .is_err());
     }
 
     #[test]
