@@ -8,9 +8,8 @@ use tauri::State;
 use crate::error::{Error, Result};
 use crate::ingest::{self, contra};
 use crate::models::{
-    AccountSuggestion, StatementAccountGuess,
-    BalanceCheck, BalanceReeval, ConfirmImportArgs, EntityMatch, ImportPreview, ImportSaveResult,
-    ParsedTransaction, PreviewRow, StatementSummary, TransferCandidate,
+    AccountSuggestion, BalanceCheck, BalanceReeval, ConfirmImportArgs, EntityMatch, ImportPreview,
+    ImportSaveResult, ParsedTransaction, PreviewRow, StatementAccountGuess, TransferCandidate,
 };
 use crate::state::AppState;
 use crate::{csv_import, db};
@@ -508,37 +507,6 @@ pub async fn confirm_import(
         eprintln!("statement-account learning failed: {e}");
     }
     Ok(result)
-}
-
-#[tauri::command]
-pub async fn list_statements(state: State<'_, AppState>) -> Result<Vec<StatementSummary>> {
-    let guard = state.db.lock().unwrap();
-    let Some(conn) = guard.as_ref() else {
-        return Ok(Vec::new());
-    };
-    let mut stmt = conn.prepare(
-        "SELECT s.id, s.file_name, s.company,
-                (SELECT name FROM tally_ledgers WHERE guid = s.bank_ledger_guid),
-                s.imported_at,
-                (SELECT COUNT(*) FROM ledger_entries e WHERE e.statement_id = s.id AND e.deleted = 0),
-                s.from_date, s.to_date
-         FROM statements s
-         WHERE s.file_hash NOT LIKE '__generated__:%' AND s.voided = 0
-         ORDER BY s.id DESC",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok(StatementSummary {
-            id: r.get(0)?,
-            file_name: r.get(1)?,
-            company: r.get(2)?,
-            bank_ledger_name: r.get(3)?,
-            imported_at: r.get(4)?,
-            entry_count: r.get(5)?,
-            from_date: r.get(6)?,
-            to_date: r.get(7)?,
-        })
-    })?;
-    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
 /// What the statement-import opening check compares against. Preferably

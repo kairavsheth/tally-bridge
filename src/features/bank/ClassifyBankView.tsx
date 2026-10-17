@@ -1,5 +1,7 @@
 // Classify Bank (Alt+B) — the bank-entry auto-classification review screen
-// (design: docs/daybook-classifier.md). It will gradually replace the Day Book.
+// (design: docs/daybook-classifier.md). It replaced the Day Book grid: every
+// imported entry is reviewed, edited, converted, deleted / restored (one by
+// one or in bulk) and its statement voided here.
 //
 // The assignment learner (backend `learn/`, adapter `daybook::classify`)
 // proposes, per imported statement entry, the ledgers its type needs (the
@@ -40,10 +42,12 @@ import {
   entryDetail,
   entryFilterContext,
   fetchLedgers,
+  listIntercompanyLinks,
   narrationFieldOptions,
   recordBankDecisions,
   restoreEntry,
   unreviewBankSlots,
+  voidStatement,
 } from "../../lib/ipc";
 import type {
   BankBulkAction,
@@ -55,6 +59,7 @@ import type {
   BankTypeOptions,
   EntryDetail,
   EntryFilterContext,
+  IntercompanyLink,
   LedgerEntryRow,
   NarrationSegment,
   ReviewSlot,
@@ -62,9 +67,9 @@ import type {
   SlotNeighbours,
   StatusCount,
 } from "../../lib/types";
-import { MentionInput } from "../classify/MentionInput";
-import { loadTemplates, normalizeSegments, removeTemplate, saveTemplate, templateLabel, type SavedTemplate } from "../classify/narrationTemplates";
-import { QueryBar } from "../classify/QueryBar";
+import { MentionInput } from "./MentionInput";
+import { loadTemplates, normalizeSegments, removeTemplate, saveTemplate, templateLabel, type SavedTemplate } from "./narrationTemplates";
+import { QueryBar } from "./QueryBar";
 import {
   implicitDateDefault,
   implicitDateDefaultLabel,
@@ -72,10 +77,10 @@ import {
   itemsToQuery,
   REVIEW_TERMS,
   type QueryItem,
-} from "../classify/filterQuery";
-import { PAGE_SIZE } from "../classify/pagination";
-import { savedQueryStore, type SavedQuery } from "../classify/savedQueries";
-import { companyHue, typeRowClass } from "../classify/transactionType";
+} from "./filterQuery";
+import { PAGE_SIZE } from "./pagination";
+import { savedQueryStore, type SavedQuery } from "./savedQueries";
+import { companyHue, typeRowClass } from "./transactionType";
 
 type Mode = "view" | "edit";
 
@@ -181,7 +186,7 @@ export function ClassifyBankView() {
   // Bulk selection: ticked entries, or every entry the filter matches.
   const [checked, setChecked] = useState<Set<number>>(new Set());
   const [matchAll, setMatchAll] = useState(false);
-  const [bulkModal, setBulkModal] = useState<"ledger" | "narration" | null>(null);
+  const [bulkModal, setBulkModal] = useState<"ledger" | "narration" | "crossPost" | null>(null);
   /** Bumped after every decision, so the source column re-reads its
    *  "similar past decisions". */
   const [learnVersion, setLearnVersion] = useState(0);
@@ -542,6 +547,22 @@ export function ClassifyBankView() {
     else rootRef.current?.focus();
   };
 
+  /** Re-read the ledgers from Tally (the entry's company and, for a
+   *  cross-posting, the mirror's) and refresh the options. */
+  const refreshMasters = async () => {
+    if (!e) return;
+    const companies = new Set([e.company]);
+    if (detail?.partner) companies.add(detail.partner.company);
+    try {
+      for (const c of companies) await fetchLedgers(c, false, true);
+      const d = await bankEntryReview(e.id);
+      setDetail(d);
+      setNotice("Ledgers refreshed from Tally.");
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
   // --- Delete / restore ---------------------------------------------------
 
   const remove = async () => {
@@ -561,7 +582,7 @@ export function ClassifyBankView() {
       await deleteEntry(e.id, reason);
       await load(0);
       if (next != null) setSelected(next);
-      setNotice("Entry deleted (filter review:deleted or the Day Book to restore it).");
+      setNotice("Entry deleted (filter review:deleted to restore it).");
     } catch (err) {
       setError(String(err));
     } finally {
@@ -600,7 +621,7 @@ export function ClassifyBankView() {
     return Array.from(new Set(src.map((r) => r.company)));
   }, [rows, checked, matchAll]);
 
-  const runBulk = async (action: BankBulkAction, what: string): Promise<boolean> => {
+  const runBulk = async (action: BankBulkAction, what: string, danger = false): Promise<boolean> => {
     setError(null);
     let ids: number[];
     try {
@@ -619,6 +640,7 @@ export function ClassifyBankView() {
       title: what,
       message: `${what} on ${ids.length} entr${ids.length === 1 ? "y" : "ies"}? Each value applied is a decision the classifier learns from (undo per entry with Un-review). Entries it doesn't fit are skipped.`,
       confirmLabel: "Apply",
+      danger,
     });
     if (!ok) return false;
     setBusy(true);
@@ -637,6 +659,51 @@ export function ClassifyBankView() {
     } catch (err) {
       setError(String(err));
       return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const bulkDelete = async () => {
+    const reason = await dialogs.prompt({
+      title: "Delete entries",
+      message: "Why are these entries being deleted? (They can be restored — filter review:deleted.)",
+      placeholder: "Reason…",
+      required: true,
+      danger: true,
+      confirmLabel: "Continue",
+    });
+    if (reason === null) return;
+    runBulk({ kind: "delete", reason }, "Delete", true);
+  };
+
+  /** Void the open entry's whole statement (wrong account / wrong file). */
+  const voidOpenStatement = async () => {
+    if (!e) return;
+    const reason = await dialogs.prompt({
+      title: "Void whole statement",
+      message:
+        "Every entry of this entry's statement is deleted with the reason (links undone) and the file can be imported again. Refused if anything of it is pushed.",
+      placeholder: "Why is the statement being voided…",
+      required: true,
+      danger: true,
+      confirmLabel: "Continue",
+    });
+    if (reason === null) return;
+    const ok = await dialogs.confirm({
+      title: "Void whole statement",
+      message: "This deletes every entry of the statement. Continue?",
+      confirmLabel: "Void statement",
+      danger: true,
+    });
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const n = await voidStatement(e.statementId, reason);
+      await load(0);
+      setNotice(`Statement voided — ${n} entr${n === 1 ? "y" : "ies"} deleted; the file can be imported again.`);
+    } catch (err) {
+      setError(String(err));
     } finally {
       setBusy(false);
     }
@@ -753,6 +820,10 @@ export function ClassifyBankView() {
           onAccept={() => runBulk({ kind: "acceptAll" }, "Accept all")}
           onLedger={() => setBulkModal("ledger")}
           onNarration={() => setBulkModal("narration")}
+          onCrossPost={() => setBulkModal("crossPost")}
+          onRegular={() => runBulk({ kind: "convertRegular" }, "Convert to regular")}
+          onDelete={bulkDelete}
+          onRestore={() => runBulk({ kind: "restore" }, "Restore")}
         />
       )}
       {rows.length === 0 && (
@@ -823,7 +894,8 @@ export function ClassifyBankView() {
             value={draft[s.slot] ?? ""}
             onChange={(v) => setDraft((d) => ({ ...d, [s.slot]: v }))}
             placeholder="Type to filter…"
-            emptyText="Nothing cached — refresh masters from Tally (Day Book / Settings)"
+            onRefresh={refreshMasters}
+            emptyText="Nothing cached — refresh from Tally (Ctrl+R)"
           />
         )
       ) : undefined;
@@ -924,6 +996,16 @@ export function ClassifyBankView() {
                 <Btn icon="refresh" collapse disabled={busy} onClick={rerun} title="Re-classify the rows not yet reviewed">
                   Re-classify
                 </Btn>
+                <Btn
+                  icon="trash"
+                  variant="danger"
+                  collapse
+                  disabled={busy || e.isMirror}
+                  onClick={voidOpenStatement}
+                  title="Void this entry's whole statement (wrong account / wrong file) — reason required"
+                >
+                  Void statement…
+                </Btn>
                 {item.slots.some((s) => s.state === "reviewed") && (
                   <Btn icon="undo" collapse disabled={busy} onClick={() => unreview(null)} title="Remove every reviewed mark on this entry">
                     Un-review all
@@ -992,7 +1074,14 @@ export function ClassifyBankView() {
           e
             ? {
                 title: "Statement row",
-                content: () => <BankSourcePanel entryId={e.id} version={learnVersion} onOpen={(id) => rows.some((r) => r.id === id) && select(id)} />,
+                content: () => (
+                  <BankSourcePanel
+                    entryId={e.id}
+                    partnerId={detail?.partner?.id ?? null}
+                    version={learnVersion}
+                    onOpen={(id) => rows.some((r) => r.id === id) && select(id)}
+                  />
+                ),
               }
             : null
         }
@@ -1003,6 +1092,15 @@ export function ClassifyBankView() {
           companies={bulkCompanies}
           busy={busy}
           onApply={(ledgerId, name) => runBulk({ kind: "setLedger", ledgerId }, `Set ledger ${name}`)}
+          onClose={() => setBulkModal(null)}
+        />
+      )}
+      {bulkModal === "crossPost" && (
+        <BulkCrossPostModal
+          count={bulkCount}
+          companies={bulkCompanies}
+          busy={busy}
+          onApply={(company, pair, head) => runBulk({ kind: "crossPost", company, pair, head }, `Cross-post to ${companyName(company)}`)}
           onClose={() => setBulkModal(null)}
         />
       )}
@@ -1249,6 +1347,10 @@ function BulkBar(p: {
   onAccept: () => void;
   onLedger: () => void;
   onNarration: () => void;
+  onCrossPost: () => void;
+  onRegular: () => void;
+  onDelete: () => void;
+  onRestore: () => void;
 }) {
   return (
     <div class={`bank-bulk${p.count ? " on" : ""}`}>
@@ -1273,12 +1375,142 @@ function BulkBar(p: {
           <button type="button" class="ghost" disabled={p.busy} onClick={p.onNarration} title="Set an @mention narration template">
             Set narration…
           </button>
+          <select
+            class="change-type"
+            disabled={p.busy}
+            value=""
+            title="Change the type of the selected entries"
+            onChange={(ev) => {
+              const v = (ev.target as HTMLSelectElement).value;
+              (ev.target as HTMLSelectElement).value = "";
+              if (v === "crossPost") p.onCrossPost();
+              else if (v === "regular") p.onRegular();
+              else if (v === "delete") p.onDelete();
+              else if (v === "restore") p.onRestore();
+            }}
+          >
+            <option value="">More…</option>
+            <option value="crossPost">Cross-post…</option>
+            <option value="regular">Convert to regular</option>
+            <option value="delete">Delete…</option>
+            <option value="restore">Restore</option>
+          </select>
           <button type="button" class="template-x" onClick={p.onClear} title="Clear the selection">
             ✕
           </button>
         </>
       )}
     </div>
+  );
+}
+
+/** Bulk "Cross-post": booked under another company through a linked pair,
+ *  with the external head there. The selection's company decides the links;
+ *  entries of another company (or not normal) are skipped. */
+function BulkCrossPostModal(p: {
+  count: number;
+  companies: string[];
+  busy: boolean;
+  onApply: (company: string, pair: string, head: string) => void;
+  onClose: () => void;
+}) {
+  const [source, setSource] = useState(p.companies[0] ?? "");
+  const [links, setLinks] = useState<IntercompanyLink[]>([]);
+  const [target, setTarget] = useState("");
+  const [pair, setPair] = useState("");
+  const [heads, setHeads] = useState<ComboOption[]>([]);
+  const [head, setHead] = useState("");
+  useEffect(() => {
+    listIntercompanyLinks().then(setLinks).catch(() => {});
+  }, []);
+  // Our half of each link touching the source company, with the other side.
+  const mine = links
+    .filter((l) => l.companyA === source || l.companyB === source)
+    .map((l) =>
+      l.companyA === source
+        ? { own: l.ledgerAGuid, ownName: l.ledgerAName, other: l.companyB, otherName: l.ledgerBName }
+        : { own: l.ledgerBGuid, ownName: l.ledgerBName, other: l.companyA, otherName: l.ledgerAName }
+    );
+  const targets = Array.from(new Set(mine.map((m) => m.other)));
+  const pairs = mine.filter((m) => m.other === target);
+  useEffect(() => {
+    setPair(pairs.length === 1 ? pairs[0].own : "");
+    setHead("");
+    if (!target) return setHeads([]);
+    let live = true;
+    fetchLedgers(target, false, false)
+      .then((r) => {
+        if (!live) return;
+        setHeads(r.ledgers.filter((l) => !l.isBank && !l.isCash && l.linkGroup == null).map((l) => ({ value: l.guid, label: l.name })));
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [target, source, links.length]);
+  return (
+    <Modal
+      open
+      title={`Cross-post · ${p.count} selected`}
+      onCancel={p.onClose}
+      footer={
+        <>
+          <button class="ghost" onClick={p.onClose} disabled={p.busy}>
+            Cancel
+          </button>
+          <button class="primary" disabled={p.busy || !target || !pair || !head} onClick={() => p.onApply(target, pair, head)}>
+            {p.busy ? "Applying…" : "Apply"}
+          </button>
+        </>
+      }
+    >
+      <p class="placeholder small">
+        Book the selected normal entries under another company: a mirror entry there, through a linked family-loan / add-on pair, to
+        the head you choose. Entries of another company or type are skipped.
+      </p>
+      {p.companies.length > 1 && (
+        <label class="bulk-field">
+          Entries of
+          <select value={source} onChange={(ev) => setSource((ev.target as HTMLSelectElement).value)}>
+            {p.companies.map((c) => (
+              <option key={c} value={c}>
+                {companyName(c)}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <label class="bulk-field">
+        Cross-post to
+        <select value={target} onChange={(ev) => setTarget((ev.target as HTMLSelectElement).value)}>
+          <option value="">{targets.length ? "— company —" : "no linked companies"}</option>
+          {targets.map((c) => (
+            <option key={c} value={c}>
+              {companyName(c)}
+            </option>
+          ))}
+        </select>
+      </label>
+      {target && (
+        <label class="bulk-field">
+          Linked pair
+          <select value={pair} onChange={(ev) => setPair((ev.target as HTMLSelectElement).value)}>
+            <option value="">— pair —</option>
+            {pairs.map((m) => (
+              <option key={m.own} value={m.own}>
+                {m.ownName} ↔ {m.otherName}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {target && (
+        <label class="bulk-field">
+          Head in {companyName(target)}
+          <Combobox options={heads} value={head} onChange={setHead} placeholder="External ledger…" emptyText="No ledgers cached" />
+        </label>
+      )}
+    </Modal>
   );
 }
 
@@ -1411,8 +1643,30 @@ function BulkNarrationModal(p: {
 
 /** The source column: the original statement row and expense row, and the
  *  similar past decisions behind the suggestions. */
-function BankSourcePanel({ entryId, version, onOpen }: { entryId: number; version: number; onOpen: (id: number) => void }) {
+function BankSourcePanel({
+  entryId,
+  partnerId,
+  version,
+  onOpen,
+}: {
+  entryId: number;
+  partnerId: number | null;
+  version: number;
+  onOpen: (id: number) => void;
+}) {
   const [d, setD] = useState<EntryDetail | null>(null);
+  const [pd, setPd] = useState<EntryDetail | null>(null);
+  useEffect(() => {
+    setPd(null);
+    if (partnerId == null) return;
+    let live = true;
+    entryDetail(partnerId)
+      .then((x) => live && setPd(x))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [partnerId]);
   const [similar, setSimilar] = useState<SlotNeighbours[] | null>(null);
   useEffect(() => {
     let live = true;
@@ -1459,9 +1713,32 @@ function BankSourcePanel({ entryId, version, onOpen }: { entryId: number; versio
           {grid("Statement row", d.statementColumns)}
           {grid("Expense row", d.expenseColumns)}
           {d.reference && <p class="hints">Reference: {d.reference}</p>}
+          {(d.overrideComment || d.deletedComment || d.statementOverridden) && (
+            <div class="detail-block">
+              <h4 class="detail-h">Notes</h4>
+              {d.overrideComment && <p class="hints">Imported with an override: {d.overrideComment}</p>}
+              {d.statementOverridden && (
+                <p class="hints">Statement imported past a balance mismatch{d.statementOverrideComment ? `: ${d.statementOverrideComment}` : ""}</p>
+              )}
+              {d.deletedComment && <p class="hints">Deleted: {d.deletedComment}</p>}
+            </div>
+          )}
+          {pd && (
+            <div class="detail-block">
+              <h4 class="detail-h">
+                Linked entry{" "}
+                <button type="button" class="link-btn" onClick={() => onOpen(pd.id)} title="Open it (if it is in the list)">
+                  open
+                </button>
+              </h4>
+              {pd.statementNarration && <p class="detail-original">{pd.statementNarration}</p>}
+              {grid("Its statement row", pd.statementColumns)}
+              {grid("Its expense row", pd.expenseColumns)}
+            </div>
+          )}
         </>
       ),
-    [d]
+    [d, pd]
   );
   return (
     <div class="bank-source">

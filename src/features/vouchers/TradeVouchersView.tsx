@@ -28,7 +28,7 @@ import type {
 } from "../../lib/types";
 import { useDialogs } from "../../components/dialogs";
 import { Combobox } from "../../components/Combobox";
-import { companyHue } from "../classify/transactionType";
+import { companyHue } from "../bank/transactionType";
 import { companyName } from "../../lib/companies";
 
 type Tab = "summary" | "preview";

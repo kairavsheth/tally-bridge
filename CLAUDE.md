@@ -82,7 +82,7 @@ in `src/components/` (`Combobox`, `Drawer`, `Modal`).
 and for prompts `placeholder`/`initial`/`required`/`multiline`. Esc or a
 backdrop click cancels (`confirm`→false, `prompt`→null). The import save
 flow uses it for the account-check confirmation and the balance-override
-reason prompt; the Day Book grid still uses native dialogs pending rework.
+reason prompt.
 
 ### App shell & keyboard (Tally ERP 9-styled)
 
@@ -94,9 +94,8 @@ bar showing only the current screen name on the right (the old function-key
 button row was removed). Screens and hotkeys: **Alt+S** Import Statement,
 **Alt+E** Import Expense, **Alt+T** Import Trades (the old *Review Trades*
 screen / Alt+W was **removed** — Classify Trades replaced it),
-**Alt+B** Classify Bank (`ClassifyBankView` — the bank auto-classify review
-screen, gradually replacing the Day Book),
-**Alt+D** Day Book (the `ClassifyView`, to be reworked/renamed),
+**Alt+B** Classify Bank (`ClassifyBankView` — the bank entries' review /
+edit screen; it replaced the Day Book, Alt+D, removed),
 **Alt+C** Classify Trades (the auto-classify review screen, `TradeClassifyView`),
 **Alt+A** Corporate Actions (`CorporateActionsView` — fetched corporate actions + their inputs, and the Stock mapping list),
 **Alt+P** Push to Tally (the home/summary + voucher-push screen, `VouchersView`),
@@ -104,12 +103,31 @@ screen, gradually replacing the Day Book),
 `TradeVouchersView`), **Alt+G** Settings, **Alt+L** Lock.
 Switching screens remounts the
 view; each screen autofocuses its first control on mount (ImportView focuses
-the Company picker) — replicate this for new screens.
+the Statement file button) — replicate this for new screens.
 
 ## Import module — end-to-end flow
 
-This is the core of the app. Two IPC commands drive it
+This is the core of the app. Three IPC commands drive it
 (`commands/import.rs`); nothing is persisted until `confirm_import`.
+
+**The screen starts from the file** (Import Statement, Alt+S: Statement file
+· Company · Bank ledger). Picking a file runs `suggest_statement_account(path)`
+(`ingest::account`, pure): every cached bank ledger of **every** company is
+ranked by the file's account / card number against the ledger's
+`<BANKDETAILS>` number (mask-aware, `ingest::entity`), its last four digits
+in the ledger's name ("HDFC CC 1234"), and the learner's memory of earlier
+imports (domain `statementAccount`, field `bankLedger`; features = the
+account's last 4, the column-header layout, the file-name words). A sure
+best (`StatementAccountGuess.sure`) preselects company + ledger; the ranked
+alternatives show as chips, and both pickers stay editable (picking a
+company preselects its best suggestion). The preview re-runs on every change.
+At save, `ConfirmImportArgs.suggested_ledger_guid` (the top suggestion) and
+the chosen ledger teach the learner (`learn_account`: kept = accepted, a
+correction = +1.5 chosen / −1 suggested) — never failing a saved import.
+
+Files: text exports (csv / txt / tsv) and **workbooks** (xls / xlsx / ods —
+`csv_import::read_text` turns the largest sheet into tab-separated lines via
+`trades::sheet`, so the signal-based parser below is unchanged).
 
 ### 1. Parse — `csv_import::parse(text) -> ParsedStatement`
 
@@ -131,14 +149,19 @@ Signal-based, no per-bank templates:
    lines above the table (handles masked + space-grouped numbers).
 4. **Columns** (`columns.rs`): map date / particulars / debit+credit (or a
    single amount + a Cr/Dr indicator) / **reference** (cheque/UTR) / **running
-   balance**, by header synonym then by data shape. A header naming both
+   balance** / **card holder** (card statements' "Primary / Addon Customer
+   Name", `split_card_holder` → the name + the add-on card number printed as
+   "[Card No : 4567XXXXXX5678 ]"), by header synonym then by data shape. A header naming both
    sides ("Debit /Credit") is treated as a Cr/Dr indicator, not an amount
    pair; blank-indicator meaning is inferred when only one side is ever spelled.
 5. **Amounts** (`amount.rs`): `1,23,456.78`, `₹ 500`, `(500.00)`, `118 DR.`
    → signed integer paise. Positive = credit/deposit, negative = debit/withdrawal.
 6. **Balances** (`balances.rs`): summary block (Opening/Closing/Debits/
    Credits/Dr count/Cr count), from a label-row + value-row pair (space- or
-   delimiter-separated).
+   delimiter-separated). A card summary written as a sum ("Opening Bal − Payment
+   / Credit + Purchase / Debits + Finance Charges = Total Dues") drops its
+   operator cells so labels stay aligned; dates may carry a time after a
+   separator ("18/09/2026 / 18:30").
 
 ### 2. Preview — `import_statement(path, company, bank_ledger_guid)`
 
@@ -162,8 +185,8 @@ unlocked):
   is a contra candidate. The preview attaches a single `transfer:
   TransferCandidate` (kind, counterpart account, and the opposite-side
   `partner` as an `EntryRef` if already imported). On save it auto-merges or
-  leaves a signature (see Confirm above); `suggest_contra_partner` re-detects
-  at grid time.
+  leaves a signature (see Confirm above); Classify Bank offers the opposite
+  later (`transfer_candidates`).
 - **Fund transfer** (`ingest::fund_transfer`): the cross-company sibling of
   contra — a row mentioning one of our accounts (same last-4-or-full-number
   signal) in a **different** company (e.g. Company A's bank → Company B's
@@ -264,6 +287,9 @@ statement entries and enriches them. Two IPC commands drive it
 (`commands/expense.rs`); only matched rows are persisted, and only as
 enrichment of existing entries.
 
+**This step only links and enriches** — no narration, no ledger: those are
+decided on Classify Bank, which reads the enrichment as inputs.
+
 ### 1. Preview — `import_expense_report(path, company, overrides?)`
 
 - **Parse**: `csv_import::extract_table` isolates the table; `expense::columns`
@@ -289,17 +315,25 @@ enrichment of existing entries.
   enriched are not candidates. A statement entry is claimed by at most one
   expense row. Row status: `matched | unmatched | unbound | invalid` (missing
   date/amount).
-- **Counterpart**: the user may pick a counterpart ledger per matched row (no
-  suggestion here — classification happens on **Classify Bank**, which uses
-  the enrichment's category / tags / comment as context; this import is to be
-  redone as pure matching + enrichment).
+- **Add-on cards**: an add-on holder's spends are billed on the **parent
+  card's** statement (imported in the primary holder's company). An account
+  bound to an add-on card ledger whose parent card is known
+  (`db::intercompany::parent_card_of`: the link's parent card, else the
+  ledger's cached PARENTCARDLEDGER UDF) matches in the **parent card's
+  ledger** (`ExpenseAccount.matched_in`), and each candidate entry's card
+  holder must agree (`expense::matching::HolderCheck`: the add-on card number
+  printed beside the holder vs the add-on ledger's account number, else the
+  holder's name vs the report company / add-on ledger name —
+  `person_matches`, enough words that a sibling sharing the surname fails).
+  An entry naming someone else is never claimed; one without a holder column
+  matches as "card holder unverified". The matched holder shows per row.
 
 ### 2. Confirm — `confirm_expense_import(args)`
 
-`db::store::apply_expense_enrichment` enriches each matched entry: comment →
-narration (when the user keeps it), chosen counterpart → the open side (via
-`set_counterpart`, skipped if both sides are locked), and
-category/tags/comment stored under `metadata.expense`. The file is recorded in
+`db::store::apply_expense_enrichment` links each matched entry to its expense
+row and enriches it — category / tags / comment / the full row under
+`metadata.expense` — and nothing else (the narration and ledgers stay for
+Classify Bank). The file is recorded in
 `expense_imports` (SHA-256, unique) as an idempotency guard. **Unmatched rows
 are reported but never persisted** (e.g. cash expenses that never hit a bank
 statement); nothing new is created.
@@ -501,7 +535,7 @@ them** (`import:<id>` clauses — `tradeFilter`'s hidden `import` field, chip
 ### 3. Review — Classify Trades
 
 Review happens on **Classify Trades** (Alt+C; see *Auto-classify (assignment
-learner)*). It keeps the **Day Book-style query bar** (`TradeQueryBar` +
+learner)*). It keeps the **Classify Bank-style query bar** (`TradeQueryBar` +
 `tradeFilter.ts` + `tradeSavedQueries.ts` — a trade-group parallel of the Day
 Book's `QueryBar`/`filterQuery`/`savedQueries`, reusing its generic clause type
 and pure date/period helpers): typed chips over the loaded groups, applied
@@ -1109,6 +1143,17 @@ driver is `src/lib/intercompanyMonitor.ts` (started by `App` on unlock).
   time and a background alert would clobber the user's open prompt.
 - Balances are Tally's ledger `CLOSINGBALANCE` without a date range — each
   company's current period end; companies on different periods can differ.
+- **Add-on card parent** (`tdl/LedgerMappingUDFs.tdl` adds the
+  `PARENTCARDLEDGER` UDF beside LINKEDCOMPANY / LINKEDLEDGER): an add-on card
+  link has a second row in Settings — which side holds the add-on card (the
+  **child**) and the **parent card ledger** (a bank / card ledger of the other
+  company). `set_addon_parent_card(link, child_company, parent_card_guid)`
+  stores it on the link (`child_company`, `parent_card_guid/name`) and writes
+  the child ledger's PARENTCARDLEDGER UDF (the other side's is cleared; best
+  effort like the link UDFs). The UDF is read with the ledgers
+  (`tally_ledgers.parent_card_ledger_guid`) and adopted into links on a scan
+  (`db::intercompany::adopt_parent_cards`). Used by the expense import's
+  add-on matching. **Not yet verified against a live Tally.**
 
 ## Group roles (Settings → Tally groups)
 
@@ -1130,7 +1175,7 @@ own parent groups are offered too, so the picker works regardless).
 - **Derived flags**: `db::cache::reclassify` writes each cached ledger's
   `is_bank` (bank ∪ bankOd) / `is_od` / `is_cash` / `link_group` / `roles` and
   each stock item's `roles`; everything downstream (statement import's
-  bank picker + OD negation, Day Book external-ledger picker and `ledger:`
+  bank picker + OD negation, Classify Bank's ledger options and `ledger:`
   grouping, cash contra, intercompany links, expense home accounts, voucher
   type) reads those flags.
 - **Pickers** narrow to a field's roles: lists carry `activeRoles`, items
@@ -1184,7 +1229,7 @@ own parent groups are offered too, so the picker works regardless).
     affordance (Ctrl+R / ↻).
   - **UI**: show a stored company with `companyName(guid)` / `useCompanyNames`
     (`src/lib/companies.ts`, fed by every company list the backend returns);
-    company pickers are valued by GUID; the Day Book / trade `company:` filters
+    company pickers are valued by GUID; the Classify Bank / trade `company:` filters
     take the GUID (a typed current name also matches).
   - **By design still by name**: group roles (`masters.groupRoles` — group
     *names* shared across companies; a renamed group drops its role until
@@ -1195,15 +1240,15 @@ own parent groups are offered too, so the picker works regardless).
   puts the bank ledger on the **debit** side; a Dr (withdrawal) on the
   **credit** side. `amount` is always positive (direction carried by which
   side holds the bank ledger). The open (counterpart) side stays NULL until
-  it is classified (Classify Bank proposes it; the Day Book edits it by hand).
+  it is classified (Classify Bank proposes it, or the user sets it there).
   `status` is `incomplete`
   until both sides set, then `valid`. The open side can also be **cleared back
   to NULL** (`clear_counterpart` / `clearEntryCounterpart`), not only re-edited.
 - **Narration defaults to blank; the original is preserved.** At import the
   editable `narration` is stored as `""`; the parser's particulars are kept
   read-only in `metadata.statementNarration` (and the full row in
-  `metadata.raw` against `statements.raw_headers`). The Day Book shows the
-  original as ghost text / on expand, and free-text search matches **both**
+  `metadata.raw` against `statements.raw_headers`). Classify Bank shows the
+  original in the entry header and the source column, and free-text search matches **both**
   narration and the preserved original. Contra/transfer re-detection also falls
   back to the preserved original.
 - **Bank side is locked** (`debit_locked`/`credit_locked`) — the side
@@ -1234,14 +1279,14 @@ own parent groups are offered too, so the picker works regardless).
     there is no opposite statement to merge, so it is detected at import from
     narration keywords (ATM/WD/WDL/NWD/withdrawal/deposit/cash — `ingest::cash`)
     against the company's cash ledger and tagged `contra_status=potential` (a
-    *potential contra*). A **"Confirm cash"** button in the Day Book counterpart
-    column (`confirm_cash_contra`) shifts it to `contra_status=cash` (a confirmed
-    cash contra). Unlike a bank↔bank contra the **cash side never locks** — it is
-    an ordinary inline dropdown of the company's Cash-in-Hand ledgers, **auto-
-    filled** when there is exactly one and left **blank/incomplete** when there
-    are several. An *undetected* cash transaction can be converted manually
-    (Convert-to-Contra modal → "Cash" → `convert_to_cash_contra`), which skips
-    the potential stage and goes straight to `cash`. "Convert to regular"
+    *potential contra*). Confirming it on Classify Bank (the opposite row's
+    "Confirm" chip, `store::confirm_cash_contra`) shifts it to
+    `contra_status=cash` (a confirmed cash contra). Unlike a bank↔bank contra
+    the **cash side never locks** — it is the entry's cash-ledger row (the
+    company's Cash-in-Hand ledgers), proposed as "the only option" when there
+    is exactly one. An *undetected* cash transaction is converted with Change
+    type → Cash contra (`store::convert_to_cash_contra`), which skips the
+    potential stage and goes straight to `cash`. "Convert to regular"
     (`clear_transfer_tag`) clears the cash side back to a normal incomplete entry.
   - *fund transfer* (intercompany account-to-account) — narration + the
     opposite other-company entry + a **linked Family-Loan/Add-on pair** (an
@@ -1276,8 +1321,8 @@ own parent groups are offered too, so the picker works regardless).
 - **Potential transfers are disabled**: an entry with `contra_status` /
   `fund_transfer_status` = `potential` rejects open-side classification
   (`set_counterpart` guard) until its opposite is linked or it is converted to
-  a normal transaction — surfaced in the Day Book classifier as a dedicated
-  "link opposite / convert to regular" panel.
+  a normal transaction — surfaced on Classify Bank as the entry's "opposite"
+  row (or a type change back to normal).
 - **Transaction references are intrinsic, not statement-relative.** Anything
   that points at another transaction (contra/fund-transfer partner, a
   duplicate's original, the drawer) is shown as an `EntryRef` — account +
@@ -1292,7 +1337,8 @@ own parent groups are offered too, so the picker works regardless).
   *Classify Bank*, where only fully reviewed entries push).
 - Statement imports dedupe whole files on SHA-256 (`statements.file_hash`).
   A wrong import (wrong account / wrong file) is undone with **Void whole
-  statement…** (Day Book ⋮ → `void_statement`, reason required): every entry
+  statement…** (Classify Bank's action bar → `void_statement`, reason + red
+  confirm): every entry
   is soft-deleted with the reason after its links are undone (a merged contra
   unmerged — the other side revives as a potential —, a fund-transfer link
   unlinked, a cross-posting mirror dropped), the statement is marked `voided`
@@ -1317,7 +1363,9 @@ own parent groups are offered too, so the picker works regardless).
 ## Data schema
 
 A baseline migration, `db/sql/0001_schema.sql`, plus `0002_learn_origin.sql`
-(seed vs user learner examples) (applied by `db/migrations.rs`). The history was flattened on 2026-10-15 (and again on
+(seed vs user learner examples) and `0003_addon_parent_card.sql`
+(`tally_ledgers.parent_card_ledger_guid`; `intercompany_links.child_company /
+parent_card_guid / parent_card_name`) (applied by `db/migrations.rs`). The history was flattened on 2026-10-15 (and again on
 2026-10-17, folding in the trade-push tables, then statement voiding and the
 holdings-report sections) while still building v0 (all data was test data,
 wiped). From the first real release on migrations are **forward-only — never
@@ -1371,7 +1419,11 @@ label refreshed by `db::cache::refresh_display_names` and never a key.
   statementNarration (preserved original; `narration` itself defaults blank),
   reference,
   transferDetection: {kind, counterpartGuid, counterpartLedger,
-  counterpartCompany, clearedByUser} }`, plus `expense: {category, tags,
+  counterpartCompany, clearedByUser}, cardHolder, cardHolderCard }` (card
+  statements' primary / add-on holder name and add-on card number —
+  `LedgerEntryRow.card_holder`; the `addon:` filter, the expense import's
+  add-on check and the classifier's holder input read it, older imports fall
+  back to the raw column), plus `expense: {category, tags,
   comment, source, fileHash, fileName, columns:[{key,value}…]}` once an expense
   report enriches the entry. The expanded-row detail is fetched on demand via
   `entry_detail` (raw columns kept off the grid payload).
@@ -1501,85 +1553,17 @@ broker **contract notes** only (`.pdf` via a configured docling converter,
 failures) + duplicate-checked read-only preview → save → Classify Trades
 (filtered to the new imports) → push. Corporate actions, IPO and off-market
 transfers are parked (not imported; groups imported earlier keep their
-rendering). The
-**Day Book** screen (`ClassifyView`) spans **all** statements/companies and is
-filtered by a GitHub-issues-style **query bar** (`query_entries` +
-`entry_filter_context`; see below) rather than a statement dropdown. It is a
-**keyboard-first, full-width grid** whose **columns are** date · company ·
-debit ledger · credit ledger · type · amount · narration · status · ⋮, with
-roving-tabindex rows (↑/↓ move, `Space` select, `Shift+↑/↓` range-select, `a`
-select page, `Enter`/`e` expand, `Del` delete, `Esc` clear/collapse; a hint bar
-lists these). **Row background is colour-coded by transaction type**
-(`typeRowClass`); the **company** cell is a bright **colour-coded chip**
-(`companyHue`). **Deleted** rows are grayed (`row-skip`); rows **pushed to Tally**
-(`tally_voucher_id` set — `isPosted`) are **read-only** (no inputs; "Voucher #…"
-shown) and grayed but **distinct** from deleted (`row-posted`); these are set by
-the **Push to Tally** screen once a voucher is created. **Import override reasons are
-surfaced**: a per-row **`override`** badge (the kept-duplicate / running-balance
-override `overrideComment`, on hover) and a **`balance override`** badge on every
-entry whose statement was force-imported past a severe balance mismatch
-(`statement_overridden` on the row; the reason `statement_override_comment` shown
-on expand in `RowDetail` Details alongside the per-row override / deleted
-comments).
+rendering). Bank entries are reviewed, edited and corrected on **Classify
+Bank** (Alt+B — see *Classify Bank (bank auto-classifier)*), which replaced
+the old **Day Book** grid (`ClassifyView`, removed 2026-10-17 once every one
+of its features had moved): per-entry review and edit, type conversions
+(contra / cash contra / fund transfer / cross-posting / back to regular,
+linking a potential's opposite, confirming a cash contra), delete / restore,
+**Void whole statement…**, bulk actions over ticked or all matching entries,
+and the original statement / expense rows (the linked entry's too) and
+override / deletion reasons in the source column.
 
-**Editing is inline**: narration (commit on blur; blank shows the preserved
-`statementNarration` as ghost) and the **open-side counterpart ledger** are
-edited in the row cells. For a *normal* entry (and a cross-posting mirror's
-external head) the open side is an inline external-ledger `Combobox` with a
-**Clear** × (`setEntryCounterpart`/`clearEntryCounterpart`); a **linked-pair**
-ledger (`ledgerCellRole === "pair"` — a transfer side or **either** cross-posting
-side) is an inline dropdown of the company's intercompany-linked ledgers, and
-choosing one calls `set_transfer_pair` so the pair ledger updates on **both**
-entries.
-**Type conversions have friction** and live in the **⋮ `RowMenu`** (Convert to
-Contra/Transfer/Cross-posting/Regular, Delete, Restore; for a *potential* it's
-Confirm-merge/link / Convert-to-regular). Each opens **`ConversionModal`** which
-confirms **and** collects the link target in the same modal (`OppositePicker`
-for the contra/transfer opposite — incl. the potential merge/link case; the
-intercompany-link **pair** picker chosen at conversion time for
-transfer/cross-posting; the external head for cross-posting). Once linked, the
-pair ledger is **re-edited inline** in the row (see above), not via the menu.
-**Deleted entries can be restored** at row level (⋮ → Restore, `restore_entry`)
-and in bulk (`bulk_restore`).
-
-**Selection and per-row editing are mutually exclusive**: while any rows are
-selected, expansion / inline editing / ⋮ are disabled. Expanding a transfer /
-cross-posting row inserts a **nested linked row** for the counter-entry —
-aligned to the grid columns, directly below the primary row and above the
-metadata — showing its company + Dr/Cr ledgers (`getEntry`, `LedgerCell`). The
-**linked-pair ledger is editable on both entries** (each side's pair is a
-linked-ledger dropdown that re-pairs both via `set_transfer_pair`), so a
-**transfer** exposes **2** editable ledgers (the two pair halves; both banks
-locked) and a **cross-posting** exposes **3** (the source's pair + the mirror's
-pair + the mirror's external head; only the source bank locked) — the same in
-either appearance. To make the mirror's pair editable, the generated mirror is
-stored **fully unlocked** (`ledger_cell_role` / `pair_side_is_debit` tell the
-pair side from the external head by linkable group, not a lock flag). Below it,
-`RowDetail` (read-only) shows the preserved original statement narration, all
-statement/expense columns and details for **both** entries ("saved metadata from
-both entries"). The nested row/partner shows on **expand only**, never grouped at
-the top level — both sides list independently if both match the filter. A
-cross-posting row carries a **source/target** indicator (`is_mirror=0` = occurred
-here, `is_mirror=1` = booked here).
-
-**Select-all** covers the whole filtered set, not just loaded rows
-(`query_entry_ids`); a banner offers "select all N matching". Which bulk actions
-are valid for the **whole** matching set is computed **server-side** as
-`EntryPage.availability` (a `BulkAvailability` SQL aggregate) so all-matching
-filtering is precise without loading rows. The slim **`BulkActionBar`** opens a
-combined **`BulkActionsModal`** where **multiple actions apply together** in one
-pass (set narration · set external ledger · type change [cross-post /
-convert-to-regular] · delete · restore); only sections valid for every selected
-row are shown, and an all-matching apply **confirms with the count**. **Set
-narration** uses an **@mention template builder** (`MentionInput`:
-statement/expense columns + `@Date`/`@Amount` as inline chips →
-`bulk_apply_narration_template`, substituted per row, blank for missing) with
-**⭐ saveable templates** (`narrationTemplates.ts`, persisted in `settings`). A
-**loading indicator** shows while results fetch. Uses the modal service
-(`useDialogs`), not native dialogs. See the four transaction kinds under *Domain
-conventions* for conversion semantics.
-
-### Day Book query filtering
+### Entry query filtering (Classify Bank's list)
 
 `store::query_entries(EntryQuery)` runs a flat, GitHub-style filter over
 `ledger_entries` joined to `statements`, **one page at a time**. An
@@ -1613,7 +1597,8 @@ side, booked to that head" rather than a flat OR. Soft-deleted rows are hidden u
 **no** "show deleted" toggle). `store::entry_filter_context` returns the
 companies, ledgers, keys and distinct expense values that power autocomplete.
 
-Frontend: `features/classify/filterQuery.ts` is the **accountant-facing query
+Frontend (shared pieces under `features/bank/`, also reused by Classify
+Trades' query bar): `filterQuery.ts` is the **accountant-facing query
 language** — a `SMART_TERMS` vocabulary maps bare words to clauses, so typing
 `credit`/`cr`, `contra`, `this financial year`, `deleted`, a company or a
 ledger name (no `field:` prefix) surfaces the right filter in suggestions;
@@ -1632,18 +1617,15 @@ chips + completions + date panel + a **"+ Add filter"** builder button →
 queries** (`savedQueries.ts`): a committed query (its chips) can be ⭐-starred
 (toolbar ☆/★) or is auto-recorded as recent **5s after the filter input loses
 focus**; both persist in the encrypted `settings` table via generic
-`get_setting`/`set_setting` commands (keys
-`daybook.recentQueries`/`daybook.starredQueries`). When the input is empty the
+`get_setting`/`set_setting` commands (`savedQueryStore(prefix)` — Classify
+Bank's keys `classifyBank.recentQueries` / `.starredQueries`). When the input is empty the
 dropdown lists starred + recent (those that *extend* the current chips ranked
 first), so a partial chip combination surfaces the fuller saved query; selecting
 one loads it. Each row shows a right-aligned source icon (★ starred / 🕘
 history) that becomes an ✕ on hover to remove it from both lists
 (`removeSaved`). Pure helpers (`queryKey`, `savedSuggestions`, `savedLabel`) are
-I/O-free. `pagination.ts` holds the **reusable scroll tracker**
-(`PAGE_SIZE`=100, `PREFETCH_ROWS`=50, `shouldFetchMore*`,
-`lastVisibleRowFromScroll`) — pure/UI-agnostic so the upcoming grid rework can
-reuse it; `ClassifyView` prefetches the next 100 once the user scrolls within
-50 rows of the loaded end. **Implicit date default** (`implicitDateDefault`,
+I/O-free. The list pages by `PAGE_SIZE` (100, `pagination.ts`), loading the
+next page as the list scrolls near its end. **Implicit date default** (`implicitDateDefault`,
 applied in `itemsToQuery`, not a visible chip, shown as a "(default)" hint by
 the count): an empty query means **last month**; any other filter with no
 date/period means **this financial year**; an explicit date/period overrides.
@@ -1703,7 +1685,7 @@ Done — voucher generation & push (the **Push to Tally** screen, **Alt+P**):
   holding replaced by the new stock (cost carried), and **buybacks** as dividend
   income with the shares' cost as a capital loss. Other corporate actions (off-market
   transfers / …) still refuse to render.
-- **Manual classification is wired** for all four kinds in the Day Book
+- **Manual classification is wired** for all four kinds on Classify Bank
   (normal/contra/fund-transfer/cross-posting conversions, pair selection,
   bulk actions). The cross-company mirror columns (`is_mirror`/
   `mirror_source_id`) are used by cross-posting; the *expense/import-time*
@@ -1716,9 +1698,9 @@ Done — voucher generation & push (the **Push to Tally** screen, **Alt+P**):
 Design: `docs/daybook-classifier.md`; the old narration rules engine was
 removed in favour of the assignment learner. Screen **Classify Bank** (Alt+B,
 `features/bank/ClassifyBankView.tsx`) — the Classify Trades UI and flow over
-the Day Book's data (`ReviewLayout` list · entry · statement-row source; the
-Day Book `QueryBar` + `review:` terms (`REVIEW_TERMS`, applied by the screen —
-`bank_review_list(query, statuses, exclude)` runs the Day Book query then the
+the imported entries (`ReviewLayout` list · entry · statement-row source; the
+entry `QueryBar` + `review:` terms (`REVIEW_TERMS`, applied by the screen —
+`bank_review_list(query, statuses, exclude)` runs the entry query then the
 status filter; review chips count as a filter for the implicit date window);
 ⭐ / 🕘 under `classifyBank.*Queries`). Commands in
 `commands/bank_classify.rs`; **import is untouched** (statement / expense
@@ -1738,7 +1720,7 @@ import assign nothing — the expense import will become pure matching).
   opposite company, cross-posting a link) and opposite matching.
 - **Inputs** (`db::daybook::context`, design §3): direction, amount band /
   round, date, the parsed narration (channel, counterparty, VPA, IFSC bank,
-  remarks), raw statement columns (add-on holder name), account + kind +
+  remarks), the card holder (`metadata.cardHolder`, else the raw column), account + kind +
   parent, expense category / tags / comment / columns, import-time transfer
   detection (incl. *cleared by user*), recurrence on the account. Features per
   field in `classify::query`.
@@ -1759,8 +1741,7 @@ import assign nothing — the expense import will become pure matching).
 - **Values** the classifier is sure of are **written** into the entry (state
   `auto`, to review — like trades); disagreement with a stored value is a
   `conflict`, never an overwrite. A reviewed value that no longer matches the
-  entry (changed in the Day Book) is back to review (`review_slot`); Day Book
-  edits don't teach the learner.
+  entry (changed elsewhere since) is back to review (`review_slot`).
 - **Narration** = learned **templates** (labels = template ids, the segment
   JSON as name; candidates = templates in history rendered for this entry +
   "keep the statement narration" `stmt` + the expense comment); values are
@@ -1779,19 +1760,27 @@ import assign nothing — the expense import will become pure matching).
   masters cache (unknown → skipped with a reason), examples built through the
   same feature adapter at half a decision's reward (`seed::SEED_REWARD`),
   stored under `origin = seed:<hash>`.
-- **Bulk** (`bulk_bank_review(entry_ids, action)`, `BankBulkAction`
-  acceptAll / setLedger / setNarration): tick entries in the list (checkbox /
-  Space; "select all N matching" → `bank_review_ids`) → **Accept all** (per
-  entry what Shift+Enter takes), **Set ledger…** (counterpart / cash ledger,
-  per company), **Set narration…** (`MentionInput` template incl. the derived
-  `@Counterparty` / `@Month` …, rendered per entry). Every applied value is a
-  decision through the entry panel's own path (`record_decisions`); an entry
-  it doesn't fit is skipped with the reason (`BankBulkResult.skipped`).
+- **Bulk** (`bulk_bank_review(entry_ids, action)`, `BankBulkAction`): tick
+  entries in the list (checkbox / Space; "select all N matching" →
+  `bank_review_ids`) → **Accept all** (per entry what Shift+Enter takes),
+  **Set ledger…** (counterpart / cash ledger, per company), **Set
+  narration…** (`MentionInput` template incl. the derived `@Counterparty` /
+  `@Month` …, rendered per entry), and under **More…**: **Cross-post…**
+  (target company, our half of the link, the head there), **Convert to
+  regular**, **Delete…** (reason) and **Restore**. Every value / type change
+  goes through the entry panel's own paths (`record_decisions`, `convert` —
+  reviewed and taught); an entry an action doesn't fit is skipped with the
+  reason (`BankBulkResult.skipped`).
+- **Void whole statement…** (action bar, reason + red confirm →
+  `void_statement`), the original statement / expense rows of the entry
+  **and of its linked entry**, and its override / deletion / statement
+  balance-override reasons are in the source column; ↻ (Ctrl+R) in an edit
+  picker re-reads the ledgers from Tally.
 - **Similar past decisions** (`bank_similar_decisions(entry)` →
   `SlotNeighbours[]`, source column): per row, the kNN neighbours
   (`learn::nearest`, shared with the vote; `db::learn::stored_examples` adds
   origin / source entry / uses) — label, similarity, you / seed, and the entry
   that last taught it; a neighbour that isn't an option for the entry is
   dimmed. Re-read after every decision.
-- **Not yet**: the Day Book's other bulk actions (type change, delete /
-  restore) stay on the Day Book.
+- The old **Day Book** screen was removed once all of the above had moved
+  here (its learner domain is still named `daybook`).

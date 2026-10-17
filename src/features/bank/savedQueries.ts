@@ -1,4 +1,5 @@
-// Recent and starred Day Book queries. A "query" is just the committed list of
+// Recent and starred queries (Classify Bank's `savedQueryStore`; the generic
+// helpers are shared with Classify Trades). A "query" is the committed list of
 // chips (clauses + free text). We persist them in the encrypted settings table
 // (via get/set_setting) so saved filters live alongside the rest of the data at
 // rest. Pure helpers (key/label/ranking) are separated from the I/O so they're
@@ -14,8 +15,6 @@ export interface SavedQuery {
   starred?: boolean;
 }
 
-const RECENT_KEY = "daybook.recentQueries";
-const STARRED_KEY = "daybook.starredQueries";
 const RECENT_CAP = 12;
 
 /** Stable, order-independent identity for a committed query. */
@@ -48,46 +47,11 @@ async function loadList(key: string): Promise<SavedQuery[]> {
 
 const saveList = (key: string, list: SavedQuery[]) => setSetting(key, JSON.stringify(list));
 
-export const loadRecent = () => loadList(RECENT_KEY);
-export const loadStarred = () => loadList(STARRED_KEY);
-
-/** Record a query as the most-recent (deduped, capped). Returns the new list. */
-export async function recordRecent(items: QueryItem[]): Promise<SavedQuery[]> {
-  const key = queryKey(items);
-  const list = (await loadRecent()).filter((q) => queryKey(q.items) !== key);
-  list.unshift({ items, ts: Date.now() });
-  const capped = list.slice(0, RECENT_CAP);
-  await saveList(RECENT_KEY, capped);
-  return capped;
-}
-
-/** Toggle a query in the starred list. Returns the new starred list. */
-export async function toggleStar(items: QueryItem[]): Promise<SavedQuery[]> {
-  const key = queryKey(items);
-  const list = await loadStarred();
-  const idx = list.findIndex((q) => queryKey(q.items) === key);
-  if (idx >= 0) list.splice(idx, 1);
-  else list.unshift({ items, ts: Date.now(), starred: true });
-  await saveList(STARRED_KEY, list);
-  return list;
-}
-
 export function isStarred(items: QueryItem[], starred: SavedQuery[]): boolean {
   const key = queryKey(items);
   return starred.some((q) => queryKey(q.items) === key);
 }
 
-/** Remove a query from both the recent and starred lists. */
-export async function removeSaved(
-  items: QueryItem[]
-): Promise<{ recent: SavedQuery[]; starred: SavedQuery[] }> {
-  const key = queryKey(items);
-  const recent = (await loadRecent()).filter((q) => queryKey(q.items) !== key);
-  const starred = (await loadStarred()).filter((q) => queryKey(q.items) !== key);
-  await saveList(RECENT_KEY, recent);
-  await saveList(STARRED_KEY, starred);
-  return { recent, starred };
-}
 
 /**
  * Suggestions for the current (committed) query: the union of starred + recent
@@ -126,8 +90,9 @@ export function savedSuggestions(
     });
 }
 
-/** The same recent / starred lists under another screen's keys (Classify
- *  Bank keeps its own: `classifyBank.recentQueries` / `.starredQueries`). */
+/** A screen's recent / starred lists, kept in `settings` under
+ *  `{prefix}.recentQueries` / `{prefix}.starredQueries` (Classify Bank:
+ *  `classifyBank`). */
 export function savedQueryStore(prefix: string) {
   const recentKey = `${prefix}.recentQueries`;
   const starredKey = `${prefix}.starredQueries`;

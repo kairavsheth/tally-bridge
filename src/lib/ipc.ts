@@ -36,13 +36,9 @@ import type {
   CompanyList,
   ConfirmExpenseArgs,
   ConfirmImportArgs,
-  ContraSuggestion,
   EntryDetail,
   EntryFilterContext,
-  EntryPage,
   EntryQuery,
-  EntryRef,
-  NarrationSegment,
   ExpenseApplyResult,
   ExpenseImportOverrides,
   ExpenseImportPreview,
@@ -69,7 +65,6 @@ import type {
   LedgerEntryRow,
   LedgerList,
   PushSummary,
-  StatementSummary,
   TallyConnection,
   TradePushSummary,
   HoldingOverride,
@@ -207,10 +202,6 @@ export function reevaluateBalance(
   return invoke("reevaluate_balance", { company, bankLedgerGuid, fromDate, leadingDuplicateNet });
 }
 
-export function listStatements(): Promise<StatementSummary[]> {
-  return invoke("list_statements");
-}
-
 // --- Expense report import -------------------------------------------------
 
 /**
@@ -273,25 +264,8 @@ export function restoreTradeGroup(groupId: number): Promise<void> {
 
 // --- Ledger entries (grid) -------------------------------------------------
 
-export function listEntries(
-  statementId: number,
-  includeDeleted = false
-): Promise<LedgerEntryRow[]> {
-  return invoke("list_entries", { statementId, includeDeleted });
-}
-
 export function getEntry(entryId: number): Promise<LedgerEntryRow | null> {
   return invoke("get_entry", { entryId });
-}
-
-/** Day Book: query a page of entries across all statements with a flat filter. */
-export function queryEntries(query: EntryQuery): Promise<EntryPage> {
-  return invoke("query_entries", { query });
-}
-
-/** All entry ids matching a query (for "select all matching" bulk actions). */
-export function queryEntryIds(query: EntryQuery): Promise<number[]> {
-  return invoke("query_entry_ids", { query });
 }
 
 /** Field names available for @mention narration templates. */
@@ -321,23 +295,6 @@ export function setSetting(key: string, value: string): Promise<void> {
   return invoke("set_setting", { key, value });
 }
 
-export function setEntryCounterpart(
-  entryId: number,
-  ledgerGuid: string,
-  ledgerName: string
-): Promise<void> {
-  return invoke("set_entry_counterpart", { entryId, ledgerGuid, ledgerName });
-}
-
-export function setEntryNarration(entryId: number, narration: string): Promise<void> {
-  return invoke("set_entry_narration", { entryId, narration });
-}
-
-/** Clear an entry's open (counterpart) ledger back to blank/incomplete. */
-export function clearEntryCounterpart(entryId: number): Promise<void> {
-  return invoke("clear_entry_counterpart", { entryId });
-}
-
 export function deleteEntry(entryId: number, comment: string): Promise<void> {
   return invoke("delete_entry", { entryId, comment });
 }
@@ -347,152 +304,12 @@ export function voidStatement(statementId: number, comment: string): Promise<num
   return invoke("void_statement", { statementId, comment });
 }
 
-export function suggestContraPartner(entryId: number): Promise<ContraSuggestion | null> {
-  return invoke("suggest_contra_partner", { entryId });
-}
-
-export function mergeContra(
-  survivorId: number,
-  otherId: number,
-  comment: string
-): Promise<void> {
-  return invoke("merge_contra", { survivorId, otherId, comment });
-}
-
-export function unmergeContra(survivorId: number): Promise<void> {
-  return invoke("unmerge_contra", { survivorId });
-}
-
-/** Confirm a fund transfer between two entries (both remain, cross-linked). */
-export function linkFundTransfer(entryId: number, partnerId: number): Promise<void> {
-  return invoke("link_fund_transfer", { entryId, partnerId });
-}
-
-export function unlinkFundTransfer(entryId: number): Promise<void> {
-  return invoke("unlink_fund_transfer", { entryId });
-}
-
-/**
- * Clear a contra/fund-transfer/cross-posting tag — the entry becomes a normal
- * transaction (a mirror is dropped, a merge/link undone). This is the "convert
- * to regular" action; auto-detection stays in metadata.
- */
-export function clearTransferTag(entryId: number): Promise<void> {
-  return invoke("clear_transfer_tag", { entryId });
-}
-
-/**
- * Confirm a pending cash withdrawal/deposit: shift it from potential contra to a
- * cash contra. The company's sole Cash-in-Hand ledger is auto-filled (left blank
- * when there are several); the cash side then stays an editable inline dropdown.
- */
-export function confirmCashContra(entryId: number): Promise<void> {
-  return invoke("confirm_cash_contra", { entryId });
-}
-
-/**
- * Manually convert a normal entry to a cash contra (an undetected cash
- * withdrawal/deposit). No potential stage — the cash ledger is then chosen
- * inline (auto-filled when the company has a single one).
- */
-export function convertToCashContra(entryId: number): Promise<void> {
-  return invoke("convert_to_cash_contra", { entryId });
-}
-
 // --- Transaction-type conversion (Day Book) --------------------------------
-
-/**
- * Candidate opposite entries for a manual contra/transfer conversion: same
- * date + amount + opposite direction. `kind` "contra" ⇒ same company,
- * "fundTransfer" ⇒ a different company.
- */
-export function transferCandidates(entryId: number, kind: string): Promise<EntryRef[]> {
-  return invoke("transfer_candidates", { entryId, kind });
-}
-
-/** Convert a normal entry to a contra against the chosen same-company opposite. */
-export function convertToContra(
-  entryId: number,
-  partnerId: number,
-  comment: string
-): Promise<void> {
-  return invoke("convert_to_contra", { entryId, partnerId, comment });
-}
-
-/** Convert a normal entry to a fund transfer (opposite + linked pair). */
-export function convertToTransfer(
-  entryId: number,
-  partnerId: number,
-  linkId: number
-): Promise<void> {
-  return invoke("convert_to_transfer", { entryId, partnerId, linkId });
-}
-
-/** Convert a normal entry to a cross-posting (linked pair + external head). */
-export function convertToCrossPosting(
-  entryId: number,
-  linkId: number,
-  externalLedgerGuid: string,
-  externalLedgerName: string
-): Promise<void> {
-  return invoke("convert_to_cross_posting", {
-    entryId,
-    linkId,
-    externalLedgerGuid,
-    externalLedgerName,
-  });
-}
-
-/** Re-resolve a transfer/cross-posting's linked pair (propagates to partner). */
-export function setTransferPair(entryId: number, linkId: number): Promise<void> {
-  return invoke("set_transfer_pair", { entryId, linkId });
-}
 
 // --- Bulk actions (Day Book multi-select) ----------------------------------
 
-export function bulkDeleteEntries(entryIds: number[], comment: string): Promise<number> {
-  return invoke("bulk_delete_entries", { entryIds, comment });
-}
-
 export function restoreEntry(entryId: number): Promise<void> {
   return invoke("restore_entry", { entryId });
-}
-
-export function bulkRestore(entryIds: number[]): Promise<number> {
-  return invoke("bulk_restore", { entryIds });
-}
-
-export function bulkSetCounterpart(
-  entryIds: number[],
-  ledgerGuid: string,
-  ledgerName: string
-): Promise<number> {
-  return invoke("bulk_set_counterpart", { entryIds, ledgerGuid, ledgerName });
-}
-
-export function bulkSetNarration(entryIds: number[], narration: string): Promise<number> {
-  return invoke("bulk_set_narration", { entryIds, narration });
-}
-
-/** Bulk: apply an @mention narration template (per-row field substitution). */
-export function bulkApplyNarrationTemplate(
-  entryIds: number[],
-  segments: NarrationSegment[]
-): Promise<number> {
-  return invoke("bulk_apply_narration_template", { entryIds, segments });
-}
-
-export function bulkConvertRegular(entryIds: number[]): Promise<number> {
-  return invoke("bulk_convert_regular", { entryIds });
-}
-
-export function bulkCrossPost(
-  entryIds: number[],
-  linkId: number,
-  externalLedgerGuid: string,
-  externalLedgerName: string
-): Promise<number> {
-  return invoke("bulk_cross_post", { entryIds, linkId, externalLedgerGuid, externalLedgerName });
 }
 
 // --- Intercompany account linking -------------------------------------------

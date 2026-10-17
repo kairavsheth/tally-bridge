@@ -384,30 +384,6 @@ export interface EntryQuery {
   offset?: number | null;
 }
 
-/**
- * Aggregate over the whole filtered set: which bulk actions apply to *every*
- * matching row. Lets "select all matching" filter actions without loading rows.
- */
-export interface BulkAvailability {
-  companyCount: number;
-  singleCompany: string | null;
-  allOpenEditable: boolean;
-  allNormalNonMirror: boolean;
-  allTyped: boolean;
-  anyDeleted: boolean;
-  anyActive: boolean;
-  anyPosted: boolean;
-}
-
-/** One page of query results plus the total match count (for "X of Y"). */
-export interface EntryPage {
-  rows: LedgerEntryRow[];
-  total: number;
-  offset: number;
-  limit: number | null;
-  availability: BulkAvailability;
-}
-
 export interface LedgerLite {
   name: string;
   guid: string;
@@ -1688,7 +1664,11 @@ export interface SlotNeighbours {
 export type BankBulkAction =
   | { kind: "acceptAll" }
   | { kind: "setLedger"; ledgerId: string }
-  | { kind: "setNarration"; segments: NarrationSegment[] };
+  | { kind: "setNarration"; segments: NarrationSegment[] }
+  | { kind: "convertRegular" }
+  | { kind: "crossPost"; company: string; pair: string; head: string }
+  | { kind: "delete"; reason: string }
+  | { kind: "restore" };
 
 export interface BankBulkResult {
   applied: number;

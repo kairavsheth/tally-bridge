@@ -3,7 +3,7 @@ import { pushSummary, pushVouchers } from "../../lib/ipc";
 import { requestIntercompanyCheck } from "../../lib/intercompanyMonitor";
 import type { PushAccountStatus, PushSummary, VoucherResult } from "../../lib/types";
 import { useDialogs } from "../../components/dialogs";
-import { companyHue } from "../classify/transactionType";
+import { companyHue } from "../bank/transactionType";
 import { companyName } from "../../lib/companies";
 
 function formatAmount(paise: number): string {

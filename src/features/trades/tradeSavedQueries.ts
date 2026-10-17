@@ -4,11 +4,11 @@
 // only the persistence keys and the chip-label formatting differ (a query is
 // just a committed list of chips, stored in the encrypted settings table).
 import { getSetting, setSetting } from "../../lib/ipc";
-import { isClause, type QueryItem } from "../classify/filterQuery";
-import { queryKey, type SavedQuery } from "../classify/savedQueries";
+import { isClause, type QueryItem } from "../bank/filterQuery";
+import { queryKey, type SavedQuery } from "../bank/savedQueries";
 import { tradeChipLabel } from "./tradeFilter";
 
-export { queryKey, savedSuggestions, isStarred, type SavedQuery } from "../classify/savedQueries";
+export { queryKey, savedSuggestions, isStarred, type SavedQuery } from "../bank/savedQueries";
 
 const RECENT_KEY = "trades.recentQueries";
 const STARRED_KEY = "trades.starredQueries";

@@ -16,7 +16,6 @@ import { ExpenseImportView } from "./features/expense/ExpenseImportView";
 import { TradeImportView } from "./features/trades/TradeImportView";
 import { TradeClassifyView } from "./features/trades/TradeClassifyView";
 import { CorporateActionsView } from "./features/corporateActions/CorporateActionsView";
-import { ClassifyView } from "./features/classify/ClassifyView";
 import { ClassifyBankView } from "./features/bank/ClassifyBankView";
 import { VouchersView } from "./features/vouchers/VouchersView";
 import { TradeVouchersView } from "./features/vouchers/TradeVouchersView";
@@ -28,7 +27,6 @@ type Screen =
   | "trades"
   | "tradeClassify"
   | "corporateActions"
-  | "classify"
   | "bankClassify"
   | "vouchers"
   | "tradeVouchers"
@@ -45,9 +43,7 @@ interface MenuGroup {
   items: MenuItem[];
 }
 
-// Gateway menu, grouped under Bank / Trades / Config headings. "Day Book"
-// stands in for the current Classify screen, which will grow beyond
-// classification later.
+// Gateway menu, grouped under Bank / Trades / Config headings.
 const MENU: MenuGroup[] = [
   {
     heading: "Bank",
@@ -55,7 +51,6 @@ const MENU: MenuGroup[] = [
       { id: "import", label: "Import Statement", access: "s" },
       { id: "expense", label: "Import Expense", access: "e" },
       { id: "bankClassify", label: "Classify Bank", access: "b" },
-      { id: "classify", label: "Day Book", access: "d" },
       { id: "vouchers", label: "Push to Tally", access: "p" },
     ],
   },
@@ -262,7 +257,6 @@ export function App() {
           {screen === "tradeClassify" && (
             <TradeClassifyView key={tradeClassifyOpen?.n ?? 0} initialItems={tradeClassifyOpen?.items} />
           )}
-          {screen === "classify" && <ClassifyView />}
           {screen === "bankClassify" && <ClassifyBankView />}
           {screen === "vouchers" && <VouchersView />}
           {screen === "tradeVouchers" && <TradeVouchersView />}

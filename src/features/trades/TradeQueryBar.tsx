@@ -5,7 +5,7 @@
 // live completions and an inline date picker for `on …` / `between …`. Starred
 // and recent queries surface when the box is empty.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { DateFilterPanel } from "../classify/DateFilterPanel";
+import { DateFilterPanel } from "../bank/DateFilterPanel";
 import {
   dateAnchorEnd,
   isClause,

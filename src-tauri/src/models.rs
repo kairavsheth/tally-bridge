@@ -796,10 +796,7 @@ pub struct EntryQuery {
     pub offset: Option<i64>,
 }
 
-/// One page of query results plus the total match count (for "X of Y") and a
-/// server-computed summary of which bulk actions apply to the **whole** matching
-/// set (so "select all matching" can filter actions precisely without loading
-/// every row).
+/// One page of query results plus the total match count (for "X of Y").
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntryPage {
@@ -808,29 +805,6 @@ pub struct EntryPage {
     pub total: i64,
     pub offset: i64,
     pub limit: Option<i64>,
-    pub availability: BulkAvailability,
-}
-
-/// Aggregate over the full filtered set, telling the UI which bulk actions are
-/// valid for **every** matching row (used for "select all matching").
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BulkAvailability {
-    /// Distinct companies in the match (single-company actions need == 1).
-    pub company_count: i64,
-    /// The sole company, when `company_count == 1`.
-    pub single_company: Option<String>,
-    /// Every matching row's open (counterpart) side is freely editable.
-    pub all_open_editable: bool,
-    /// Every matching row is a plain normal, non-mirror, active, unposted entry
-    /// (eligible for bulk cross-posting).
-    pub all_normal_non_mirror: bool,
-    /// Every matching row currently carries a non-normal type (eligible for bulk
-    /// convert-to-regular).
-    pub all_typed: bool,
-    pub any_deleted: bool,
-    pub any_active: bool,
-    pub any_posted: bool,
 }
 
 /// A ledger surfaced for query autocomplete.
@@ -1539,6 +1513,16 @@ pub enum BankBulkAction {
     SetLedger { ledger_id: String },
     /// An @mention narration template, rendered per entry.
     SetNarration { segments: Vec<NarrationSegment> },
+    /// Back to a normal entry (unmerge / unlink / drop the mirror).
+    ConvertRegular,
+    /// Cross-post to `company`: our half of the link (`pair`, our ledger
+    /// GUID) and the external head in that company.
+    #[serde(rename_all = "camelCase")]
+    CrossPost { company: String, pair: String, head: String },
+    /// Soft-delete with a reason.
+    Delete { reason: String },
+    /// Restore soft-deleted entries.
+    Restore,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1854,29 +1838,6 @@ pub struct IntercompanyLinkInput {
 }
 
 // --- Statement list / vouchers --------------------------------------------
-
-/// A suggested transfer counterpart for an entry: the matching entry in
-/// another of our accounts (same date and amount, opposite direction).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ContraSuggestion {
-    /// "contra" (same company) | "fundTransfer" (cross company).
-    pub kind: String,
-    pub partner: EntryRef,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StatementSummary {
-    pub id: i64,
-    pub file_name: String,
-    pub company: String,
-    pub bank_ledger_name: Option<String>,
-    pub imported_at: NaiveDateTime,
-    pub entry_count: i64,
-    pub from_date: Option<NaiveDate>,
-    pub to_date: Option<NaiveDate>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

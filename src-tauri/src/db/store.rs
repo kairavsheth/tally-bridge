@@ -14,7 +14,7 @@ use crate::error::{Error, Result};
 use crate::expense::matching::Candidate;
 use crate::ingest::contra::KnownAccount;
 use crate::models::{
-    BulkAvailability, ConfirmExpenseArgs, ConfirmImportArgs, DateGap,
+    ConfirmExpenseArgs, ConfirmImportArgs, DateGap,
     EntryFilterContext, EntryPage, EntryQuery, ExpenseApplyResult, ExpenseValues, FilterClause,
     ImportSaveResult, LedgerEntryRow, LedgerLite, PushAccountStatus, PushCompanyStatus, PushSummary,
 };
@@ -377,101 +377,6 @@ fn resolve_narration_opposite(
     }
     if candidates.len() == 1 {
         return Ok(Some(candidates[0]));
-    }
-    Ok(None)
-}
-
-/// Suggest a contra partner for a stored entry. Matches in either direction:
-/// this entry's narration references another account, or another account's
-/// entry references this one — with the same date, amount, and opposite side.
-pub fn find_contra_partner_for_entry(
-    conn: &Connection,
-    entry_id: i64,
-) -> Result<Option<crate::models::ContraSuggestion>> {
-    // Load the entry and its account/company.
-    let (date_s, amount, debit_locked, bank_guid, narration, company): (
-        String,
-        i64,
-        bool,
-        String,
-        String,
-        String,
-    ) = conn.query_row(
-        "SELECT e.entry_date, e.amount, e.debit_locked,
-                CASE WHEN e.debit_locked = 1 THEN e.debit_ledger_guid ELSE e.credit_ledger_guid END,
-                COALESCE(NULLIF(e.narration, ''), json_extract(e.metadata, '$.statementNarration'), ''),
-                s.company
-         FROM ledger_entries e JOIN statements s ON s.id = e.statement_id
-         WHERE e.id = ?1",
-        [entry_id],
-        |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get::<_, i64>(2)? != 0,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-            ))
-        },
-    )?;
-    let date = chrono::NaiveDate::parse_from_str(&date_s, "%Y-%m-%d")
-        .map_err(|e| Error::InvalidInput(format!("bad stored date: {e}")))?;
-
-    let _ = date;
-
-    // The accounts this narration references: same-company (contra) and
-    // other-company (fund transfer). Both detection directions are considered.
-    let same = known_accounts(conn, &company, &bank_guid)?;
-    let external = known_external_accounts(conn, &company)?;
-    let this_digits = ledger_account_digits(conn, &bank_guid)?;
-    let mut this_refs = crate::ingest::contra::referenced_accounts(&narration, &same);
-    for ext in crate::ingest::fund_transfer::referenced(&narration, &external) {
-        this_refs.push(ext.ledger_guid.clone());
-    }
-
-    // Candidate partners: opposite side, same date+amount, a different one of
-    // our bank accounts (any company), active and not already merged/linked.
-    let opp_locked = if debit_locked { "credit_locked" } else { "debit_locked" };
-    let opp_guid = if debit_locked { "credit_ledger_guid" } else { "debit_ledger_guid" };
-    let sql = format!(
-        "SELECT e.id, e.{opp_guid},
-                COALESCE(NULLIF(e.narration, ''), json_extract(e.metadata, '$.statementNarration'), ''),
-                s.company
-         FROM ledger_entries e JOIN statements s ON s.id = e.statement_id
-         WHERE e.deleted = 0 AND e.id <> ?1 AND e.entry_date = ?2 AND e.amount = ?3
-           AND e.{opp_locked} = 1 AND e.{opp_guid} <> ?4
-           AND e.contra_status NOT IN ('merged', 'superseded')
-           AND e.fund_transfer_status <> 'linked'
-         ORDER BY e.id"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![entry_id, date_s, amount, bank_guid], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-        ))
-    })?;
-
-    for row in rows {
-        let (id, partner_guid, partner_narration, partner_company) = row?;
-        let this_mentions_partner = this_refs.iter().any(|g| g == &partner_guid);
-        let partner_mentions_this = match &this_digits {
-            Some(d) => crate::ingest::contra::referenced_accounts(
-                &partner_narration,
-                &[KnownAccount { ledger_guid: bank_guid.clone(), account_digits: d.clone() }],
-            )
-            .contains(&bank_guid),
-            None => false,
-        };
-        if this_mentions_partner || partner_mentions_this {
-            let kind = if partner_company == company { "contra" } else { "fundTransfer" };
-            if let Some(partner) = entry_ref(conn, id)? {
-                return Ok(Some(crate::models::ContraSuggestion { kind: kind.into(), partner }));
-            }
-        }
     }
     Ok(None)
 }
@@ -1239,24 +1144,6 @@ fn hydrate_entry(conn: &Connection, raw: RawEntry) -> Result<LedgerEntryRow> {
     Ok(row)
 }
 
-/// All entries for a statement (optionally including soft-deleted ones).
-pub fn list_entries(
-    conn: &Connection,
-    statement_id: i64,
-    include_deleted: bool,
-) -> Result<Vec<LedgerEntryRow>> {
-    let sql = format!(
-        "SELECT {ENTRY_COLUMNS} FROM ledger_entries e
-         WHERE e.statement_id = ?1 AND (?2 = 1 OR e.deleted = 0)
-         ORDER BY e.entry_date, e.id"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let raws = stmt
-        .query_map(params![statement_id, include_deleted as i64], read_raw_entry)?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    raws.into_iter().map(|raw| hydrate_entry(conn, raw)).collect()
-}
-
 /// Fetch a single entry by id (used to drill into a referenced transaction).
 pub fn get_entry(conn: &Connection, entry_id: i64) -> Result<Option<LedgerEntryRow>> {
     let sql = format!("SELECT {ENTRY_COLUMNS} FROM ledger_entries e WHERE e.id = ?1");
@@ -1685,8 +1572,6 @@ pub fn query_entries(conn: &Connection, q: &EntryQuery) -> Result<EntryPage> {
     let total: i64 =
         conn.query_row(&count_sql, rusqlite::params_from_iter(params.iter()), |r| r.get(0))?;
 
-    let availability = bulk_availability(conn, &where_sql, &params)?;
-
     // SQLite treats LIMIT -1 as "no limit"; OFFSET still applies.
     let limit = q.limit.unwrap_or(-1);
     let offset = q.offset.unwrap_or(0).max(0);
@@ -1707,92 +1592,10 @@ pub fn query_entries(conn: &Connection, q: &EntryQuery) -> Result<EntryPage> {
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let rows = raws.into_iter().map(|raw| hydrate_entry(conn, raw)).collect::<Result<Vec<_>>>()?;
 
-    Ok(EntryPage { rows, total, offset, limit: q.limit, availability })
+    Ok(EntryPage { rows, total, offset, limit: q.limit })
 }
 
-/// SQL predicate: the entry's open (counterpart) side is freely editable.
-/// Mirrors `isOpenEditable` in `transactionType.ts`.
-const SQL_OPEN_EDITABLE: &str = "e.deleted = 0 AND e.tally_voucher_id IS NULL
-     AND NOT (e.debit_locked = 1 AND e.credit_locked = 1)
-     AND e.contra_status <> 'potential' AND e.fund_transfer_status <> 'potential'
-     AND e.fund_transfer_status <> 'linked'
-     AND NOT (e.cross_post_status = 'posted' AND e.is_mirror = 0)";
-/// SQL predicate: a plain normal, non-mirror, active, unposted entry.
-const SQL_NORMAL_NON_MIRROR: &str = "e.deleted = 0 AND e.tally_voucher_id IS NULL
-     AND e.is_mirror = 0 AND e.contra_status = 'none'
-     AND e.fund_transfer_status = 'none' AND e.cross_post_status = 'none'";
-/// SQL predicate: an active, unposted entry that currently carries a type.
-const SQL_TYPED: &str = "e.deleted = 0 AND e.tally_voucher_id IS NULL
-     AND (e.contra_status <> 'none' OR e.fund_transfer_status <> 'none'
-          OR e.cross_post_status <> 'none')";
-
-/// Aggregate which bulk actions apply to **every** row in the filtered set.
-fn bulk_availability(
-    conn: &Connection,
-    where_sql: &str,
-    params: &[SqlValue],
-) -> Result<BulkAvailability> {
-    let sql = format!(
-        "SELECT
-            COUNT(*) AS n,
-            COUNT(DISTINCT s.company) AS company_count,
-            MIN(s.company) AS any_company,
-            COALESCE(SUM(CASE WHEN {oe} THEN 0 ELSE 1 END), 1) AS not_open_editable,
-            COALESCE(SUM(CASE WHEN {nm} THEN 0 ELSE 1 END), 1) AS not_normal,
-            COALESCE(SUM(CASE WHEN {ty} THEN 0 ELSE 1 END), 1) AS not_typed,
-            SUM(CASE WHEN e.deleted = 1 THEN 1 ELSE 0 END) AS deleted_n,
-            SUM(CASE WHEN e.deleted = 0 THEN 1 ELSE 0 END) AS active_n,
-            SUM(CASE WHEN e.tally_voucher_id IS NOT NULL THEN 1 ELSE 0 END) AS posted_n
-         FROM ledger_entries e
-         JOIN statements s ON s.id = e.statement_id
-         WHERE {where_sql}",
-        oe = SQL_OPEN_EDITABLE,
-        nm = SQL_NORMAL_NON_MIRROR,
-        ty = SQL_TYPED,
-    );
-    conn.query_row(&sql, rusqlite::params_from_iter(params.iter()), |r| {
-        let n: i64 = r.get("n")?;
-        let company_count: i64 = r.get("company_count")?;
-        let any_company: Option<String> = r.get("any_company")?;
-        let not_open_editable: i64 = r.get("not_open_editable")?;
-        let not_normal: i64 = r.get("not_normal")?;
-        let not_typed: i64 = r.get("not_typed")?;
-        let deleted_n: i64 = r.get::<_, Option<i64>>("deleted_n")?.unwrap_or(0);
-        let active_n: i64 = r.get::<_, Option<i64>>("active_n")?.unwrap_or(0);
-        let posted_n: i64 = r.get::<_, Option<i64>>("posted_n")?.unwrap_or(0);
-        Ok(BulkAvailability {
-            company_count,
-            single_company: (company_count == 1).then_some(any_company).flatten(),
-            all_open_editable: n > 0 && not_open_editable == 0,
-            all_normal_non_mirror: n > 0 && not_normal == 0,
-            all_typed: n > 0 && not_typed == 0,
-            any_deleted: deleted_n > 0,
-            any_active: active_n > 0,
-            any_posted: posted_n > 0,
-        })
-    })
-    .map_err(Into::into)
-}
-
-/// All entry ids matching a query (ignoring limit/offset), oldest-first. Powers
-/// "select all matching" so a bulk action can act on rows not yet scrolled into
-/// view. Returns ids only — cheap even for a large book.
-pub fn query_entry_ids(conn: &Connection, q: &EntryQuery) -> Result<Vec<i64>> {
-    let (where_sql, params) = build_where(conn, q)?;
-    let sql = format!(
-        "SELECT e.id FROM ledger_entries e
-         JOIN statements s ON s.id = e.statement_id
-         WHERE {where_sql}
-         ORDER BY e.entry_date ASC, e.id"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let ids = stmt
-        .query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, i64>(0))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(ids)
-}
-
-/// Read a free-form UI setting (e.g. saved/recent Day Book queries). `None` if
+/// Read a free-form UI setting (e.g. saved/recent queries). `None` if
 /// the key was never written.
 pub fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(conn
@@ -2082,20 +1885,6 @@ pub fn restore_entry(conn: &Connection, entry_id: i64) -> Result<()> {
         }
         Err(e) => Err(e.into()),
     }
-}
-
-/// Restore many soft-deleted entries; non-restorable ones (not deleted, merged
-/// away, or duplicate-conflicting) are skipped. Returns the count restored.
-pub fn bulk_restore(conn: &mut Connection, ids: &[i64]) -> Result<usize> {
-    let tx = conn.transaction()?;
-    let mut n = 0;
-    for &id in ids {
-        if restore_entry(&tx, id).is_ok() {
-            n += 1;
-        }
-    }
-    tx.commit()?;
-    Ok(n)
 }
 
 /// Merge two entries (one from each account's statement) as a confirmed
@@ -2755,61 +2544,6 @@ fn undo_cross_posting_tx(tx: &Connection, entry_id: i64) -> Result<()> {
 
 // --- Bulk actions (Day Book multi-select) ----------------------------------
 
-/// Soft-delete many entries with one shared comment. Returns how many were
-/// newly deleted (already-deleted ids are skipped).
-pub fn bulk_soft_delete(conn: &mut Connection, ids: &[i64], comment: &str) -> Result<usize> {
-    if comment.trim().is_empty() {
-        return Err(Error::InvalidInput("a comment is required to delete entries".into()));
-    }
-    let tx = conn.transaction()?;
-    let mut n = 0;
-    for &id in ids {
-        let done = tx.execute(
-            "UPDATE ledger_entries SET deleted = 1, deleted_comment = ?2, deleted_at = ?3
-             WHERE id = ?1 AND deleted = 0 AND tally_voucher_id IS NULL",
-            params![id, comment, now()],
-        )?;
-        if done > 0 {
-            delete_signatures_for_entry(&tx, id)?;
-            n += 1;
-        }
-    }
-    tx.commit()?;
-    Ok(n)
-}
-
-/// Classify many entries to one external ledger. Rows that are not freely
-/// editable (locked / potential / pair-governed) are skipped; returns how many
-/// were applied.
-pub fn bulk_set_counterpart(conn: &mut Connection, ids: &[i64], guid: &str, name: &str) -> Result<usize> {
-    let tx = conn.transaction()?;
-    let mut n = 0;
-    for &id in ids {
-        if set_counterpart(&tx, id, guid, name).is_ok() {
-            n += 1;
-        }
-    }
-    tx.commit()?;
-    Ok(n)
-}
-
-/// Apply one narration to many entries (transfer/cross-posting partners follow).
-/// Entries already pushed to Tally (or linked to one) are skipped; returns how
-/// many were applied.
-pub fn bulk_set_narration(conn: &mut Connection, ids: &[i64], narration: &str) -> Result<usize> {
-    let tx = conn.transaction()?;
-    let mut n = 0;
-    for &id in ids {
-        if ensure_not_pushed(&tx, id).is_err() {
-            continue;
-        }
-        set_narration(&tx, id, narration)?;
-        n += 1;
-    }
-    tx.commit()?;
-    Ok(n)
-}
-
 /// A row's @mention fields (case-insensitive keys): statement headers -> raw
 /// values, expense columns, plus built-ins (`date`, `amount`, `narration` =
 /// the original statement narration).
@@ -2847,63 +2581,6 @@ pub(crate) fn narration_fields_for_entry(
         map.insert("narration".into(), sn.to_string());
     }
     Ok(map)
-}
-
-/// Apply an @mention narration template to many entries: each segment is either
-/// literal text or a `field` resolved per row from that row's statement /
-/// expense columns (blank when the row lacks the field). Transfer/cross-posting
-/// partners follow via `set_narration`.
-pub fn bulk_apply_narration_template(
-    conn: &mut Connection,
-    ids: &[i64],
-    segments: &[crate::models::NarrationSegment],
-) -> Result<usize> {
-    let tx = conn.transaction()?;
-    let mut n = 0;
-    for &id in ids {
-        if ensure_not_pushed(&tx, id).is_err() {
-            continue;
-        }
-        let fields = narration_fields_for_entry(&tx, id)?;
-        let mut out = String::new();
-        for seg in segments {
-            if let Some(t) = &seg.text {
-                out.push_str(t);
-            } else if let Some(f) = &seg.field {
-                out.push_str(fields.get(&f.to_lowercase()).map(String::as_str).unwrap_or(""));
-            }
-        }
-        set_narration(&tx, id, &out)?;
-        n += 1;
-    }
-    tx.commit()?;
-    Ok(n)
-}
-
-/// Revert many entries to normal transactions (clear contra/transfer/cross-post).
-pub fn bulk_convert_regular(conn: &mut Connection, ids: &[i64]) -> Result<usize> {
-    let mut n = 0;
-    for &id in ids {
-        if clear_transfer_tag(conn, id).is_ok() {
-            n += 1;
-        }
-    }
-    Ok(n)
-}
-
-/// Cross-post many entries to the same company / linked pair / external head
-/// (each gets its own generated mirror).
-pub fn bulk_cross_post(
-    conn: &mut Connection,
-    ids: &[i64],
-    link_id: i64,
-    ext_guid: &str,
-    ext_name: &str,
-) -> Result<usize> {
-    for &id in ids {
-        convert_to_cross_posting(conn, id, link_id, ext_guid, ext_name)?;
-    }
-    Ok(ids.len())
 }
 
 // --- Expense report matching & enrichment ----------------------------------
@@ -3784,30 +3461,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn contra_partner_for_entry_in_either_direction() {
-        let mut conn = crate::db::open_in_memory().unwrap();
-        cache_two_bank_ledgers(&conn);
-
-        // Deposit into B mentioning A's tail; withdrawal from A mentioning B's.
-        let mut b_in = row(50_000, "NEFT FROM A/C XXXX1111", "k-b");
-        b_in.txn_date = NaiveDate::from_ymd_opt(2026, 5, 1).unwrap();
-        save_import(&mut conn, &bank_args("bank-guid-2", "B Bank", "h-b", vec![b_in]), &[]).unwrap();
-
-        let mut a_out = row(-50_000, "TRANSFER TO A/C XXXX2222", "k-a");
-        a_out.txn_date = NaiveDate::from_ymd_opt(2026, 5, 1).unwrap();
-        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "h-a", vec![a_out]), &[]).unwrap();
-
-        let a_id: i64 = conn
-            .query_row("SELECT id FROM ledger_entries WHERE json_extract(metadata,'$.statementNarration') LIKE 'TRANSFER%'", [], |r| r.get(0))
-            .unwrap();
-        let suggestion = find_contra_partner_for_entry(&conn, a_id).unwrap();
-        assert!(suggestion.is_some(), "A's withdrawal should find B's deposit");
-        let s = suggestion.unwrap();
-        assert_eq!(s.partner.ledger_name, "B Bank");
-        assert_eq!(s.kind, "contra");
-    }
-
-    #[test]
     fn void_statement_undoes_links_and_releases_the_file() {
         let mut conn = crate::db::open_in_memory().unwrap();
         cache_two_bank_ledgers(&conn);
@@ -4576,18 +4229,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn bulk_set_narration_propagates_and_counts() {
-        let mut conn = crate::db::open_in_memory().unwrap();
-        cache_two_bank_ledgers(&conn);
-        save_import(&mut conn, &args(vec![row(100, "X", "k1"), row(200, "Y", "k2")]), &[]).unwrap();
-        let i1 = id_of(&conn, "X");
-        let i2 = id_of(&conn, "Y");
-        assert_eq!(bulk_set_narration(&mut conn, &[i1, i2], "RENAMED").unwrap(), 2);
-        assert_eq!(get_entry(&conn, i1).unwrap().unwrap().narration, "RENAMED");
-        assert_eq!(get_entry(&conn, i2).unwrap().unwrap().narration, "RENAMED");
-    }
-
-    #[test]
     fn import_blank_narration_preserves_original() {
         let mut conn = crate::db::open_in_memory().unwrap();
         cache_two_bank_ledgers(&conn);
@@ -4629,44 +4270,6 @@ pub(crate) mod tests {
         let e = get_entry(&conn, id).unwrap().unwrap();
         assert_eq!(e.status, "incomplete");
         assert_eq!(e.debit_ledger_guid, None); // withdrawal: open side is debit
-    }
-
-    #[test]
-    fn query_entry_ids_returns_all_matching() {
-        let mut conn = crate::db::open_in_memory().unwrap();
-        cache_two_bank_ledgers(&conn);
-        save_import(
-            &mut conn,
-            &args(vec![row(100, "A", "k1"), row(200, "B", "k2"), row(300, "C", "k3")]),
-            &[],
-        )
-        .unwrap();
-        assert_eq!(query_entry_ids(&conn, &q(vec![])).unwrap().len(), 3);
-    }
-
-    #[test]
-    fn bulk_narration_template_substitutes_per_row() {
-        let mut conn = crate::db::open_in_memory().unwrap();
-        cache_two_bank_ledgers(&conn);
-        let mk = |amt: i64, part: &str, vendor: &str, k: &str| {
-            let mut r = row(amt, part, k);
-            r.raw = vec![vendor.into()];
-            r
-        };
-        let mut a = args(vec![mk(100, "P1", "Swiggy", "k1"), mk(200, "P2", "Zomato", "k2")]);
-        a.headers = vec!["Vendor".into()];
-        save_import(&mut conn, &a, &[]).unwrap();
-        let (i1, i2) = (id_of(&conn, "P1"), id_of(&conn, "P2"));
-        use crate::models::NarrationSegment as Seg;
-        let segs = vec![
-            Seg { text: Some("Paid ".into()), field: None },
-            Seg { text: None, field: Some("Vendor".into()) }, // resolves per row
-            Seg { text: Some(" — ".into()), field: None },
-            Seg { text: None, field: Some("Missing".into()) }, // blank for missing field
-        ];
-        assert_eq!(bulk_apply_narration_template(&mut conn, &[i1, i2], &segs).unwrap(), 2);
-        assert_eq!(get_entry(&conn, i1).unwrap().unwrap().narration, "Paid Swiggy — ");
-        assert_eq!(get_entry(&conn, i2).unwrap().unwrap().narration, "Paid Zomato — ");
     }
 
     fn fc(field: &str, op: &str, value: &str) -> FilterClause {
@@ -5036,53 +4639,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn bulk_restore_skips_non_restorable() {
-        let mut conn = crate::db::open_in_memory().unwrap();
-        save_import(
-            &mut conn,
-            &args(vec![row(50_000, "SALARY", "k1"), row(-2_000, "SWIGGY", "k2")]),
-            &[],
-        )
-        .unwrap();
-        let id1 = first_id(&conn);
-        let id2 = id1 + 1;
-        soft_delete(&conn, id1, "x").unwrap(); // id2 stays active
-        // id1 restorable, id2 not (active) → exactly one restored.
-        assert_eq!(bulk_restore(&mut conn, &[id1, id2]).unwrap(), 1);
-        assert!(!get_entry(&conn, id1).unwrap().unwrap().deleted);
-    }
-
-    #[test]
-    fn query_entries_reports_bulk_availability() {
-        let mut conn = crate::db::open_in_memory().unwrap();
-        seed_for_query(&mut conn); // 3 entries across Demo Co (2) + Company B (1)
-
-        // Whole set spans two companies; all normal/active/unposted.
-        let all = query_entries(&conn, &q(vec![])).unwrap().availability;
-        assert_eq!(all.company_count, 2);
-        assert_eq!(all.single_company, None);
-        assert!(all.all_open_editable);
-        assert!(all.all_normal_non_mirror);
-        assert!(!all.all_typed);
-        assert!(all.any_active);
-        assert!(!all.any_deleted);
-        assert!(!all.any_posted);
-
-        // Scope to one company → singleCompany set.
-        let one = query_entries(&conn, &q(vec![fc("company", "eq", "Demo Co")])).unwrap().availability;
-        assert_eq!(one.company_count, 1);
-        assert_eq!(one.single_company.as_deref(), Some("Demo Co"));
-
-        // Mark one posted → not all open-editable, and any_posted flips.
-        let id = first_id(&conn);
-        conn.execute("UPDATE ledger_entries SET tally_voucher_id = 'V1' WHERE id = ?1", [id]).unwrap();
-        let av = query_entries(&conn, &q(vec![])).unwrap().availability;
-        assert!(!av.all_open_editable);
-        assert!(!av.all_normal_non_mirror);
-        assert!(av.any_posted);
-    }
-
-    #[test]
     fn pushed_entries_are_read_only_in_the_backend() {
         let mut conn = crate::db::open_in_memory().unwrap();
         save_import(&mut conn, &args(vec![row(100, "X", "k1"), row(200, "Y", "k2")]), &[]).unwrap();
@@ -5097,8 +4653,7 @@ pub(crate) mod tests {
         assert!(clear_counterpart(&conn, pushed).is_err());
         assert!(set_narration(&conn, pushed, "edited").is_err());
         assert!(soft_delete(&conn, pushed, "oops").is_err());
-        assert_eq!(bulk_soft_delete(&mut conn, &[pushed, open], "bulk").unwrap(), 1);
-        assert_eq!(bulk_set_narration(&mut conn, &[pushed], "n").unwrap(), 0);
+        soft_delete(&conn, open, "bulk").unwrap();
         let (narration, deleted): (String, i64) = conn
             .query_row("SELECT narration, deleted FROM ledger_entries WHERE id = ?1", [pushed], |r| {
                 Ok((r.get(0)?, r.get(1)?))

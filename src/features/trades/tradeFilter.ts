@@ -15,7 +15,7 @@ import {
   type Clause,
   type QueryItem,
   type Suggestion,
-} from "../classify/filterQuery";
+} from "../bank/filterQuery";
 import {
   hasPendingCorporateAction,
   isBonus,
@@ -26,8 +26,8 @@ import {
   isSplit,
 } from "./format";
 
-export type { QueryItem, Suggestion } from "../classify/filterQuery";
-export { isClause, dateAnchorEnd, isDateModeInput, parseDateExpression } from "../classify/filterQuery";
+export type { QueryItem, Suggestion } from "../bank/filterQuery";
+export { isClause, dateAnchorEnd, isDateModeInput, parseDateExpression } from "../bank/filterQuery";
 
 /** Distinct values for autocomplete, drawn from the loaded groups. */
 export interface TradeFilterContext {

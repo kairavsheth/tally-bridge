@@ -5,7 +5,11 @@ for where the build deviates from this text. Goal: reuse the assignment
 learner behind Classify Trades (`learn/` + `trades::classify` + `db::learn`)
 for imported bank / card entries, on a new **Classify Bank** screen that has
 the Day Book's functionality, the Classify Trades UI and the Classify Trades
-operational flow. Over time it replaces the Day Book.
+operational flow. Over time it replaces the Day Book — **done: the Day Book
+screen was removed on 2026-10-17** once its last features (bulk type change /
+delete / restore, Void whole statement, the linked entry's rows and the
+override reasons) had moved to Classify Bank. Where this text says "Day
+Book", read the old screen; Day Book edits no longer exist.
 
 Contents:
 

@@ -882,6 +882,10 @@ fn bulk_decisions(conn: &Connection, cache: &mut Cache, id: i64, action: &BankBu
             })?;
             Ok(vec![SlotDecision { slot: def.slot.into(), label_id: Some(c.id.clone()), label_name: Some(c.name.clone()), via_chip: false }])
         }
+        BankBulkAction::ConvertRegular
+        | BankBulkAction::CrossPost { .. }
+        | BankBulkAction::Delete { .. }
+        | BankBulkAction::Restore => unreachable!("applied by bulk_change"),
         BankBulkAction::SetNarration { segments } => {
             let def = defs.iter().find(|d| d.master == Master::Narration).ok_or("no narration row")?;
             let text = narration::render(segments, &l.fields).ok_or("a merged field is empty for this entry")?;
@@ -903,10 +907,16 @@ fn bulk_review(conn: &mut Connection, ids: &[i64], action: &BankBulkAction) -> R
     let mut cache = Cache::default();
     let mut out = BankBulkResult::default();
     for &id in ids {
-        let result = bulk_decisions(conn, &mut cache, id, action).and_then(|d| {
-            let n = d.len();
-            record_decisions(conn, &mut cache, id, d).map(|_| n).map_err(|e| e.to_string())
-        });
+        let result = match action {
+            BankBulkAction::ConvertRegular
+            | BankBulkAction::CrossPost { .. }
+            | BankBulkAction::Delete { .. }
+            | BankBulkAction::Restore => bulk_change(conn, &mut cache, id, action),
+            _ => bulk_decisions(conn, &mut cache, id, action).and_then(|d| {
+                let n = d.len();
+                record_decisions(conn, &mut cache, id, d).map(|_| n).map_err(|e| e.to_string())
+            }),
+        };
         match result {
             Ok(n) => {
                 out.applied += 1;
@@ -918,6 +928,59 @@ fn bulk_review(conn: &mut Connection, ids: &[i64], action: &BankBulkAction) -> R
         cache.history.clear();
     }
     Ok(out)
+}
+
+/// The bulk actions that change an entry's type or lifecycle (the Day Book's
+/// bulk actions): a type change goes through `convert` — so it is reviewed
+/// and taught like the entry panel's — and delete / restore through the
+/// store. Returns the decisions recorded.
+fn bulk_change(conn: &mut Connection, cache: &mut Cache, id: i64, action: &BankBulkAction) -> std::result::Result<usize, String> {
+    let s = |e: Error| e.to_string();
+    match action {
+        BankBulkAction::Delete { reason } => {
+            if reason.trim().is_empty() {
+                return Err("a reason is required to delete".into());
+            }
+            let l = load(conn, id).map_err(s)?;
+            if l.facts.deleted {
+                return Err("already deleted".into());
+            }
+            store::soft_delete(conn, id, reason.trim()).map_err(s)?;
+            Ok(0)
+        }
+        BankBulkAction::Restore => {
+            let l = load(conn, id).map_err(s)?;
+            if !l.facts.deleted {
+                return Err("not deleted".into());
+            }
+            store::restore_entry(conn, id).map_err(s)?;
+            let mut out = TradeClassifyResult::default();
+            classify_entry(conn, cache, id, false, &mut out).map_err(s)?;
+            Ok(0)
+        }
+        BankBulkAction::ConvertRegular => {
+            let l = load(conn, id).map_err(s)?;
+            if l.facts.kind == "normal" && !l.facts.potential {
+                return Err("already a normal entry".into());
+            }
+            convert(conn, cache, id, "normal", &[], false).map_err(s)?;
+            Ok(1)
+        }
+        BankBulkAction::CrossPost { company, pair, head } => {
+            let l = load(conn, id).map_err(s)?;
+            if l.facts.kind != "normal" || l.facts.potential {
+                return Err("only a normal entry can be cross-posted (convert it to regular first)".into());
+            }
+            if dbd::links_for(conn, &l.facts.company, Some(company)).map_err(s)?.iter().all(|x| &x.own_guid != pair) {
+                return Err("the linked pair is not one of this entry's company".into());
+            }
+            let d = |slot: &str, v: &str| SlotDecision { slot: slot.into(), label_id: Some(v.into()), label_name: None, via_chip: false };
+            let decisions = [d("crossPostCompany", company), d("crossPostPair", pair), d("crossPostHead", head)];
+            convert(conn, cache, id, "crossPosting", &decisions, false).map_err(s)?;
+            Ok(4)
+        }
+        _ => unreachable!("decision actions go through bulk_decisions"),
+    }
 }
 
 // --- Similar past decisions ---------------------------------------------------
@@ -1616,6 +1679,37 @@ mod tests {
         let r = bulk_review(&mut conn, &[n], &BankBulkAction::AcceptAll).unwrap();
         assert_eq!(r.applied, 1, "{:?}", r.skipped);
         assert_eq!(review(&conn, n).item.status, "reviewed");
+    }
+
+    #[test]
+    fn bulk_type_changes_and_lifecycle() {
+        let mut conn = setup();
+        let ps = ["POS 1111 OFFICE MART", "POS 2222 OFFICE MART"];
+        import(&mut conn, "h1", &[(ps[0], -10_000), (ps[1], -20_000)]);
+        classify_all(&mut conn);
+        let ids: Vec<i64> = ps.iter().map(|p| id_of(&conn, p)).collect();
+
+        let xp = BankBulkAction::CrossPost { company: "Company B".into(), pair: "fam-a".into(), head: "exp-b".into() };
+        let r = bulk_review(&mut conn, &ids, &xp).unwrap();
+        assert_eq!(r.applied, 2, "{:?}", r.skipped);
+        for &id in &ids {
+            let rv = review(&conn, id);
+            assert_eq!(rv.item.entry_type, "crossPosting");
+            assert_eq!(slot(&rv, "type").state.as_deref(), Some("reviewed"));
+            assert_eq!(slot(&rv, "crossPostHead").current_id.as_deref(), Some("exp-b"));
+        }
+        // Again: they are no longer normal entries.
+        assert_eq!(bulk_review(&mut conn, &ids, &xp).unwrap().skipped.len(), 2);
+
+        let r = bulk_review(&mut conn, &ids, &BankBulkAction::ConvertRegular).unwrap();
+        assert_eq!(r.applied, 2, "{:?}", r.skipped);
+        assert_eq!(review(&conn, ids[0]).item.entry_type, "normal");
+
+        assert_eq!(bulk_review(&mut conn, &ids, &BankBulkAction::Delete { reason: " ".into() }).unwrap().applied, 0);
+        assert_eq!(bulk_review(&mut conn, &ids, &BankBulkAction::Delete { reason: "duplicate export".into() }).unwrap().applied, 2);
+        assert_eq!(review(&conn, ids[0]).item.status, "deleted");
+        assert_eq!(bulk_review(&mut conn, &ids, &BankBulkAction::Restore).unwrap().applied, 2);
+        assert_ne!(review(&conn, ids[0]).item.status, "deleted");
     }
 
     /// `unreview_bank_slots` minus the Tauri state.
