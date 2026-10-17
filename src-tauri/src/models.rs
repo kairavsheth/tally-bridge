@@ -218,22 +218,87 @@ pub struct HoldingsReportRow {
     pub mapped_by: Option<String>,
 }
 
-/// An uploaded holdings report (one active per company + godown).
+/// A holdings-report **section** assigned to one of a company's godowns (the
+/// report the push checks that godown against).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HoldingsReportInfo {
+    /// The report file's id.
     pub id: i64,
+    pub section: usize,
+    /// The investor / account name the section prints.
+    pub label: Option<String>,
     pub company: String,
     pub godown_guid: String,
     pub godown: String,
     pub file_name: String,
     pub as_of: NaiveDate,
+    /// file | assumed | user
+    pub as_of_source: String,
     pub uploaded_at: String,
+    /// user | clientCode | investor | holdings
+    pub assigned_by: String,
     pub headers: Vec<String>,
     /// Quantity-like columns the user can switch to.
     pub qty_columns: Vec<usize>,
     pub qty_column: usize,
     pub rows: Vec<HoldingsReportRow>,
+}
+
+/// A godown a report section can be assigned to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HoldingsTarget {
+    pub company: String,
+    pub godown_guid: String,
+    pub godown: String,
+}
+
+/// One section of an uploaded holdings report and where it goes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HoldingsReportSection {
+    pub index: usize,
+    pub label: Option<String>,
+    pub client_code: Option<String>,
+    pub rows: usize,
+    /// assigned | unassigned | ignored | superseded
+    pub status: String,
+    pub target: Option<HoldingsTarget>,
+    /// user | clientCode | investor | holdings (when assigned)
+    pub assigned_by: Option<String>,
+    /// Why it is unassigned / superseded.
+    pub note: Option<String>,
+    /// Ranked suggestions, with the share of rows each godown's projection
+    /// agrees with (0–1).
+    pub candidates: Vec<(HoldingsTarget, f64)>,
+}
+
+/// The outcome of uploading one holdings-report file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HoldingsUploadResult {
+    pub file_name: String,
+    pub report_id: Option<i64>,
+    /// Sections (investors / accounts) found in it.
+    pub sections: usize,
+    pub error: Option<String>,
+}
+
+/// An uploaded holdings report file (one may cover several investors).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HoldingsReportFile {
+    pub id: i64,
+    pub file_name: String,
+    pub as_of: NaiveDate,
+    /// file | assumed | user
+    pub as_of_source: String,
+    pub uploaded_at: String,
+    pub headers: Vec<String>,
+    pub qty_columns: Vec<usize>,
+    pub qty_column: usize,
+    pub sections: Vec<HoldingsReportSection>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1783,6 +1848,13 @@ pub struct TradeCompanyPush {
 pub struct TradePushSummary {
     pub companies: Vec<TradeCompanyPush>,
     pub warnings: Vec<String>,
+    /// Every uploaded holdings report, with each section's godown.
+    #[serde(default)]
+    pub reports: Vec<HoldingsReportFile>,
+    /// The godowns a section can be assigned to (those of the companies
+    /// with pending groups).
+    #[serde(default)]
+    pub targets: Vec<HoldingsTarget>,
 }
 
 /// Per-group outcome of a trade-voucher push run.

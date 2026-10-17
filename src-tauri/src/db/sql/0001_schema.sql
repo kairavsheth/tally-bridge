@@ -465,19 +465,32 @@ CREATE TABLE trade_booked_vouchers (
 );
 
 -- Holdings reports (broker / depository statements of holdings) the push
--- matches quantities against, one active report per company + godown.
+-- matches quantities against. One file may hold several investors' holdings
+-- (a combined broker report) or one, split into sections that are matched to
+-- a (company, godown) automatically (client code / investor name / holdings
+-- overlap) or by the user.
 CREATE TABLE trade_holding_reports (
     id INTEGER PRIMARY KEY,
-    company TEXT NOT NULL,                  -- company GUID
-    godown_guid TEXT NOT NULL,
-    godown TEXT NOT NULL,                   -- display label
     file_name TEXT NOT NULL,
     file_hash TEXT NOT NULL,
     as_of TEXT NOT NULL,                    -- the date the holdings are as of
-    report TEXT NOT NULL,                   -- JSON ParsedHoldingReport
+    as_of_source TEXT NOT NULL,             -- file | assumed | user
+    report TEXT NOT NULL,                   -- JSON ParsedHoldingReport (rows + sections)
     qty_column INTEGER NOT NULL,
-    mappings TEXT NOT NULL DEFAULT '{}',    -- JSON {rowIndex: {guid, name}} (user-mapped rows)
+    mappings TEXT NOT NULL DEFAULT '{}',    -- JSON {rowIndex: [stock item GUID, name]} (user-mapped rows)
     uploaded_at TEXT NOT NULL DEFAULT (datetime('now')),
     active INTEGER NOT NULL DEFAULT 1
 );
-CREATE INDEX idx_trade_holding_reports_active ON trade_holding_reports(company, godown_guid, active);
+CREATE INDEX idx_trade_holding_reports_active ON trade_holding_reports(active);
+
+-- The user's decision for one section (absent = matched automatically):
+-- assigned to a company + godown, or ignored.
+CREATE TABLE trade_holding_report_sections (
+    report_id INTEGER NOT NULL REFERENCES trade_holding_reports(id),
+    section INTEGER NOT NULL,
+    company TEXT,                           -- company GUID (NULL when ignored)
+    godown_guid TEXT,
+    godown TEXT,                            -- display label
+    ignored INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (report_id, section)
+);

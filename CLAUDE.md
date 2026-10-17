@@ -55,7 +55,7 @@ Strict layering in the Rust backend (`src-tauri/src/lib.rs` documents it):
 | `commands/` | Tauri IPC handlers. Thin: validate, delegate, map errors. No business logic here. |
 | `csv_import/` | Bank-agnostic statement parsing, signal-based (no per-bank templates). Submodules: `delimiter` (single/multi-char detection), `fixed_width` (column-aligned + multipage statements), `table` (transaction-region isolation, date/amount predicates), `columns` (synonym→data column mapping incl. reference + running balance), `amount` (paise parsing, Cr/Dr), `entity` (account/card no), `balances` (summary opening/closing/totals/counts). `extract_table` isolates the raw table (headers + body + metadata lines) and is the shared layout/region foundation under both `parse` (→`ParsedStatement`) and the expense parser. |
 | `expense/` | Expense-report import. Reuses `csv_import::extract_table`, then `columns` maps the report's columns onto its own targets (date, **account** = "home account", amount, particulars, category, tags, comment; leftover columns → metadata), and `matching` greedily, one-to-one matches rows to imported statement entries by **account+date+amount** (particulars a weak tie-breaker). Pure; DB lookups (`suggest_ledger`, candidate entries) are wired in `commands/expense`. |
-| `trades/` | Trade import (a separate, independent module reusing only the Tally utilities): parses broker **contract notes** — the only source with a full charge breakdown — into **trade groups**. Formats: the Zerodha `<contract_note>` XML export (`zerodha_xml`), contract notes saved as workbooks (`contract_sheet`, via `sheet` = calamine→string grids), and **PDF** contract notes converted to Markdown by an external tool (docling) then parsed by `contract_md` (broker/format-agnostic — keys off two universal table archetypes: per-ISIN WAP summary, or order-level rows). PDF support: `convert` (shells out to the user's configured converter via `spawn_blocking`), `pdf_text` (recovers client metadata from the PDF's own text layer to complement docling's tables), `markdown` (GitHub-table/text block splitter). Shared: `value` (money/rate/qty/date + Cr/Dr parsing), `charges` (charge label → normalized kind), `charge_split` (splitting a group's aggregated charges across its scrips — evenly / proportional-by-value / custom), `holdings` (the push FIFO **replay**: batch draws, same-day cost-suffixed receipt batches, corporate-action lots, projected holdings), `holding_period` (calendar-month LTCG/STCG test + per-instrument-class rule table), `holding_report` (broker-agnostic holdings-report parser for the push quantity gate), `matching` (investor→company incl. FY-suffix disambiguation, broker/shares/charge/godown/stock-item/STCG/LTCG suggestions). Trade `amount` is always derived as `qty × WAP-before-brokerage` (never the printed after-brokerage total), reconciled against the printed pay-in/pay-out obligation. **Capital gains**: charges are per-charge **deductible** (all but STT); on a buy they fold into cost of acquisition, on a sell a separate capital-gains voucher books the LTCG/STCG gain (per-FIFO-batch holding period) against the Shares + capital + STCG/LTCG ledgers. **Only contract notes are imported** (pdf / xml / xlsx / xls / csv / md); transaction *reports* — and with them corporate actions, IPO allotments and off-market transfers — are **parked** (rejected at import; the old `report` parser was removed). `reconcile` checks every parse format-independently (completeness, `qty × rate ≈ amount`, trades vs obligation, obligation − charges vs net); `ai_fix` is the **Claude Code fallback** for files that fail it (see *Trade module*). Pure; DB context is wired in `commands/trades`; persistence in `db/trades.rs`. See *Trade module* below. |
+| `trades/` | Trade import (a separate, independent module reusing only the Tally utilities): parses broker **contract notes** — the only source with a full charge breakdown — into **trade groups**. Formats: the Zerodha `<contract_note>` XML export (`zerodha_xml`), contract notes saved as workbooks (`contract_sheet`, via `sheet` = calamine→string grids), and **PDF** contract notes converted to Markdown by an external tool (docling) then parsed by `contract_md` (broker/format-agnostic — keys off two universal table archetypes: per-ISIN WAP summary, or order-level rows). PDF support: `convert` (shells out to the user's configured converter via `spawn_blocking`), `pdf_text` (recovers client metadata from the PDF's own text layer to complement docling's tables), `markdown` (GitHub-table/text block splitter). Shared: `value` (money/rate/qty/date + Cr/Dr parsing), `charges` (charge label → normalized kind), `charge_split` (splitting a group's aggregated charges across its scrips — evenly / proportional-by-value / custom), `holdings` (the push FIFO **replay**: batch draws, same-day cost-suffixed receipt batches, corporate-action lots, projected holdings), `holding_period` (calendar-month LTCG/STCG test + per-instrument-class rule table), `holding_report` (broker-agnostic holdings-report parser for the push quantity gate — splits a file into per-investor **sections** and reads its as-of date), `holding_match` (which company · godown a report section belongs to: client code → investor name → holdings overlap), `matching` (investor→company incl. FY-suffix disambiguation, broker/shares/charge/godown/stock-item/STCG/LTCG suggestions). Trade `amount` is always derived as `qty × WAP-before-brokerage` (never the printed after-brokerage total), reconciled against the printed pay-in/pay-out obligation. **Capital gains**: charges are per-charge **deductible** (all but STT); on a buy they fold into cost of acquisition, on a sell a separate capital-gains voucher books the LTCG/STCG gain (per-FIFO-batch holding period) against the Shares + capital + STCG/LTCG ledgers. **Only contract notes are imported** (pdf / xml / xlsx / xls / csv / md); transaction *reports* — and with them corporate actions, IPO allotments and off-market transfers — are **parked** (rejected at import; the old `report` parser was removed). `reconcile` checks every parse format-independently (completeness, `qty × rate ≈ amount`, trades vs obligation, obligation − charges vs net); `ai_fix` is the **Claude Code fallback** for files that fail it (see *Trade module*). Pure; DB context is wired in `commands/trades`; persistence in `db/trades.rs`. See *Trade module* below. |
 | `corporate_actions/` | **Corporate actions from the BharatStock API** (pure except `api`): `api` (HTTPS client — `GET /v1/stocks/{ticker}?exchange=` resolve, `GET /v1/stocks/{symbol}/corporate-actions` paged; responses classified quota / invalid key / not found / network), `keys` (rotation across several free-tier keys, 25 requests per key per UTC day), `nse` (**NSE's public corporate-actions feed** — `nseindia.com/api/corporates-corporateActions?index=equities|sme&symbol=`, a symbol's whole history, no key/quota; the primary source), `listings` (NSE's `EQUITY_L`/`SME_EQUITY_L` + BSE's daily bhavcopy — key-less ISIN ↔ NSE/BSE ticker index, downloaded once a day), `isin` (shape + Luhn check digit), `names` (Tally stock name vs API company name agreement), `subject` (API type + subject text → kind; suggested ratio/price), `eligibility` (holding at the close before the ex-date, per godown). `CaActionInputs`/`CaHoldingInputs`, `missing_inputs`, `holding_qty`. DB context in `commands/corporate_actions`, persistence in `db/corporate_actions.rs`. See *Corporate actions module*. |
 | `ingest/` | Import reconciliation (pure logic, given DB/Tally context by the command layer): `entity` (mask-aware account matching), `dedupe` (idempotency keys), `balance` (continuity + per-row running-balance flags, kept-rows-only), `contra` (same-company inter-account transfer detection — narration mentions another account by masked last-4 or full account number, via `account_in_runs`), `fund_transfer` (cross-company transfer detection — same account-number narration signal as contra, counterpart in another company). |
 | `learn/` | **Human-in-the-loop assignment learner** (pure, domain-agnostic, reusable): `clean` (noise stripping + keyword extraction; `name_keywords` keeps short numbers like FY suffixes), `features` (namespaced, weighted, L2-normalised sparse context vectors), `knn` (kNN vote over remembered decisions + idf name match vs the candidate masters; **abstains** on doubt and returns ranked suggestions), `Outcome`/`rewards_for` (review action → signed reward). Masters are labels by **Tally GUID**. Domain adapter for trades: `trades::classify`; persistence: `db::learn`. See *Auto-classify (assignment learner)*. |
@@ -551,22 +551,48 @@ tabs** and a **per-company confirm**. Rebuilt 2026-10-17 around these rules:
   `ALTERED 1`, the voucher keeps its master id, no duplicate). The confirm
   dialog names the re-book count. (Tally exports its own GUID-style REMOTEID,
   not ours — don't look a voucher up by our REMOTEID in an export.)
-- **Holdings gate** (qty only): the user uploads a **holdings report per godown
-  (demat)** — xlsx/xls/csv/tsv/txt, parsed broker-agnostically by
-  `trades::holding_report` (header row with a quantity column + ISIN / symbol /
-  name; every quantity-like column offered, the most total-like preselected and
-  switchable; as-of date editable) and stored in `trade_holding_reports` (one
-  active per company + godown). Report rows map to stock items by the user's
-  mapping, else ISIN (as assigned on trade lines), else NSE/BSE ticker
-  (`ca_stock_items`), else equal name; unmapped rows are listed for manual
-  mapping. **Every** holding of the replayed groups' godowns is compared at the
-  report's as-of close (replayed projection vs report). A pending group pushes
+- **Holdings gate** (qty only): the user uploads **holdings reports** —
+  xlsx/xls/csv/tsv/txt, several at once (`upload_trade_holdings_reports`),
+  stored file-level in `trade_holding_reports`. Brokers differ, so a file is
+  parsed broker-agnostically (`trades::holding_report`: header row with a
+  quantity column + ISIN / symbol / name; every quantity-like column offered,
+  the most total-like preselected and switchable; percentage columns excluded)
+  into **sections**, one per investor / account: a **combined** report (NJ's
+  "Investor Wise Scrip Summary" — an `Investor Name : X` row opens each block,
+  `Sub Total` rows skipped) gives one section per investor; a per-investor
+  statement (Groww — `Name` / `Unique Client Code` above the table) gives one
+  named, coded section; an identity-less export (Zerodha's `holdings.csv`)
+  gives one anonymous section. The **as-of date** is read from the file
+  ("As on Date: 17-10-2026", "… as on 16-10-2026") else its file name, else
+  assumed today and flagged "date assumed — check it" (`as_of_source` file /
+  assumed / user; editable). **Each section is matched to a (company, godown)**
+  (`trades::holding_match::choose`, run live in `commands::trade_vouchers::
+  resolve_sections` over the godowns of every company with pending groups):
+  its **client code** against the godown's groups' `demat` (alphanumerics, or a
+  ≥ 6-digit tail — DP id + client id vs client id), else its **investor name**
+  against the groups' `investor` (same words, honorifics / initials ignored),
+  with the **holdings overlap** (share of the section's rows whose stock and
+  quantity the godown's replayed projection agrees with on the report date)
+  breaking ties between one investor's godowns at several brokers and being
+  the only signal for an anonymous file (≥ 60 % and ≥ 25 points clear). A
+  section that names someone no godown knows is **never** assigned by holdings
+  alone (it stays unassigned, the overlap only ranks suggestions). The user can
+  choose a section's godown or ignore it (`assign_trade_holdings_section` →
+  `trade_holding_report_sections`; only decisions are stored, auto matches are
+  recomputed). Per godown the **newest** report (as-of date, then upload) wins;
+  older sections show *superseded*. Report rows map to stock items by the
+  user's mapping, else ISIN, else symbol (both as assigned on the company's
+  trade lines), else NSE/BSE ticker (`ca_stock_items`), else equal name;
+  unmapped rows are listed for manual mapping. **Every** holding of the
+  replayed groups' godowns is compared at the report's as-of close (replayed
+  projection vs report). A pending group pushes
   only if every holding it moves is **matched** and it is dated on/before the
   report — or the holding is **overridden** (friction: required multi-line
   reason prompt + red confirm; overrides live on the screen until pushed and are
   re-checked server-side; the reason is appended to
   `trade_groups.push_override_comment` of every group pushed under it and shown
-  on the push screen and Classify Trades).
+  on the push screen and Classify Trades). The push recomputes the section
+  matching itself (never trusting the overview).
 - **Partial push**: the push set = verified, renderable pending groups,
   **replayed without the held-back ones** (so nothing pushed ever draws on a
   batch a held-back group would create; a group that goes short without them is
@@ -588,9 +614,13 @@ Tabs:
 - **Stock Summary**: per (stock item, godown) of the replayed groups' godowns —
   Tally now · pending ± · projected (at the report date) · report qty · status
   (matched / mismatch / no report / overridden, with **Override…** / ✕) and the
-  **holding-period class** select (see *Capital-gains voucher*). The holdings
-  reports panel (upload / replace / remove, as-of date, qty column, unmapped
-  rows) sits above both tabs.
+  **holding-period class** select (see *Capital-gains voucher*). Above the
+  companies, the global **Holdings reports** panel lists every uploaded file
+  (as-of date, qty column, remove) with its sections (investor / code · rows ·
+  godown select "Auto — …" / a company · godown with the % of rows that agree
+  / Ignore · status assigned-by / unassigned / ignored / superseded + why);
+  each company card lists its **Godowns checked** (which file / section covers
+  each, unmapped rows to map).
 - **Voucher Preview**: each pending group rendered to a structured
   `TradeVoucherPreview` (party/shares/charge lines + batch allocations) flagged
   *will push* / *held back* (with the unmatched holdings) / *blocked*, plus the
@@ -1273,9 +1303,11 @@ own parent groups are offered too, so the picker works regardless).
 ## Data schema
 
 One baseline migration, `db/sql/0001_schema.sql` (applied by
-`db/migrations.rs`). The history was flattened on 2026-10-15 (and again on 2026-10-17, folding in the trade-push tables) while still
-building v0 (all data was test data, wiped). From the first real release on
-migrations are **forward-only — never edit a shipped file, append a new one**.
+`db/migrations.rs`). The history was flattened on 2026-10-15 (and again on
+2026-10-17, folding in the trade-push tables, then statement voiding and the
+holdings-report sections) while still building v0 (all data was test data,
+wiped). From the first real release on migrations are **forward-only — never
+edit a shipped file, append a new one**.
 
 **Identity rule (see *Tally entity identity* under Domain conventions):**
 every `company` column holds the **company GUID**; ledgers / stock items /
@@ -1391,10 +1423,14 @@ label refreshed by `db::cache::refresh_display_names` and never a key.
   booked_at, PK(group_id, remote_id))` — what is booked in Tally per pushed
   voucher; `fingerprint` = SHA-256 of the GUID-canonical render, compared on
   every push overview to decide a re-book.
-- **`trade_holding_reports`** `(id PK, company, godown_guid, godown, file_name,
-  file_hash, as_of, report JSON (ParsedHoldingReport), qty_column, mappings JSON
-  {row: [guid, name]}, uploaded_at, active)` — holdings reports for the push's
-  quantity gate, one active per company + godown (older ones kept, inactive).
+- **`trade_holding_reports`** `(id PK, file_name, file_hash, as_of,
+  as_of_source, report JSON (ParsedHoldingReport incl. sections), qty_column,
+  mappings JSON {row: [guid, name]}, uploaded_at, active)` — holdings report
+  files for the push's quantity gate (a re-upload of the same file replaces it,
+  keeping its decisions; removed ones kept inactive).
+  **`trade_holding_report_sections`** `(report_id, section, company,
+  godown_guid, godown, ignored, PK(report_id, section))` — the user's decision
+  per section (absent = matched automatically).
 - **`learn_examples`** `(domain, field, company, feature_key, features,
   label_id, label_name, weight, last_outcome, uses, …)` / **`learn_assignments`**
   `(domain, entity_id, slot, field, label_id, label_name, state, confidence,

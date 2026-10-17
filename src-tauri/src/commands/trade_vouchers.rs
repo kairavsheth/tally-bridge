@@ -45,8 +45,9 @@ use tauri::State;
 use crate::db::{cache, trades as tdb};
 use crate::error::{Error, Result};
 use crate::models::{
-    HoldingOverride, HoldingRow, HoldingsReportInfo, HoldingsReportRow, StockBatchBalance, TallyMasterRef,
-    TradeCompanyPush, TradeGroupRow, TradePushSummary, TradeVoucherPreview, TradeVoucherResult,
+    HoldingOverride, HoldingRow, HoldingsReportFile, HoldingsReportInfo, HoldingsReportRow, HoldingsReportSection,
+    HoldingsTarget, HoldingsUploadResult, StockBatchBalance, TallyMasterRef, TradeCompanyPush, TradeGroupRow,
+    TradePushSummary, TradeVoucherPreview, TradeVoucherResult,
 };
 use crate::state::AppState;
 use crate::tally::{LiveMasters, MasterSet};
@@ -192,11 +193,17 @@ struct CompanyData {
     /// (pushed group id, remote id) -> last pushed XML, for groups pushed
     /// before booked vouchers were recorded.
     legacy_xml: HashMap<(i64, String), String>,
-    reports: Vec<tdb::StoredHoldingReport>,
+    /// The holdings-report sections assigned to this company's godowns (one
+    /// per godown at most; filled by [`resolve_sections`]).
+    reports: Vec<AssignedSection>,
+    /// Godown GUID -> (investor names, demat / client codes) on its groups.
+    identities: HashMap<String, (Vec<String>, Vec<String>)>,
     /// Stock item GUID -> instrument class override.
     classes: HashMap<String, InstrumentClass>,
     /// ISIN -> stock item GUID (from assigned trade lines).
     isin_items: HashMap<String, String>,
+    /// Symbol -> stock item GUID (from assigned trade lines).
+    symbol_items: HashMap<String, String>,
     /// Stock item GUID -> (NSE, BSE) tickers.
     tickers: Vec<(String, Option<String>, Option<String>)>,
 }
@@ -251,9 +258,11 @@ fn load_company(conn: &rusqlite::Connection, company: &str) -> Result<Option<Com
         groups,
         booked,
         legacy_xml,
-        reports: tdb::holding_reports(conn, company)?,
+        reports: Vec::new(),
+        identities: tdb::godown_identities(conn, company)?,
         classes: load_classes(conn)?,
         isin_items: tdb::isin_stock_items(conn, company)?,
+        symbol_items: tdb::symbol_stock_items(conn, company)?,
         tickers,
     }))
 }
@@ -298,16 +307,35 @@ fn hkey(item: &str, godown: &str) -> (String, String) {
     (norm_item(item), godown.to_string())
 }
 
-/// Map the report's rows to stock items: the user's mapping, else the ISIN
-/// (as assigned on trade lines), else an NSE/BSE ticker, else the stock item
-/// name equal to the row's symbol / name.
-fn map_report_rows(r: &tdb::StoredHoldingReport, data: &CompanyData, live: &LiveMasters) -> Vec<HoldingsReportRow> {
+/// A holdings-report section assigned to one godown of a company.
+#[derive(Debug, Clone)]
+struct AssignedSection {
+    report: tdb::StoredHoldingReport,
+    section: usize,
+    label: Option<String>,
+    godown_guid: String,
+    godown: String,
+    /// user | clientCode | investor | holdings
+    assigned_by: String,
+}
+
+/// Map a section's rows to the company's stock items: the user's mapping,
+/// else the ISIN (as assigned on trade lines), else the symbol (as traded),
+/// else an NSE/BSE ticker, else the stock item name equal to the row's
+/// symbol / name.
+fn map_report_rows(
+    r: &tdb::StoredHoldingReport,
+    range: std::ops::Range<usize>,
+    data: &CompanyData,
+    live: &LiveMasters,
+) -> Vec<HoldingsReportRow> {
     let by_name: HashMap<String, &TallyMasterRef> =
         live.stock_item_list.iter().map(|m| (norm_item(&m.name), m)).collect();
     let name_of = |guid: &str| live.stock_item(guid).ok().map(str::to_string);
     r.report
         .holdings(r.qty_column)
         .into_iter()
+        .filter(|h| range.contains(&h.index))
         .map(|h| {
             let mut mapped: Option<(String, String, &str)> = None;
             if let Some((guid, label)) = r.mappings.get(&h.index) {
@@ -317,6 +345,13 @@ fn map_report_rows(r: &tdb::StoredHoldingReport, data: &CompanyData, live: &Live
                 if let Some(guid) = h.isin.as_deref().and_then(|i| data.isin_items.get(&i.to_ascii_uppercase())) {
                     if let Some(n) = name_of(guid) {
                         mapped = Some((guid.clone(), n, "isin"));
+                    }
+                }
+            }
+            if mapped.is_none() {
+                if let Some(guid) = h.symbol.as_deref().and_then(|s| data.symbol_items.get(&s.trim().to_ascii_uppercase())) {
+                    if let Some(n) = name_of(guid) {
+                        mapped = Some((guid.clone(), n, "symbol"));
                     }
                 }
             }
@@ -437,9 +472,11 @@ fn analyse(data: &CompanyData, tally: &TallyData, overrides: &[HoldingOverride])
     // godown name -> (as_of, item key -> (item, report qty))
     type ReportQty = HashMap<(String, String), (String, i64)>;
     let mut report_qty: HashMap<String, (NaiveDate, ReportQty)> = HashMap::new();
-    for r in &data.reports {
-        let godown = live.godown(&r.godown_guid).map(str::to_string).unwrap_or_else(|_| r.godown.clone());
-        let rows = map_report_rows(r, data, live);
+    for a in &data.reports {
+        let r = &a.report;
+        let godown = live.godown(&a.godown_guid).map(str::to_string).unwrap_or_else(|_| a.godown.clone());
+        let sec = &r.report.sections()[a.section];
+        let rows = map_report_rows(r, sec.start..sec.end, data, live);
         let mut q: HashMap<(String, String), (String, i64)> = HashMap::new();
         for row in &rows {
             if let Some(item) = row.stock_item.as_deref() {
@@ -449,12 +486,16 @@ fn analyse(data: &CompanyData, tally: &TallyData, overrides: &[HoldingOverride])
         report_qty.insert(godown.clone(), (r.as_of, q));
         reports.push(HoldingsReportInfo {
             id: r.id,
-            company: r.company.clone(),
-            godown_guid: r.godown_guid.clone(),
+            section: a.section,
+            label: a.label.clone(),
+            company: data.company.clone(),
+            godown_guid: a.godown_guid.clone(),
             godown,
             file_name: r.file_name.clone(),
             as_of: r.as_of,
+            as_of_source: r.as_of_source.clone(),
             uploaded_at: r.uploaded_at.clone(),
+            assigned_by: a.assigned_by.clone(),
             headers: r.report.headers.clone(),
             qty_columns: r.report.qty_columns.clone(),
             qty_column: r.qty_column,
@@ -751,6 +792,197 @@ fn check_overrides(overrides: &[HoldingOverride]) -> Result<()> {
     Ok(())
 }
 
+// --- Holdings-report sections -> godowns ------------------------------------
+
+/// The full replay of one company (every group in its window), name-resolved
+/// — the projection a report section is compared against.
+fn full_plan(data: &CompanyData, tally: &TallyData) -> FifoPlan {
+    let resolved: Vec<TradeGroupRow> = data.groups.iter().map(|g| resolve_group(g, &tally.live).0).collect();
+    fifo_allocate(&tally.snapshot, &resolved)
+}
+
+/// Every godown a section can go to: those the companies' groups book into.
+fn targets_of(companies: &[(CompanyData, TallyData)]) -> Vec<HoldingsTarget> {
+    let mut out: Vec<HoldingsTarget> = Vec::new();
+    for (data, tally) in companies {
+        for g in &data.groups {
+            let Some(guid) = g.godown_guid.as_deref().filter(|s| !s.is_empty()) else { continue };
+            if out.iter().any(|t| t.company == data.company && t.godown_guid == guid) {
+                continue;
+            }
+            let godown = tally.live.godown(guid).map(str::to_string).unwrap_or_else(|_| g.godown.clone().unwrap_or_default());
+            out.push(HoldingsTarget { company: data.company.clone(), godown_guid: guid.to_string(), godown });
+        }
+    }
+    out
+}
+
+/// Resolve every report section to a godown — the user's decision, else the
+/// automatic match (`trades::holding_match`) — keep the **newest** report
+/// (as-of date, then upload) per godown, and hand each company its assigned
+/// sections. Returns the files with every section's verdict for the screen.
+fn resolve_sections(
+    companies: &mut [(CompanyData, TallyData)],
+    reports: &[tdb::StoredHoldingReport],
+) -> (Vec<HoldingsReportFile>, Vec<HoldingsTarget>) {
+    use crate::trades::holding_match::{choose, overlap, same_code, same_investor, Candidate};
+    let targets = targets_of(companies);
+    let plans: Vec<FifoPlan> = companies.iter().map(|(d, t)| full_plan(d, t)).collect();
+    let company_ix: HashMap<String, usize> =
+        companies.iter().enumerate().map(|(i, (d, _))| (d.company.clone(), i)).collect();
+
+    // (report position, section) -> (target index, assigned_by)
+    let mut chosen: Vec<((usize, usize), usize, String)> = Vec::new();
+    let mut files: Vec<HoldingsReportFile> = Vec::new();
+    for (ri, r) in reports.iter().enumerate() {
+        let mut sections = Vec::new();
+        for (si, sec) in r.report.sections().iter().enumerate() {
+            let mut out = HoldingsReportSection {
+                index: si,
+                label: sec.label.clone(),
+                client_code: sec.client_code.clone(),
+                rows: sec.end - sec.start,
+                status: "unassigned".into(),
+                target: None,
+                assigned_by: None,
+                note: None,
+                candidates: Vec::new(),
+            };
+            // Each candidate godown: identity from the books, overlap from the
+            // replay at the report date.
+            let cands: Vec<Candidate> = targets
+                .iter()
+                .map(|t| {
+                    let ci = company_ix[&t.company];
+                    let (data, tally) = &companies[ci];
+                    let (investors, codes) = data.identities.get(&t.godown_guid).cloned().unwrap_or_default();
+                    let rows: Vec<(Option<String>, i64)> = map_report_rows(r, sec.start..sec.end, data, &tally.live)
+                        .into_iter()
+                        .map(|row| (row.stock_item, row.qty))
+                        .collect();
+                    let ov = overlap(&rows, |item| plans[ci].qty_at(item, &t.godown, Some(r.as_of), |_| true));
+                    Candidate { investors, codes, overlap: ov }
+                })
+                .collect();
+            let verdict = choose(sec.label.as_deref(), sec.client_code.as_deref(), &cands);
+            out.candidates = verdict.ranked.iter().map(|&i| (targets[i].clone(), cands[i].overlap)).collect();
+            match r.decisions.get(&si) {
+                Some(tdb::SectionDecision::Ignored) => out.status = "ignored".into(),
+                Some(tdb::SectionDecision::Assigned { company, godown_guid, godown }) => {
+                    match targets.iter().position(|t| &t.company == company && &t.godown_guid == godown_guid) {
+                        Some(ti) => chosen.push(((ri, si), ti, "user".into())),
+                        None => {
+                            out.status = "assigned".into();
+                            out.assigned_by = Some("user".into());
+                            out.target = Some(HoldingsTarget {
+                                company: company.clone(),
+                                godown_guid: godown_guid.clone(),
+                                godown: godown.clone(),
+                            });
+                            out.note = Some("that godown has nothing pending to push".into());
+                        }
+                    }
+                }
+                None => match (verdict.chosen, verdict.by) {
+                    (Some(ti), Some(by)) => chosen.push(((ri, si), ti, by.as_str().to_string())),
+                    _ => {
+                        let known = cands.iter().any(|c| {
+                            sec.label.as_deref().is_some_and(|l| c.investors.iter().any(|i| same_investor(l, i)))
+                                || sec.client_code.as_deref().is_some_and(|k| c.codes.iter().any(|x| same_code(k, x)))
+                        });
+                        out.note = Some(match (&sec.label, &sec.client_code) {
+                            (None, None) => "the file names no investor and no godown's holdings clearly match — choose its godown".into(),
+                            _ if !known => "no godown with pending trades belongs to this investor — ignore it or choose a godown".into(),
+                            _ => "this investor has several godowns and the holdings don't tell them apart — choose one".into(),
+                        })
+                    }
+                },
+            }
+            sections.push(out);
+        }
+        files.push(HoldingsReportFile {
+            id: r.id,
+            file_name: r.file_name.clone(),
+            as_of: r.as_of,
+            as_of_source: r.as_of_source.clone(),
+            uploaded_at: r.uploaded_at.clone(),
+            headers: r.report.headers.clone(),
+            qty_columns: r.report.qty_columns.clone(),
+            qty_column: r.qty_column,
+            sections,
+        });
+    }
+
+    // Newest report per godown wins (`reports` is newest first); a user
+    // assignment beats an automatic one on the same report date.
+    chosen.sort_by(|a, b| {
+        let (ra, rb) = (&reports[a.0 .0], &reports[b.0 .0]);
+        rb.as_of
+            .cmp(&ra.as_of)
+            .then((b.2 == "user").cmp(&(a.2 == "user")))
+            .then(rb.id.cmp(&ra.id))
+    });
+    let mut taken: HashMap<usize, (usize, usize)> = HashMap::new();
+    for ((ri, si), ti, by) in chosen {
+        let sec = &mut files[ri].sections[si];
+        sec.target = Some(targets[ti].clone());
+        sec.assigned_by = Some(by.clone());
+        if let Some(&(wr, _)) = taken.get(&ti) {
+            sec.status = "superseded".into();
+            sec.note = Some(format!(
+                "{} (as of {}) is used for this godown",
+                reports[wr].file_name,
+                reports[wr].as_of.format("%d-%m-%Y")
+            ));
+            continue;
+        }
+        sec.status = "assigned".into();
+        taken.insert(ti, (ri, si));
+        let t = &targets[ti];
+        let ci = company_ix[&t.company];
+        companies[ci].0.reports.push(AssignedSection {
+            report: reports[ri].clone(),
+            section: si,
+            label: reports[ri].report.sections()[si].label.clone(),
+            godown_guid: t.godown_guid.clone(),
+            godown: t.godown.clone(),
+            assigned_by: by,
+        });
+    }
+    (files, targets)
+}
+
+/// Everything a push overview / push needs: every company with pending groups
+/// (with its Tally side, or why it's unreachable) and the resolved reports.
+struct Gathered {
+    companies: Vec<(CompanyData, TallyData)>,
+    unreachable: Vec<(CompanyData, String)>,
+    reports: Vec<HoldingsReportFile>,
+    targets: Vec<HoldingsTarget>,
+}
+
+async fn gather(state: &AppState) -> Result<Gathered> {
+    let (datas, reports) = with_db(state, |conn| {
+        let mut out = Vec::new();
+        for company in tdb::companies_with_pending(conn)? {
+            if let Some(d) = load_company(conn, &company)? {
+                out.push(d);
+            }
+        }
+        Ok((out, tdb::holding_reports(conn)?))
+    })?;
+    let mut companies = Vec::new();
+    let mut unreachable = Vec::new();
+    for data in datas {
+        match load_tally(state, &data).await {
+            Ok(t) => companies.push((data, t)),
+            Err(e) => unreachable.push((data, e.to_string())),
+        }
+    }
+    let (reports, targets) = resolve_sections(&mut companies, &reports);
+    Ok(Gathered { companies, unreachable, reports, targets })
+}
+
 // --- Commands ----------------------------------------------------------------
 
 /// Overview for the Push Trades to Tally screen: per company with pending
@@ -763,35 +995,25 @@ pub async fn trade_push_overview(
 ) -> Result<TradePushSummary> {
     let overrides = overrides.unwrap_or_default();
     check_overrides(&overrides)?;
-    let datas = with_db(&state, |conn| {
-        let mut out = Vec::new();
-        for company in tdb::companies_with_pending(conn)? {
-            if let Some(d) = load_company(conn, &company)? {
-                out.push(d);
-            }
-        }
-        Ok(out)
-    })?;
-
-    let mut companies = Vec::with_capacity(datas.len());
+    let g = gather(&state).await?;
+    let mut companies = Vec::new();
     let mut warnings = Vec::new();
-    for data in datas {
-        let label = with_db(&state, |c| Ok(cache::company_label(c, &data.company)))?;
-        match load_tally(&state, &data).await {
-            Ok(tally) => companies.push(analyse(&data, &tally, &overrides).push),
-            Err(e) => {
-                warnings.push(format!("could not read {label} from Tally ({e}); its vouchers can't be pushed until it's reachable"));
-                companies.push(unavailable(&data, format!("Tally unreachable: {e}")));
-            }
-        }
+    for (data, tally) in &g.companies {
+        companies.push(analyse(data, tally, &overrides).push);
     }
-    Ok(TradePushSummary { companies, warnings })
+    for (data, e) in &g.unreachable {
+        let label = with_db(&state, |c| Ok(cache::company_label(c, &data.company)))?;
+        warnings.push(format!("could not read {label} from Tally ({e}); its vouchers can't be pushed until it's reachable"));
+        companies.push(unavailable(data, format!("Tally unreachable: {e}")));
+    }
+    Ok(TradePushSummary { companies, warnings, reports: g.reports, targets: g.targets })
 }
 
 /// Push one company (GUID): create the verified pending vouchers and re-book
 /// the pushed ones whose allocation changed, chronologically. Everything is
-/// re-fetched and re-computed here (never trusting a stale preview). Each
-/// success is acknowledged immediately; the run stops at the first failure.
+/// re-fetched and re-computed here (never trusting a stale preview) —
+/// including which report section checks which godown. Each success is
+/// acknowledged immediately; the run stops at the first failure.
 #[tauri::command]
 pub async fn push_trade_vouchers(
     state: State<'_, AppState>,
@@ -800,11 +1022,14 @@ pub async fn push_trade_vouchers(
 ) -> Result<Vec<TradeVoucherResult>> {
     let overrides = overrides.unwrap_or_default();
     check_overrides(&overrides)?;
-    let Some(data) = with_db(&state, |conn| load_company(conn, &company))? else {
+    let g = gather(&state).await?;
+    if let Some((_, e)) = g.unreachable.iter().find(|(d, _)| d.company == company) {
+        return Err(Error::Tally(e.clone()));
+    }
+    let Some((data, tally)) = g.companies.iter().find(|(d, _)| d.company == company) else {
         return Ok(Vec::new());
     };
-    let tally = load_tally(&state, &data).await?;
-    let analysis = analyse(&data, &tally, &overrides);
+    let analysis = analyse(data, tally, &overrides);
     if analysis.items.is_empty() {
         return Err(Error::InvalidInput(
             "nothing is ready to push for this company — match the holdings (or override) and resolve the blockers first"
@@ -865,34 +1090,71 @@ pub async fn push_trade_vouchers(
     Ok(results)
 }
 
-/// Upload a holdings report for one company + godown (it replaces the
-/// godown's previous report). `as_of` is the date the holdings are as of.
+/// Upload holdings reports (several files at once; one file may cover several
+/// investors). The as-of date is read from each file, else assumed today
+/// (flagged so the user confirms it). Each file's outcome is reported; a file
+/// that doesn't parse doesn't stop the others.
 #[tauri::command]
-pub fn upload_trade_holdings_report(
+pub fn upload_trade_holdings_reports(
     state: State<'_, AppState>,
-    company: String,
-    godown_guid: String,
-    path: String,
-    as_of: NaiveDate,
-) -> Result<i64> {
-    let path = std::path::PathBuf::from(path);
-    let bytes = std::fs::read(&path)?;
-    let report = crate::trades::holding_report::parse(&path, &bytes)?;
-    let file_name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-    let hash = sha256_hex_bytes(&bytes);
-    with_db(&state, |conn| {
-        let (godowns, _) = cache::read_godowns(conn, &company)?;
-        let godown = godowns
-            .iter()
-            .find(|g| g.guid == godown_guid)
-            .map(|g| g.name.clone())
-            .ok_or_else(|| Error::InvalidInput("unknown godown — refresh the push screen".into()))?;
-        tdb::save_holding_report(conn, &company, &godown_guid, &godown, &file_name, &hash, as_of, &report)
-    })
+    paths: Vec<String>,
+) -> Result<Vec<HoldingsUploadResult>> {
+    let today = chrono::Local::now().date_naive();
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let path = std::path::PathBuf::from(path);
+        let file_name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        let parsed = std::fs::read(&path)
+            .map_err(Error::from)
+            .and_then(|bytes| Ok((crate::trades::holding_report::parse(&path, &bytes)?, sha256_hex_bytes(&bytes))));
+        let result = parsed.and_then(|(report, hash)| {
+            let (as_of, source) = match report.as_of {
+                Some(d) => (d, "file"),
+                None => (today, "assumed"),
+            };
+            with_db(&state, |conn| tdb::save_holding_report(conn, &file_name, &hash, as_of, source, &report))
+                .map(|id| (id, report.sections().len()))
+        });
+        out.push(match result {
+            Ok((id, sections)) => HoldingsUploadResult { file_name, report_id: Some(id), sections, error: None },
+            Err(e) => HoldingsUploadResult { file_name, report_id: None, sections: 0, error: Some(e.to_string()) },
+        });
+    }
+    Ok(out)
 }
 
 fn sha256_hex_bytes(b: &[u8]) -> String {
     Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Assign a report section to a company's godown, ignore it, or (neither)
+/// return it to the automatic match.
+#[tauri::command]
+pub fn assign_trade_holdings_section(
+    state: State<'_, AppState>,
+    id: i64,
+    section: usize,
+    company: Option<String>,
+    godown_guid: Option<String>,
+    ignored: bool,
+) -> Result<()> {
+    with_db(&state, |conn| {
+        let decision = match (ignored, company, godown_guid) {
+            (true, _, _) => Some(tdb::SectionDecision::Ignored),
+            (false, Some(company), Some(godown_guid)) => {
+                let (godowns, _) = cache::read_godowns(conn, &company)?;
+                let godown = godowns
+                    .iter()
+                    .find(|g| g.guid == godown_guid)
+                    .map(|g| g.name.clone())
+                    .ok_or_else(|| Error::InvalidInput("unknown godown — refresh the push screen".into()))?;
+                Some(tdb::SectionDecision::Assigned { company, godown_guid, godown })
+            }
+            (false, None, None) => None,
+            _ => return Err(Error::InvalidInput("choose both the company and the godown".into())),
+        };
+        tdb::set_section_decision(conn, id, section, decision.as_ref())
+    })
 }
 
 /// Change a holdings report's quantity column / as-of date, or map one of
@@ -1047,30 +1309,52 @@ mod tests {
         }]
     }
 
-    fn report(qty: i64, as_of: &str) -> tdb::StoredHoldingReport {
+    /// A stored report of (ISIN, qty) rows split into (label, code, start, end) sections.
+    fn stored(id: i64, rows: &[(&str, i64)], sections: &[(Option<&str>, Option<&str>, usize, usize)], as_of: &str) -> tdb::StoredHoldingReport {
         tdb::StoredHoldingReport {
-            id: 7,
-            company: "c1".into(),
-            godown_guid: "c1-g1".into(),
-            godown: "NJ Demat".into(),
-            file_name: "h.csv".into(),
+            id,
+            file_name: format!("h{id}.xlsx"),
             as_of: NaiveDate::parse_from_str(as_of, "%Y-%m-%d").unwrap(),
+            as_of_source: "file".into(),
             report: ParsedHoldingReport {
                 headers: vec!["ISIN".into(), "Qty".into()],
-                rows: vec![vec!["INE062A01020".into(), qty.to_string()]],
+                rows: rows.iter().map(|(i, q)| vec![i.to_string(), q.to_string()]).collect(),
                 isin_col: Some(0),
                 symbol_col: None,
                 name_col: None,
                 qty_columns: vec![1],
                 qty_col: 1,
+                sections: sections
+                    .iter()
+                    .map(|(l, c, s, e)| crate::trades::holding_report::ReportSection {
+                        label: l.map(Into::into),
+                        client_code: c.map(Into::into),
+                        start: *s,
+                        end: *e,
+                    })
+                    .collect(),
+                as_of: None,
             },
             qty_column: 1,
             mappings: HashMap::new(),
             uploaded_at: String::new(),
+            decisions: HashMap::new(),
         }
     }
 
-    fn data(groups: Vec<TradeGroupRow>, reports: Vec<tdb::StoredHoldingReport>) -> CompanyData {
+    /// One SBIN report section assigned to c1's NJ Demat godown.
+    fn report(qty: i64, as_of: &str) -> AssignedSection {
+        AssignedSection {
+            report: stored(7, &[("INE062A01020", qty)], &[], as_of),
+            section: 0,
+            label: None,
+            godown_guid: "c1-g1".into(),
+            godown: "NJ Demat".into(),
+            assigned_by: "user".into(),
+        }
+    }
+
+    fn data(groups: Vec<TradeGroupRow>, reports: Vec<AssignedSection>) -> CompanyData {
         let replay_from = groups.iter().filter(|g| g.tally_voucher_id.is_none()).map(|g| g.trade_date).min().unwrap();
         let booked = groups.iter().filter(|g| g.tally_voucher_id.is_some()).map(|g| (g.id, Vec::new())).collect();
         CompanyData {
@@ -1080,10 +1364,137 @@ mod tests {
             booked,
             legacy_xml: HashMap::new(),
             reports,
+            identities: [("c1-g1".to_string(), (vec!["KISHAN DESAI".to_string()], vec![]))].into(),
             classes: HashMap::new(),
             isin_items: [("INE062A01020".to_string(), "c1-s1".to_string())].into(),
+            symbol_items: HashMap::new(),
             tickers: Vec::new(),
         }
+    }
+
+    /// A second company `c2` (investor "Anjali Desai", godown "Zerodha")
+    /// holding `qty` SBIN with one pending buy.
+    fn company_c2(qty: i64) -> (CompanyData, TallyData) {
+        let mut g = ready(50, "2026-04-01", vec![line(51, "buy", 1, 8_000_000)], false);
+        g.company = Some("c2".into());
+        g.investor = "Anjali Desai".into();
+        g.godown_guid = Some("c2-g1".into());
+        for t in &mut g.trades {
+            t.stock_item_guid = Some("c2-s1".into());
+        }
+        g.shares_ledger_guid = Some("c2-sh".into());
+        let mut d = data(vec![g], vec![]);
+        d.company = "c2".into();
+        d.identities = [("c2-g1".to_string(), (vec!["ANJALI DESAI".to_string()], vec!["1208160012345678".to_string()]))].into();
+        d.isin_items = [("INE062A01020".to_string(), "c2-s1".to_string())].into();
+        let live = LiveMasters::from_lists(
+            LiveCompany { guid: "c2".into(), name: "Anjali".into() },
+            vec![TallyLedger { guid: "c2-sh".into(), name: "Shares".into(), ..Default::default() }],
+            vec![TallyMasterRef { guid: "c2-s1".into(), name: "SBI".into(), ..Default::default() }],
+            vec![TallyMasterRef { guid: "c2-g1".into(), name: "Zerodha".into(), ..Default::default() }],
+        );
+        let snap = vec![StockBatchBalance {
+            stock_item: "SBI".into(),
+            godown: Some("Zerodha".into()),
+            batch: "20200101 Pur".into(),
+            acquired: NaiveDate::from_ymd_opt(2020, 1, 1),
+            qty: qty - 1,
+            rate: 0,
+            value: 0,
+        }];
+        (d, TallyData { live, snapshot: snap.clone(), current: snap })
+    }
+
+    /// Company c1 (investor "X", godown "NJ Demat") holding `qty` SBIN after
+    /// its one pending buy of 10.
+    fn company_c1(qty: i64) -> (CompanyData, TallyData) {
+        let buy = ready(1, "2026-04-01", vec![line(1, "buy", 10, 8_000_000)], false);
+        (data(vec![buy], vec![]), TallyData { live: live(), snapshot: snapshot(qty - 10), current: snapshot(qty - 10) })
+    }
+
+    #[test]
+    fn a_combined_report_routes_each_investor_section_to_its_company() {
+        // NJ-style: one file, one section per investor.
+        let r = stored(
+            1,
+            &[("INE062A01020", 15), ("INE062A01020", 30)],
+            &[(Some("Kishan Desai"), None, 0, 1), (Some("Anjali Desai"), None, 1, 2)],
+            "2026-04-30",
+        );
+        let mut cs = vec![company_c1(15), company_c2(30)];
+        let (files, targets) = resolve_sections(&mut cs, &[r]);
+        assert_eq!(targets.len(), 2);
+        let s = &files[0].sections;
+        assert_eq!((s[0].status.as_str(), s[0].assigned_by.as_deref()), ("assigned", Some("investor")));
+        assert_eq!(s[0].target.as_ref().unwrap().godown_guid, "c1-g1");
+        assert_eq!(s[1].target.as_ref().unwrap().godown_guid, "c2-g1");
+        assert_eq!((cs[0].0.reports.len(), cs[1].0.reports.len()), (1, 1));
+        // And c1's push is then checked against its own section only.
+        let (d, t) = &cs[0];
+        let a = analyse(d, t, &[]);
+        assert_eq!(a.push.holdings[0].status, "matched");
+        assert_eq!(a.items.len(), 1);
+    }
+
+    #[test]
+    fn a_client_code_or_the_holdings_identify_a_file_without_a_name() {
+        // Groww-style: a client code that is the tail of c2's demat id.
+        let coded = stored(1, &[("INE062A01020", 30)], &[(None, Some("12345678"), 0, 1)], "2026-04-30");
+        let mut cs = vec![company_c1(15), company_c2(30)];
+        let (files, _) = resolve_sections(&mut cs, &[coded]);
+        assert_eq!(files[0].sections[0].assigned_by.as_deref(), Some("clientCode"));
+        assert_eq!(files[0].sections[0].target.as_ref().unwrap().godown_guid, "c2-g1");
+
+        // Zerodha-style: no identity; the quantities only agree with c1.
+        let anon = stored(2, &[("INE062A01020", 15)], &[], "2026-04-30");
+        let mut cs = vec![company_c1(15), company_c2(30)];
+        let (files, _) = resolve_sections(&mut cs, &[anon]);
+        let s = &files[0].sections[0];
+        assert_eq!((s.status.as_str(), s.assigned_by.as_deref()), ("assigned", Some("holdings")));
+        assert_eq!(s.target.as_ref().unwrap().godown_guid, "c1-g1");
+    }
+
+    #[test]
+    fn an_unknown_investor_stays_unassigned_and_the_user_decides() {
+        let r = stored(1, &[("INE062A01020", 15)], &[(Some("Rita Navin Desai"), None, 0, 1)], "2026-04-30");
+        let mut cs = vec![company_c1(15), company_c2(30)];
+        let (files, _) = resolve_sections(&mut cs, &[r.clone()]);
+        let s = &files[0].sections[0];
+        assert_eq!(s.status, "unassigned");
+        assert!(cs.iter().all(|(d, _)| d.reports.is_empty()));
+        // Ranked suggestion: c1 (its holdings agree).
+        assert_eq!(s.candidates[0].0.godown_guid, "c1-g1");
+
+        // The user assigns it to c1 / ignores it.
+        let mut assigned = r.clone();
+        assigned.decisions.insert(0, tdb::SectionDecision::Assigned {
+            company: "c1".into(),
+            godown_guid: "c1-g1".into(),
+            godown: "NJ Demat".into(),
+        });
+        let mut cs = vec![company_c1(15), company_c2(30)];
+        let (files, _) = resolve_sections(&mut cs, &[assigned]);
+        assert_eq!(files[0].sections[0].assigned_by.as_deref(), Some("user"));
+        assert_eq!(cs[0].0.reports.len(), 1);
+
+        let mut ignored = r;
+        ignored.decisions.insert(0, tdb::SectionDecision::Ignored);
+        let mut cs = vec![company_c1(15), company_c2(30)];
+        let (files, _) = resolve_sections(&mut cs, &[ignored]);
+        assert_eq!(files[0].sections[0].status, "ignored");
+    }
+
+    #[test]
+    fn the_newest_report_for_a_godown_wins() {
+        // `holding_reports` returns newest first.
+        let newer = stored(2, &[("INE062A01020", 15)], &[(Some("Kishan Desai"), None, 0, 1)], "2026-04-30");
+        let older = stored(1, &[("INE062A01020", 5)], &[(Some("Kishan Desai"), None, 0, 1)], "2026-04-02");
+        let mut cs = vec![company_c1(15)];
+        let (files, _) = resolve_sections(&mut cs, &[newer, older]);
+        assert_eq!(files[0].sections[0].status, "assigned");
+        assert_eq!(files[1].sections[0].status, "superseded");
+        assert_eq!(cs[0].0.reports.len(), 1);
+        assert_eq!(cs[0].0.reports[0].report.id, 2);
     }
 
     #[test]

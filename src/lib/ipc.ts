@@ -63,6 +63,7 @@ import type {
   TallyConnection,
   TradePushSummary,
   HoldingOverride,
+  HoldingsUploadResult,
   InstrumentClass,
   TradeVoucherResult,
   VoucherResult,
@@ -549,17 +550,30 @@ export function pushTradeVouchers(
 }
 
 /**
- * Upload a holdings report (broker / depository holdings statement) for one
- * company + godown; it replaces the godown's previous report. `asOf` is the
- * ISO date the holdings are as of. Returns the report id.
+ * Upload holdings reports (several files at once; a file may cover several
+ * investors — its sections are matched to godowns automatically). The as-of
+ * date is read from the file, else assumed today. Per-file outcomes.
  */
-export function uploadTradeHoldingsReport(
-  company: string,
-  godownGuid: string,
-  path: string,
-  asOf: string,
-): Promise<number> {
-  return invoke("upload_trade_holdings_report", { company, godownGuid, path, asOf });
+export function uploadTradeHoldingsReports(paths: string[]): Promise<HoldingsUploadResult[]> {
+  return invoke("upload_trade_holdings_reports", { paths });
+}
+
+/** Assign a report section to a company's godown, ignore it, or (neither)
+ *  return it to the automatic match. */
+export function assignTradeHoldingsSection(args: {
+  id: number;
+  section: number;
+  company?: string | null;
+  godownGuid?: string | null;
+  ignored?: boolean;
+}): Promise<void> {
+  return invoke("assign_trade_holdings_section", {
+    id: args.id,
+    section: args.section,
+    company: args.company ?? null,
+    godownGuid: args.godownGuid ?? null,
+    ignored: args.ignored ?? false,
+  });
 }
 
 /** Change a holdings report's quantity column / as-of date, or map one row

@@ -35,6 +35,7 @@ pub mod contract_md;
 mod contract_sheet;
 pub mod convert;
 pub mod holding_period;
+pub mod holding_match;
 pub mod holding_report;
 pub mod holdings;
 mod markdown;

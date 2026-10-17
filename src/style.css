@@ -3155,6 +3155,12 @@ button.txn-ref {
   flex-direction: column;
   gap: 6px;
 }
+.push-reports-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 12px;
+}
 .push-reports h3 {
   font-size: 13px;
   margin: 0;

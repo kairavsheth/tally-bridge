@@ -3,7 +3,8 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   tradePushOverview,
   pushTradeVouchers,
-  uploadTradeHoldingsReport,
+  uploadTradeHoldingsReports,
+  assignTradeHoldingsSection,
   updateTradeHoldingsReport,
   removeTradeHoldingsReport,
   setTradeInstrumentClass,
@@ -12,7 +13,11 @@ import {
 import type {
   HoldingOverride,
   HoldingRow,
+  HoldingsReportFile,
   HoldingsReportInfo,
+  HoldingsReportSection,
+  HoldingsTarget,
+  SectionAssignedBy,
   InstrumentClass,
   TallyMasterRef,
   TradeCompanyPush,
@@ -67,12 +72,6 @@ function formatDate(iso: string | null): string {
   const d = new Date(iso + "T00:00:00");
   if (isNaN(d.getTime())) return iso;
   return d.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
-}
-
-function todayIso(): string {
-  const d = new Date();
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
 const sameKey = (o: HoldingOverride, company: string, godown: string, item: string) =>
@@ -244,10 +243,199 @@ function StockSummaryTable(props: {
   );
 }
 
-/** One godown's holdings report: upload / replace / remove, the quantity
- *  column and as-of date, and mapping of rows no stock item was found for. */
-function ReportPanel(props: {
-  company: string;
+const ASSIGNED_BY: Record<SectionAssignedBy, string> = {
+  user: "chosen by you",
+  clientCode: "matched by client code",
+  investor: "matched by investor name",
+  holdings: "matched by its holdings",
+};
+
+const targetKey = (t: HoldingsTarget) => `${t.company}|${t.godownGuid}`;
+
+/** Every uploaded holdings report file and where each of its sections (one
+ *  per investor / account) goes: upload, as-of date, quantity column, and
+ *  per-section godown (auto-matched, chosen, or ignored). */
+function HoldingsReportsPanel(props: {
+  reports: HoldingsReportFile[];
+  targets: HoldingsTarget[];
+  onChanged: () => void;
+  onError: (e: string) => void;
+}) {
+  const dialogs = useDialogs();
+  const [busy, setBusy] = useState(false);
+
+  const run = async (f: () => Promise<unknown>) => {
+    setBusy(true);
+    try {
+      await f();
+      props.onChanged();
+    } catch (e) {
+      props.onError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const upload = async () => {
+    const selected = await open({
+      multiple: true,
+      title: "Holdings reports",
+      filters: [
+        { name: "Holdings reports", extensions: REPORT_EXTENSIONS },
+        { name: "All files", extensions: ["*"] },
+      ],
+    });
+    if (!selected) return;
+    const paths = Array.isArray(selected) ? selected : [selected];
+    await run(async () => {
+      const res = await uploadTradeHoldingsReports(paths);
+      const failed = res.filter((r) => r.error);
+      if (failed.length > 0) {
+        props.onError(failed.map((f) => `${f.fileName}: ${f.error}`).join("\n"));
+      }
+    });
+  };
+
+  const remove = async (r: HoldingsReportFile) => {
+    const ok = await dialogs.confirm({
+      title: "Remove holdings report",
+      message: `Remove ${r.fileName}? The godowns it covers will no longer be verified by it.`,
+      confirmLabel: "Remove",
+      danger: true,
+    });
+    if (ok) await run(() => removeTradeHoldingsReport(r.id));
+  };
+
+  const assign = (r: HoldingsReportFile, sec: HoldingsReportSection, value: string) => {
+    if (value === "") return run(() => assignTradeHoldingsSection({ id: r.id, section: sec.index }));
+    if (value === "ignore") return run(() => assignTradeHoldingsSection({ id: r.id, section: sec.index, ignored: true }));
+    const t = props.targets.find((x) => targetKey(x) === value);
+    if (!t) return;
+    return run(() =>
+      assignTradeHoldingsSection({ id: r.id, section: sec.index, company: t.company, godownGuid: t.godownGuid }),
+    );
+  };
+
+  const targetLabel = (t: HoldingsTarget) => `${companyName(t.company)} · ${t.godown}`;
+
+  return (
+    <div class="push-reports">
+      <div class="push-reports-head">
+        <h3>Holdings reports</h3>
+        <span class="push-hint">
+          One file can cover several investors (a combined report) or one; each investor section is matched to its
+          godown by client code, investor name, or its holdings.
+        </span>
+        <span class="push-company-spacer" />
+        <button class="push-link" disabled={busy} onClick={upload}>
+          ＋ Upload holdings reports…
+        </button>
+      </div>
+      {props.reports.length === 0 && <p class="push-hint">No holdings report uploaded yet — nothing can be verified.</p>}
+      {props.reports.map((r) => (
+        <div class="push-report" key={r.id}>
+          <strong>{r.fileName}</strong>
+          <label class="push-report-field">
+            as of{" "}
+            <input
+              type="date"
+              value={r.asOf}
+              disabled={busy}
+              onChange={(e) => {
+                const v = (e.target as HTMLInputElement).value;
+                if (v) run(() => updateTradeHoldingsReport({ id: r.id, asOf: v }));
+              }}
+            />
+          </label>
+          {r.asOfSource === "assumed" && (
+            <span class="push-badge blocked" title="The file prints no date — check the as-of date">
+              date assumed — check it
+            </span>
+          )}
+          {r.qtyColumns.length > 1 && (
+            <label class="push-report-field">
+              quantity column{" "}
+              <select
+                value={String(r.qtyColumn)}
+                disabled={busy}
+                onChange={(e) =>
+                  run(() => updateTradeHoldingsReport({ id: r.id, qtyColumn: Number((e.target as HTMLSelectElement).value) }))
+                }
+              >
+                {r.qtyColumns.map((i) => (
+                  <option key={i} value={String(i)}>
+                    {r.headers[i] || `Column ${i + 1}`}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <span class="push-company-spacer" />
+          <button class="push-link danger" disabled={busy} onClick={() => remove(r)}>
+            Remove
+          </button>
+          <table class="push-table push-report-rows">
+            <thead>
+              <tr>
+                <th>Investor / account</th>
+                <th class="num">Rows</th>
+                <th>Godown</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {r.sections.map((sec) => {
+                const user = sec.assignedBy === "user";
+                const value = sec.status === "ignored" ? "ignore" : user && sec.target ? targetKey(sec.target) : "";
+                const auto = !user && sec.target && sec.status !== "ignored" ? targetLabel(sec.target) : null;
+                const pct = (t: HoldingsTarget) => sec.candidates.find(([c]) => targetKey(c) === targetKey(t))?.[1];
+                return (
+                  <tr key={sec.index}>
+                    <td>
+                      {sec.label ?? <em>not named in the file</em>}
+                      {sec.clientCode && <span class="acct-tail"> · {sec.clientCode}</span>}
+                    </td>
+                    <td class="num">{sec.rows}</td>
+                    <td>
+                      <select class="push-class" value={value} disabled={busy} onChange={(e) => assign(r, sec, (e.target as HTMLSelectElement).value)}>
+                        <option value="">{auto ? `Auto — ${auto}` : "Auto — not matched"}</option>
+                        {props.targets.map((t) => {
+                          const share = pct(t);
+                          return (
+                            <option key={targetKey(t)} value={targetKey(t)}>
+                              {targetLabel(t)}
+                              {share !== undefined ? ` (${Math.round(share * 100)}% of rows agree)` : ""}
+                            </option>
+                          );
+                        })}
+                        <option value="ignore">Ignore this section</option>
+                      </select>
+                    </td>
+                    <td>
+                      {sec.status === "assigned" && (
+                        <span class="push-badge ready" title={sec.assignedBy ? ASSIGNED_BY[sec.assignedBy] : undefined}>
+                          {sec.assignedBy ? ASSIGNED_BY[sec.assignedBy] : "assigned"}
+                        </span>
+                      )}
+                      {sec.status === "unassigned" && <span class="push-badge blocked">unassigned</span>}
+                      {sec.status === "ignored" && <span class="push-badge none">ignored</span>}
+                      {sec.status === "superseded" && <span class="push-badge none">superseded</span>}
+                      {sec.note && <div class="push-override-note">{sec.note}</div>}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Which report section checks one of a company's godowns, and mapping of its
+ *  rows no stock item was found for. */
+function GodownCoverage(props: {
   godown: TallyMasterRef;
   report: HoldingsReportInfo | undefined;
   stockItems: TallyMasterRef[] | null;
@@ -256,38 +444,7 @@ function ReportPanel(props: {
   onError: (e: string) => void;
 }) {
   const { report, godown } = props;
-  const dialogs = useDialogs();
   const [showRows, setShowRows] = useState(false);
-
-  const upload = async () => {
-    const selected = await open({
-      multiple: false,
-      title: `Holdings report for ${godown.name}`,
-      filters: [
-        { name: "Holdings reports", extensions: REPORT_EXTENSIONS },
-        { name: "All files", extensions: ["*"] },
-      ],
-    });
-    if (!selected || Array.isArray(selected)) return;
-    const asOf = await dialogs.prompt({
-      title: "Holdings as of",
-      message: `The date the holdings in this report are as of (YYYY-MM-DD). Projected holdings are compared at the close of that day; trades dated later can't be verified by it.`,
-      initial: todayIso(),
-      required: true,
-      confirmLabel: "Upload",
-    });
-    if (!asOf) return;
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(asOf.trim())) {
-      props.onError("The as-of date must be YYYY-MM-DD.");
-      return;
-    }
-    try {
-      await uploadTradeHoldingsReport(props.company, godown.guid, selected, asOf.trim());
-      props.onChanged();
-    } catch (e) {
-      props.onError(String(e));
-    }
-  };
 
   const update = async (args: Parameters<typeof updateTradeHoldingsReport>[0]) => {
     try {
@@ -298,31 +455,13 @@ function ReportPanel(props: {
     }
   };
 
-  const remove = async () => {
-    if (!report) return;
-    const ok = await dialogs.confirm({
-      title: "Remove holdings report",
-      message: `Remove ${report.fileName} for ${godown.name}? Its holdings will no longer be verified.`,
-      confirmLabel: "Remove",
-      danger: true,
-    });
-    if (!ok) return;
-    try {
-      await removeTradeHoldingsReport(report.id);
-      props.onChanged();
-    } catch (e) {
-      props.onError(String(e));
-    }
-  };
-
   if (!report) {
     return (
       <div class="push-report missing">
         <strong>{godown.name}</strong>
-        <span class="push-hint">No holdings report — its trades can't be verified.</span>
-        <button class="push-link" onClick={upload}>
-          ＋ Upload holdings report…
-        </button>
+        <span class="push-hint">
+          No holdings report covers this godown — upload one above, or choose this godown for a report section.
+        </span>
       </div>
     );
   }
@@ -332,34 +471,10 @@ function ReportPanel(props: {
     <div class="push-report">
       <strong>{godown.name}</strong>
       <span class="push-hint">
-        {report.fileName} · {report.rows.length} row(s)
+        {report.fileName}
+        {report.label ? ` · ${report.label}` : ""} · as of {formatDate(report.asOf)} · {report.rows.length} row(s) ·{" "}
+        {ASSIGNED_BY[report.assignedBy]}
       </span>
-      <label class="push-report-field">
-        as of{" "}
-        <input
-          type="date"
-          value={report.asOf}
-          onChange={(e) => {
-            const v = (e.target as HTMLInputElement).value;
-            if (v) update({ id: report.id, asOf: v });
-          }}
-        />
-      </label>
-      {report.qtyColumns.length > 1 && (
-        <label class="push-report-field">
-          quantity column{" "}
-          <select
-            value={String(report.qtyColumn)}
-            onChange={(e) => update({ id: report.id, qtyColumn: Number((e.target as HTMLSelectElement).value) })}
-          >
-            {report.qtyColumns.map((i) => (
-              <option key={i} value={String(i)}>
-                {report.headers[i] || `Column ${i + 1}`}
-              </option>
-            ))}
-          </select>
-        </label>
-      )}
       {unmapped.length > 0 && (
         <button
           class="push-link danger"
@@ -371,13 +486,6 @@ function ReportPanel(props: {
           {unmapped.length} unmapped row(s) {showRows ? "▴" : "▾"}
         </button>
       )}
-      <span class="push-company-spacer" />
-      <button class="push-link" onClick={upload}>
-        Replace…
-      </button>
-      <button class="push-link danger" onClick={remove}>
-        Remove
-      </button>
       {showRows && (
         <table class="push-table push-report-rows">
           <thead>
@@ -577,6 +685,15 @@ export function TradeVouchersView() {
 
       {loading && !overview && <p class="placeholder">Loading…</p>}
 
+      {overview && companies.length > 0 && (
+        <HoldingsReportsPanel
+          reports={overview.reports}
+          targets={overview.targets}
+          onChanged={() => load()}
+          onError={setError}
+        />
+      )}
+
       {overview && companies.length === 0 && (
         <p class="push-empty">No trade groups pending a push. Import and review contract notes first.</p>
       )}
@@ -637,11 +754,10 @@ export function TradeVouchersView() {
 
             {c.godowns.length > 0 && (
               <div class="push-reports">
-                <h3>Holdings reports</h3>
+                <h3>Godowns checked</h3>
                 {c.godowns.map((g) => (
-                  <ReportPanel
+                  <GodownCoverage
                     key={g.guid}
-                    company={c.company}
                     godown={g}
                     report={c.reports.find((r) => r.godownGuid === g.guid)}
                     stockItems={stockItems[c.company] ?? null}

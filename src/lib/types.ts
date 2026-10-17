@@ -888,18 +888,68 @@ export interface HoldingsReportRow {
   mappedBy: "isin" | "ticker" | "name" | "user" | null;
 }
 
+/** How a report section got its godown. */
+export type SectionAssignedBy = "user" | "clientCode" | "investor" | "holdings";
+
+/** A holdings-report section assigned to one of a company's godowns. */
 export interface HoldingsReportInfo {
+  /** The report file's id. */
   id: number;
+  section: number;
+  /** The investor / account name the section prints. */
+  label: string | null;
   company: string;
   godownGuid: string;
   godown: string;
   fileName: string;
   asOf: string; // ISO date
+  asOfSource: "file" | "assumed" | "user";
   uploadedAt: string;
+  assignedBy: SectionAssignedBy;
   headers: string[];
   qtyColumns: number[];
   qtyColumn: number;
   rows: HoldingsReportRow[];
+}
+
+/** A godown a report section can be assigned to. */
+export interface HoldingsTarget {
+  company: string;
+  godownGuid: string;
+  godown: string;
+}
+
+export interface HoldingsReportSection {
+  index: number;
+  label: string | null;
+  clientCode: string | null;
+  rows: number;
+  status: "assigned" | "unassigned" | "ignored" | "superseded";
+  target: HoldingsTarget | null;
+  assignedBy: SectionAssignedBy | null;
+  note: string | null;
+  /** Ranked suggestions with the share (0–1) of rows the godown agrees with. */
+  candidates: [HoldingsTarget, number][];
+}
+
+/** An uploaded holdings report file (may cover several investors). */
+export interface HoldingsReportFile {
+  id: number;
+  fileName: string;
+  asOf: string; // ISO date
+  asOfSource: "file" | "assumed" | "user";
+  uploadedAt: string;
+  headers: string[];
+  qtyColumns: number[];
+  qtyColumn: number;
+  sections: HoldingsReportSection[];
+}
+
+export interface HoldingsUploadResult {
+  fileName: string;
+  reportId: number | null;
+  sections: number;
+  error: string | null;
 }
 
 export interface BatchAlloc {
@@ -970,6 +1020,10 @@ export interface TradeCompanyPush {
 export interface TradePushSummary {
   companies: TradeCompanyPush[];
   warnings: string[];
+  /** Every uploaded holdings report with each section's godown. */
+  reports: HoldingsReportFile[];
+  /** Godowns a section can be assigned to. */
+  targets: HoldingsTarget[];
 }
 
 export interface TradeVoucherResult {

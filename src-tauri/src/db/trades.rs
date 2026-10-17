@@ -1092,94 +1092,130 @@ fn json_err(e: serde_json::Error) -> Error {
     Error::InvalidInput(format!("stored holdings report is malformed: {e}"))
 }
 
-/// A stored holdings report.
+/// A stored holdings report file.
 #[derive(Debug, Clone)]
 pub struct StoredHoldingReport {
     pub id: i64,
-    pub company: String,
-    pub godown_guid: String,
-    pub godown: String,
     pub file_name: String,
     pub as_of: chrono::NaiveDate,
+    /// file | assumed | user
+    pub as_of_source: String,
     pub report: crate::trades::holding_report::ParsedHoldingReport,
     pub qty_column: usize,
     /// row index -> (stock item GUID, name), mapped by the user.
     pub mappings: std::collections::HashMap<usize, (String, String)>,
     pub uploaded_at: String,
+    /// section index -> the user's decision.
+    pub decisions: std::collections::HashMap<usize, SectionDecision>,
 }
 
-/// Store a holdings report as the active one for (company, godown), retiring
-/// the previous one.
-#[allow(clippy::too_many_arguments)]
+/// The user's decision for one report section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SectionDecision {
+    Assigned { company: String, godown_guid: String, godown: String },
+    Ignored,
+}
+
+/// Store a holdings report file. An active report with the same file hash is
+/// retired (a re-upload replaces it, keeping its section decisions).
 pub fn save_holding_report(
     conn: &Connection,
-    company: &str,
-    godown_guid: &str,
-    godown: &str,
     file_name: &str,
     file_hash: &str,
     as_of: chrono::NaiveDate,
+    as_of_source: &str,
     report: &crate::trades::holding_report::ParsedHoldingReport,
 ) -> Result<i64> {
+    let previous: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT id, mappings FROM trade_holding_reports WHERE file_hash = ?1 AND active = 1 ORDER BY id DESC LIMIT 1",
+            [file_hash],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
     conn.execute(
-        "UPDATE trade_holding_reports SET active = 0 WHERE company = ?1 AND godown_guid = ?2 AND active = 1",
-        params![company, godown_guid],
-    )?;
-    conn.execute(
-        "INSERT INTO trade_holding_reports
-             (company, godown_guid, godown, file_name, file_hash, as_of, report, qty_column)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO trade_holding_reports (file_name, file_hash, as_of, as_of_source, report, qty_column, mappings)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
-            company,
-            godown_guid,
-            godown,
             file_name,
             file_hash,
             as_of,
+            as_of_source,
             serde_json::to_string(report).map_err(json_err)?,
-            report.qty_col as i64
+            report.qty_col as i64,
+            previous.as_ref().map(|p| p.1.as_str()).unwrap_or("{}")
         ],
     )?;
-    Ok(conn.last_insert_rowid())
+    let id = conn.last_insert_rowid();
+    if let Some((old, _)) = previous {
+        conn.execute(
+            "INSERT INTO trade_holding_report_sections (report_id, section, company, godown_guid, godown, ignored)
+             SELECT ?2, section, company, godown_guid, godown, ignored FROM trade_holding_report_sections WHERE report_id = ?1",
+            params![old, id],
+        )?;
+        conn.execute("UPDATE trade_holding_reports SET active = 0 WHERE id = ?1", [old])?;
+    }
+    Ok(id)
 }
 
-/// The active holdings reports of a company.
-pub fn holding_reports(conn: &Connection, company: &str) -> Result<Vec<StoredHoldingReport>> {
+/// Every active holdings report file, newest first.
+pub fn holding_reports(conn: &Connection) -> Result<Vec<StoredHoldingReport>> {
     let mut stmt = conn.prepare(
-        "SELECT id, company, godown_guid, godown, file_name, as_of, report, qty_column, mappings, uploaded_at
-         FROM trade_holding_reports WHERE company = ?1 AND active = 1 ORDER BY godown, id",
+        "SELECT id, file_name, as_of, as_of_source, report, qty_column, mappings, uploaded_at
+         FROM trade_holding_reports WHERE active = 1 ORDER BY as_of DESC, id DESC",
     )?;
     let rows = stmt
-        .query_map([company], |r| {
+        .query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
+                r.get::<_, chrono::NaiveDate>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
-                r.get::<_, chrono::NaiveDate>(5)?,
+                r.get::<_, i64>(5)?,
                 r.get::<_, String>(6)?,
-                r.get::<_, i64>(7)?,
-                r.get::<_, String>(8)?,
-                r.get::<_, String>(9)?,
+                r.get::<_, String>(7)?,
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut dstmt = conn.prepare(
+        "SELECT section, company, godown_guid, godown, ignored FROM trade_holding_report_sections WHERE report_id = ?1",
+    )?;
     rows.into_iter()
-        .map(|(id, company, godown_guid, godown, file_name, as_of, report, qty, mappings, uploaded_at)| {
+        .map(|(id, file_name, as_of, as_of_source, report, qty, mappings, uploaded_at)| {
             let mappings: std::collections::HashMap<String, (String, String)> =
                 serde_json::from_str(&mappings).unwrap_or_default();
+            let decisions = dstmt
+                .query_map([id], |r| {
+                    let section: i64 = r.get(0)?;
+                    let ignored: i64 = r.get(4)?;
+                    let d = match (ignored, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?) {
+                        (0, Some(company), Some(godown_guid)) => Some(SectionDecision::Assigned {
+                            company,
+                            godown_guid,
+                            godown: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                        }),
+                        (0, _, _) => None,
+                        _ => Some(SectionDecision::Ignored),
+                    };
+                    Ok((section as usize, d))
+                })?
+                .filter_map(|x| match x {
+                    Ok((s, Some(d))) => Some(Ok((s, d))),
+                    Ok((_, None)) => None,
+                    Err(e) => Some(Err(e)),
+                })
+                .collect::<std::result::Result<_, _>>()?;
             Ok(StoredHoldingReport {
                 id,
-                company,
-                godown_guid,
-                godown,
                 file_name,
                 as_of,
+                as_of_source,
                 report: serde_json::from_str(&report).map_err(json_err)?,
                 qty_column: qty as usize,
                 mappings: mappings.into_iter().filter_map(|(k, v)| Some((k.parse().ok()?, v))).collect(),
                 uploaded_at,
+                decisions,
             })
         })
         .collect()
@@ -1211,7 +1247,10 @@ pub fn update_holding_report(
         conn.execute("UPDATE trade_holding_reports SET qty_column = ?2 WHERE id = ?1", params![id, col as i64])?;
     }
     if let Some(d) = as_of {
-        conn.execute("UPDATE trade_holding_reports SET as_of = ?2 WHERE id = ?1", params![id, d])?;
+        conn.execute(
+            "UPDATE trade_holding_reports SET as_of = ?2, as_of_source = 'user' WHERE id = ?1",
+            params![id, d],
+        )?;
     }
     if let Some((row, target)) = map_row {
         let mut m: std::collections::HashMap<String, (String, String)> =
@@ -1228,10 +1267,94 @@ pub fn update_holding_report(
     Ok(())
 }
 
+/// Record the user's decision for a report section (`None` = back to the
+/// automatic match).
+pub fn set_section_decision(conn: &Connection, id: i64, section: usize, decision: Option<&SectionDecision>) -> Result<()> {
+    let report: String = conn
+        .query_row("SELECT report FROM trade_holding_reports WHERE id = ?1 AND active = 1", [id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| Error::InvalidInput(format!("holdings report {id} not found")))?;
+    let report: crate::trades::holding_report::ParsedHoldingReport = serde_json::from_str(&report).map_err(json_err)?;
+    if section >= report.sections().len() {
+        return Err(Error::InvalidInput("that section is not in the report".into()));
+    }
+    conn.execute(
+        "DELETE FROM trade_holding_report_sections WHERE report_id = ?1 AND section = ?2",
+        params![id, section as i64],
+    )?;
+    match decision {
+        None => {}
+        Some(SectionDecision::Ignored) => {
+            conn.execute(
+                "INSERT INTO trade_holding_report_sections (report_id, section, ignored) VALUES (?1, ?2, 1)",
+                params![id, section as i64],
+            )?;
+        }
+        Some(SectionDecision::Assigned { company, godown_guid, godown }) => {
+            conn.execute(
+                "INSERT INTO trade_holding_report_sections (report_id, section, company, godown_guid, godown, ignored)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                params![id, section as i64, company, godown_guid, godown],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Retire an active holdings report (kept for audit).
 pub fn remove_holding_report(conn: &Connection, id: i64) -> Result<()> {
     conn.execute("UPDATE trade_holding_reports SET active = 0 WHERE id = ?1", [id])?;
     Ok(())
+}
+
+/// What the books know about each godown of a company: per godown GUID, the
+/// investor names and demat / client codes on its trade groups (all active
+/// groups, pushed or not) — the identity a holdings-report section is
+/// matched on.
+/// Godown GUID -> (investor names, demat / client codes).
+pub type GodownIdentities = std::collections::HashMap<String, (Vec<String>, Vec<String>)>;
+
+pub fn godown_identities(conn: &Connection, company: &str) -> Result<GodownIdentities> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT godown_guid, investor, demat FROM trade_groups
+         WHERE company = ?1 AND deleted = 0 AND godown_guid IS NOT NULL AND godown_guid <> ''",
+    )?;
+    let mut out = GodownIdentities::new();
+    for row in stmt.query_map([company], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
+    })? {
+        let (godown, investor, demat) = row?;
+        let e = out.entry(godown).or_default();
+        if !investor.trim().is_empty() && !e.0.contains(&investor) {
+            e.0.push(investor);
+        }
+        if let Some(d) = demat.filter(|d| !d.trim().is_empty()) {
+            if !e.1.contains(&d) {
+                e.1.push(d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Symbol → stock item GUID for a company, from the trade lines already
+/// assigned to its stock items (the most-used assignment wins) — maps a
+/// symbol-only holdings report (Zerodha's CSV).
+pub fn symbol_stock_items(conn: &Connection, company: &str) -> Result<std::collections::HashMap<String, String>> {
+    let mut stmt = conn.prepare(
+        "SELECT upper(l.symbol), l.stock_item_guid, count(*) AS n
+         FROM trade_lines l JOIN trade_groups g ON g.id = l.group_id
+         WHERE g.company = ?1 AND g.deleted = 0 AND l.symbol <> ''
+           AND l.stock_item_guid IS NOT NULL AND l.stock_item_guid <> ''
+         GROUP BY upper(l.symbol), l.stock_item_guid
+         ORDER BY n DESC",
+    )?;
+    let mut out = std::collections::HashMap::new();
+    for row in stmt.query_map([company], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (sym, guid) = row?;
+        out.entry(sym).or_insert(guid);
+    }
+    Ok(out)
 }
 
 /// ISIN → stock item GUID for a company, from the trade lines already
