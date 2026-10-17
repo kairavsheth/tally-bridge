@@ -4197,3 +4197,55 @@ button.primary.danger-bg {
 .ca-ipo .ipo-booked-title {
   margin: 18px 0 6px;
 }
+
+/* --- Classify Bank ---------------------------------------------------- */
+
+.classify-bank .amt-cr {
+  color: #0a6b3d;
+  font-weight: 600;
+}
+
+.classify-bank .amt-dr {
+  color: #9b2c2c;
+  font-weight: 600;
+}
+
+.classify-bank .type-row {
+  border-left: 3px solid var(--accent-2);
+  margin-bottom: 8px;
+}
+
+.classify-bank .chip.chip-soft {
+  background: #fff;
+  color: #555;
+}
+
+.classify-bank .type-change {
+  border: 1px dashed var(--accent);
+  border-radius: 6px;
+  padding: 8px 10px;
+  margin: 8px 0;
+}
+
+.classify-bank .partner-line {
+  margin: 4px 0 8px;
+}
+
+.classify-bank .slot-text {
+  width: 100%;
+  min-width: 0;
+}
+
+.classify-bank .change-type {
+  max-width: 160px;
+}
+
+.classify-bank .review-more {
+  text-align: center;
+  padding: 8px;
+}
+
+.classify-bank .bank-source {
+  padding: 8px 10px;
+  overflow: auto;
+}

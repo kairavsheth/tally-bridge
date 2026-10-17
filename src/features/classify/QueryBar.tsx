@@ -17,6 +17,7 @@ import {
   parseDateExpression,
   parseToken,
   type QueryItem,
+  type SmartTerm,
   type Suggestion,
 } from "./filterQuery";
 import {
@@ -37,6 +38,7 @@ export function QueryBar({
   onRemoveSaved,
   onInputFocus,
   onInputBlur,
+  extraTerms,
 }: {
   items: QueryItem[];
   onItemsChange: (items: QueryItem[]) => void;
@@ -48,6 +50,8 @@ export function QueryBar({
   onRemoveSaved: (items: QueryItem[]) => void;
   onInputFocus: () => void;
   onInputBlur: () => void;
+  /** Extra bare-word vocabulary (Classify Bank's review statuses). */
+  extraTerms?: SmartTerm[];
 }) {
   const [input, setInput] = useState("");
   const [active, setActive] = useState(0);
@@ -97,7 +101,7 @@ export function QueryBar({
   const dateMode = isDateModeInput(input);
 
   const suggestions = useMemo(
-    () => (ctx && input.trim() && !isDateModeInput(input) ? computeSuggestions(input.trim(), ctx) : []),
+    () => (ctx && input.trim() && !isDateModeInput(input) ? computeSuggestions(input.trim(), ctx, extraTerms) : []),
     [input, ctx]
   );
 

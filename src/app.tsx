@@ -17,6 +17,7 @@ import { TradeImportView } from "./features/trades/TradeImportView";
 import { TradeClassifyView } from "./features/trades/TradeClassifyView";
 import { CorporateActionsView } from "./features/corporateActions/CorporateActionsView";
 import { ClassifyView } from "./features/classify/ClassifyView";
+import { ClassifyBankView } from "./features/bank/ClassifyBankView";
 import { VouchersView } from "./features/vouchers/VouchersView";
 import { TradeVouchersView } from "./features/vouchers/TradeVouchersView";
 import { SettingsView } from "./features/settings/SettingsView";
@@ -28,6 +29,7 @@ type Screen =
   | "tradeClassify"
   | "corporateActions"
   | "classify"
+  | "bankClassify"
   | "vouchers"
   | "tradeVouchers"
   | "settings";
@@ -52,6 +54,7 @@ const MENU: MenuGroup[] = [
     items: [
       { id: "import", label: "Import Statement", access: "s" },
       { id: "expense", label: "Import Expense", access: "e" },
+      { id: "bankClassify", label: "Classify Bank", access: "b" },
       { id: "classify", label: "Day Book", access: "d" },
       { id: "vouchers", label: "Push to Tally", access: "p" },
     ],
@@ -260,6 +263,7 @@ export function App() {
             <TradeClassifyView key={tradeClassifyOpen?.n ?? 0} initialItems={tradeClassifyOpen?.items} />
           )}
           {screen === "classify" && <ClassifyView />}
+          {screen === "bankClassify" && <ClassifyBankView />}
           {screen === "vouchers" && <VouchersView />}
           {screen === "tradeVouchers" && <TradeVouchersView />}
           {screen === "settings" && <SettingsView />}

@@ -125,3 +125,39 @@ export function savedSuggestions(
       return b.ts - a.ts;
     });
 }
+
+/** The same recent / starred lists under another screen's keys (Classify
+ *  Bank keeps its own: `classifyBank.recentQueries` / `.starredQueries`). */
+export function savedQueryStore(prefix: string) {
+  const recentKey = `${prefix}.recentQueries`;
+  const starredKey = `${prefix}.starredQueries`;
+  return {
+    loadRecent: () => loadList(recentKey),
+    loadStarred: () => loadList(starredKey),
+    async recordRecent(items: QueryItem[]): Promise<SavedQuery[]> {
+      const key = queryKey(items);
+      const list = (await loadList(recentKey)).filter((q) => queryKey(q.items) !== key);
+      list.unshift({ items, ts: Date.now() });
+      const capped = list.slice(0, RECENT_CAP);
+      await saveList(recentKey, capped);
+      return capped;
+    },
+    async toggleStar(items: QueryItem[]): Promise<SavedQuery[]> {
+      const key = queryKey(items);
+      const list = await loadList(starredKey);
+      const idx = list.findIndex((q) => queryKey(q.items) === key);
+      if (idx >= 0) list.splice(idx, 1);
+      else list.unshift({ items, ts: Date.now(), starred: true });
+      await saveList(starredKey, list);
+      return list;
+    },
+    async removeSaved(items: QueryItem[]): Promise<{ recent: SavedQuery[]; starred: SavedQuery[] }> {
+      const key = queryKey(items);
+      const recent = (await loadList(recentKey)).filter((q) => queryKey(q.items) !== key);
+      const starred = (await loadList(starredKey)).filter((q) => queryKey(q.items) !== key);
+      await saveList(recentKey, recent);
+      await saveList(starredKey, starred);
+      return { recent, starred };
+    },
+  };
+}

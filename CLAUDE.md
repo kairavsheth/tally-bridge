@@ -10,10 +10,10 @@ connection**, persisted as `tally.host`/`tally.port` and applied to the live
 user-triggered calls: **Fetch corporate actions** (Import Trades) reads NSE's
 public corporate-actions feed + security lists, BSE's bhavcopy, and the
 BharatStock API for BSE-only stocks; **Create stock item** reads the same
-exchange lists (see *Corporate actions module*). (Bank-side classification
-is manual for now; the **assignment learner** (`learn/`, already live on
-Classify Trades) is to be wired into the Day Book / expense import as the
-auto-classifier — **pending implementation**, see *Current status*.)
+exchange lists (see *Corporate actions module*). Bank-side classification
+runs on **Classify Bank** (Alt+B) — the **assignment learner** (`learn/`,
+shared with Classify Trades) proposes, a human accepts, and only fully
+reviewed entries push (see *Classify Bank (bank auto-classifier)*).
 
 ## Tech stack
 
@@ -58,6 +58,7 @@ Strict layering in the Rust backend (`src-tauri/src/lib.rs` documents it):
 | `trades/` | Trade import (a separate, independent module reusing only the Tally utilities): parses broker **contract notes** — the only source with a full charge breakdown — into **trade groups**. Formats: the Zerodha `<contract_note>` XML export (`zerodha_xml`), contract notes saved as workbooks (`contract_sheet`, via `sheet` = calamine→string grids), and **PDF** contract notes converted to Markdown by an external tool (docling) then parsed by `contract_md` (broker/format-agnostic — keys off two universal table archetypes: per-ISIN WAP summary, or order-level rows). PDF support: `convert` (shells out to the user's configured converter via `spawn_blocking`), `pdf_text` (recovers client metadata from the PDF's own text layer to complement docling's tables), `markdown` (GitHub-table/text block splitter). Shared: `value` (money/rate/qty/date + Cr/Dr parsing), `charges` (charge label → normalized kind), `charge_split` (splitting a group's aggregated charges across its scrips — evenly / proportional-by-value / custom), `holdings` (the push FIFO **replay**: batch draws, same-day cost-suffixed receipt batches, corporate-action lots, projected holdings), `holding_period` (calendar-month LTCG/STCG test + per-instrument-class rule table), `holding_report` (broker-agnostic holdings-report parser for the push quantity gate — splits a file into per-investor **sections** and reads its as-of date), `holding_match` (which company · godown a report section belongs to: client code → investor name → holdings overlap), `matching` (investor→company incl. FY-suffix disambiguation, broker/shares/charge/godown/stock-item/STCG/LTCG suggestions). Trade `amount` is always derived as `qty × WAP-before-brokerage` (never the printed after-brokerage total), reconciled against the printed pay-in/pay-out obligation. **Capital gains**: charges are per-charge **deductible** (all but STT); on a buy they fold into cost of acquisition, on a sell a separate capital-gains voucher books the LTCG/STCG gain (per-FIFO-batch holding period) against the Shares + capital + STCG/LTCG ledgers. **Only contract notes are imported** (pdf / xml / xlsx / xls / csv / md); transaction *reports* — and with them corporate actions, IPO allotments and off-market transfers — are **parked** (rejected at import; the old `report` parser was removed). `reconcile` checks every parse format-independently (completeness, `qty × rate ≈ amount`, trades vs obligation, obligation − charges vs net); `ai_fix` is the **Claude Code fallback** for files that fail it (see *Trade module*). Pure; DB context is wired in `commands/trades`; persistence in `db/trades.rs`. See *Trade module* below. |
 | `corporate_actions/` | **Corporate actions from the BharatStock API** (pure except `api`): `api` (HTTPS client — `GET /v1/stocks/{ticker}?exchange=` resolve, `GET /v1/stocks/{symbol}/corporate-actions` paged; responses classified quota / invalid key / not found / network), `keys` (rotation across several free-tier keys, 25 requests per key per UTC day), `nse` (**NSE's public corporate-actions feed** — `nseindia.com/api/corporates-corporateActions?index=equities|sme&symbol=`, a symbol's whole history, no key/quota; the primary source), `listings` (NSE's `EQUITY_L`/`SME_EQUITY_L` + BSE's daily bhavcopy — key-less ISIN ↔ NSE/BSE ticker index, downloaded once a day), `isin` (shape + Luhn check digit), `names` (Tally stock name vs API company name agreement), `subject` (API type + subject text → kind; suggested ratio/price), `eligibility` (holding at the close before the ex-date, per godown). `CaActionInputs`/`CaHoldingInputs`, `missing_inputs`, `holding_qty`. DB context in `commands/corporate_actions`, persistence in `db/corporate_actions.rs`. See *Corporate actions module*. |
 | `ingest/` | Import reconciliation (pure logic, given DB/Tally context by the command layer): `entity` (mask-aware account matching), `dedupe` (idempotency keys), `balance` (continuity + per-row running-balance flags, kept-rows-only), `contra` (same-company inter-account transfer detection — narration mentions another account by masked last-4 or full account number, via `account_in_runs`), `fund_transfer` (cross-company transfer detection — same account-number narration signal as contra, counterpart in another company). |
+| `daybook/` | **Bank-entry classification** (pure): `narration` (bank narration → channel UPI/NEFT/ACH/POS/ATM/… + cleaned **counterparty** + VPA / IFSC handles; `@field` narration **templates**: `derive` reverse-substitutes an entry's own values, `render` fills them for another), `classify` (the learner adapter: `EntryFacts` → `slots` per type, `query` feature bags per field, `feasible_types`, `type_config`, `review_slot` / `entry_status` incl. the implicit type row), `seed` (the starting-knowledge file of `docs/daybook-seed.md` → examples). DB context `db::daybook`, commands `commands::bank_classify`. See *Classify Bank*. |
 | `learn/` | **Human-in-the-loop assignment learner** (pure, domain-agnostic, reusable): `clean` (noise stripping + keyword extraction; `name_keywords` keeps short numbers like FY suffixes), `features` (namespaced, weighted, L2-normalised sparse context vectors), `knn` (kNN vote over remembered decisions + idf name match vs the candidate masters; **abstains** on doubt and returns ranked suggestions), `Outcome`/`rewards_for` (review action → signed reward). Masters are labels by **Tally GUID**. Domain adapter for trades: `trades::classify`; persistence: `db::learn`. See *Auto-classify (assignment learner)*. |
 | `vouchers/` | Classified entry → Tally voucher `<TALLYMESSAGE>` (`render_tally_message`): voucher type from **both ledgers' group roles** via `tally::xml::voucher_type(debit_money, credit_money)` (money=Cash/Bank-not-OD, `group_roles::is_money`: money↔money=Contra, money debit=Receipt, money credit=Payment, else Journal); stable `REMOTEID` for idempotent re-push. Driven by `commands/vouchers` (`push_summary` + chronological, resumable `push_vouchers`). `vouchers/trade.rs` renders a trade group as a Journal voucher (verified template shape; consumed once trade push wires in). |
 | `tally/` | HTTP client + XML envelope builders/parsers. **Every `TallyClient` method takes a company GUID** and resolves its current name (writes: always live; reads: a ≤20 s memo); writes take names only from a live `LiveMasters` snapshot (`live_masters(company, MasterSet)` → `ledger(guid)` / `stock_item(guid)` / `godown(guid)`, an error if the GUID is gone from Tally) — see *Tally entity identity*. `xml.rs` builds the company/ledger export envelopes and parses GUID, `<BANKDETAILS>` account no, parent group, opening/closing balances, plus the account-/stock-group trees (`account_groups_request`, `stock_groups_request`, `PARENT` on every master). The parsed bank/cash/link flags are only provisional guesses — the cache re-derives them from the user's **group roles**. All Tally XML quirks stay here. **Verified against a live Tally version.** |
@@ -93,6 +94,8 @@ bar showing only the current screen name on the right (the old function-key
 button row was removed). Screens and hotkeys: **Alt+S** Import Statement,
 **Alt+E** Import Expense, **Alt+T** Import Trades (the old *Review Trades*
 screen / Alt+W was **removed** — Classify Trades replaced it),
+**Alt+B** Classify Bank (`ClassifyBankView` — the bank auto-classify review
+screen, gradually replacing the Day Book),
 **Alt+D** Day Book (the `ClassifyView`, to be reworked/renamed),
 **Alt+C** Classify Trades (the auto-classify review screen, `TradeClassifyView`),
 **Alt+A** Corporate Actions (`CorporateActionsView` — fetched corporate actions + their inputs, and the Stock mapping list),
@@ -286,10 +289,10 @@ enrichment of existing entries.
   enriched are not candidates. A statement entry is claimed by at most one
   expense row. Row status: `matched | unmatched | unbound | invalid` (missing
   date/amount).
-- **Counterpart**: the user may pick a counterpart ledger per matched row; no
-  suggestion is offered yet (the auto-classifier — the assignment learner with
-  category/tags as context — is **pending implementation**; see *Current
-  status*).
+- **Counterpart**: the user may pick a counterpart ledger per matched row (no
+  suggestion here — classification happens on **Classify Bank**, which uses
+  the enrichment's category / tags / comment as context; this import is to be
+  redone as pure matching + enrichment).
 
 ### 2. Confirm — `confirm_expense_import(args)`
 
@@ -1075,10 +1078,9 @@ wired** to it (planned once it proves itself).
   date, investor, demat, contract no, net obligation, lines and charges;
   identity keys are re-derived and a clash with another import is refused; the
   group is re-classified.
-- **Reuse for the Day Book** (pending — see *Current status*): add a `daybook` domain adapter (narration
-  tokens/counterparty, direction, account, expense-report category/tags as
-  extra context) producing `SlotSpec`-like queries; the engine, store, chips,
-  slot rows and layout need no change.
+- **Reused for bank entries** by Classify Bank (`daybook::classify`, see
+  *Classify Bank (bank auto-classifier)*): same engine, store, chips, slot rows
+  and layout.
 
 ## Intercompany accounts (Settings → Intercompany Accounts)
 
@@ -1193,8 +1195,7 @@ own parent groups are offered too, so the picker works regardless).
   puts the bank ledger on the **debit** side; a Dr (withdrawal) on the
   **credit** side. `amount` is always positive (direction carried by which
   side holds the bank ledger). The open (counterpart) side stays NULL until
-  the user classifies it in the Day Book (the auto-classifier will suggest it
-  once wired — **pending implementation**, see *Current status*).
+  it is classified (Classify Bank proposes it; the Day Book edits it by hand).
   `status` is `incomplete`
   until both sides set, then `valid`. The open side can also be **cleared back
   to NULL** (`clear_counterpart` / `clearEntryCounterpart`), not only re-edited.
@@ -1287,8 +1288,8 @@ own parent groups are offered too, so the picker works regardless).
   no logic/UI yet.
 - **Suggestions are reviewable.** Assignments come from the assignment learner
   (`learn/`): it auto-fills only when confident, and every auto value stays
-  `toReview` until a human accepts it (see *Auto-classify*). Bank-side
-  (Day Book) classification is manual until the learner is wired there.
+  `toReview` until a human accepts it (see *Auto-classify*; bank entries:
+  *Classify Bank*, where only fully reviewed entries push).
 - Statement imports dedupe whole files on SHA-256 (`statements.file_hash`).
   A wrong import (wrong account / wrong file) is undone with **Void whole
   statement…** (Day Book ⋮ → `void_statement`, reason required): every entry
@@ -1315,8 +1316,8 @@ own parent groups are offered too, so the picker works regardless).
 
 ## Data schema
 
-One baseline migration, `db/sql/0001_schema.sql` (applied by
-`db/migrations.rs`). The history was flattened on 2026-10-15 (and again on
+A baseline migration, `db/sql/0001_schema.sql`, plus `0002_learn_origin.sql`
+(seed vs user learner examples) (applied by `db/migrations.rs`). The history was flattened on 2026-10-15 (and again on
 2026-10-17, folding in the trade-push tables, then statement voiding and the
 holdings-report sections) while still building v0 (all data was test data,
 wiped). From the first real release on migrations are **forward-only — never
@@ -1444,11 +1445,15 @@ label refreshed by `db::cache::refresh_display_names` and never a key.
   **`trade_holding_report_sections`** `(report_id, section, company,
   godown_guid, godown, ignored, PK(report_id, section))` — the user's decision
   per section (absent = matched automatically).
-- **`learn_examples`** `(domain, field, company, feature_key, features,
-  label_id, label_name, weight, last_outcome, uses, …)` / **`learn_assignments`**
-  `(domain, entity_id, slot, field, label_id, label_name, state, confidence,
-  suggestions, reason, context, rewards, …)` — the assignment learner; labels
-  are master GUIDs, `company` the company GUID.
+- **`learn_examples`** `(domain, field, company, origin, feature_key, features,
+  label_id, label_name, weight, last_outcome, uses, …,
+  UNIQUE(domain, field, company, origin, feature_key, label_id))` /
+  **`learn_assignments`** `(domain, entity_id, slot, field, label_id,
+  label_name, state, confidence, suggestions, reason, context, rewards, …)` —
+  the assignment learner; labels are master GUIDs (bank domain: also a type
+  id, a narration template id, a value id `stmt` / `n:<text>`), `company` the
+  company GUID; `origin` = `user` or `seed:<file hash>` (a seed is replaced /
+  removed on its own — `db::learn::record_seed` / `remove_seed`).
 - **`ca_stocks`** `(security PK, exchange, symbol, company_name, isin,
   resolved_at, confirmed, last_ex_date, refetch_from, last_fetched_at,
   last_error)` — per-security API identity + fetch cursor (`company_name` is
@@ -1669,7 +1674,10 @@ Done — voucher generation & push (the **Push to Tally** screen, **Alt+P**):
   **hard-gated per company**: a company pushes on its own (`push_vouchers(cutoff,
   company)`) once its in-scope entries are all valid — no incomplete (a
   cross-posting **mirror** whose head was cleared counts, in the cross-posted
-  company) or *potential* transfers — so one company's unresolved entries
+  company) or *potential* transfers — **and fully reviewed on Classify Bank**
+  (`store::unreviewed_in_scope` → `db::daybook::unreviewed`, counted as
+  `to_review` per account / company / total; a mirror follows its source;
+  `entries_to_push` also filters them) — so one company's unresolved entries
   never hold back another's; "all companies" needs the global `ready_to_push`.
 - **`push_vouchers(cutoff, company?)`** posts **one voucher per envelope**, in
   **chronological order** (`entries_to_push` = active, unpushed, valid,
@@ -1703,28 +1711,71 @@ Done — voucher generation & push (the **Push to Tally** screen, **Alt+P**):
 - Contra / fund transfer **auto-detection** at import (signature lookup +
   auto-merge/link at save) works; manual conversion adds the rest.
 
-### Pending — auto-classifier for bank entries
+### Classify Bank (bank auto-classifier)
 
-The old narration **rules engine** (`rules/`, `classify/`, the Rules screen,
-the `rules` / `classification_history` tables) was **removed** — the
-**assignment learner** (`learn/`, see *Auto-classify*) replaces it. Wiring it
-into the bank side is **pending implementation**:
+Design: `docs/daybook-classifier.md`; the old narration rules engine was
+removed in favour of the assignment learner. Screen **Classify Bank** (Alt+B,
+`features/bank/ClassifyBankView.tsx`) — the Classify Trades UI and flow over
+the Day Book's data (`ReviewLayout` list · entry · statement-row source; the
+Day Book `QueryBar` + `review:` terms (`REVIEW_TERMS`, applied by the screen —
+`bank_review_list(query, statuses, exclude)` runs the Day Book query then the
+status filter; review chips count as a filter for the implicit date window);
+⭐ / 🕘 under `classifyBank.*Queries`). Commands in
+`commands/bank_classify.rs`; **import is untouched** (statement / expense
+import assign nothing — the expense import will become pure matching).
 
-- a `daybook` domain adapter (narration tokens / counterparty, direction,
-  account, expense-report category/tags as extra context) feeding
-  `learn::knn::classify`, with verdicts in `learn_assignments` (domain
-  `daybook`) and learning via `db::learn::record`;
-- suggestions + review in the Day Book's open-side counterpart cell (chips,
-  accept / override), and a counterpart suggestion on the expense preview's
-  matched rows;
-- classification of newly imported statement entries (import itself still
-  leaves the open side NULL — `save_import` assigns nothing).
-
-**Design (agreed 2026-10-17, not yet built):** `docs/daybook-classifier.md` —
-a new **Classify Bank** screen (Alt+B; Classify Trades UI + flow, Day Book
-functionality, gradually replacing the Day Book), everything learned (no
-standard ledgers), type-change chips, learned narration templates, and a push
-gate requiring every entry to be fully reviewed. Import (statement / expense)
-is out of scope. Starting knowledge comes from a seed file extracted from a
-live Tally by a CLI agent following `docs/daybook-seed.md` (never committed —
-`*daybook-seed*.json` is git-ignored).
+- **Entity** = an imported `ledger_entries` row (`is_mirror = 0`), learner
+  domain `daybook`. **Slots** by type (`daybook::classify::slots`): `type`
+  (always), then normal → `counterLedger`; cash contra → `cashLedger`; contra
+  → none; fund transfer → `transferPair` (our half's ledger GUID names the
+  link); cross-posting → `crossPostCompany`, `crossPostPair`, `crossPostHead`
+  (the mirror's external head, in the target company); plus `narration`
+  always and `opposite` while a contra / fund transfer / cash contra is
+  *potential* (chips of `transfer_candidates`, or "confirm" for cash — not
+  learned). **Everything is learned, nothing is standard** (no routine
+  ledgers); the only fixed logic is feasibility (`feasible_types`: contra needs
+  an opposite / named account, cash a cash ledger, fund transfer a linked
+  opposite company, cross-posting a link) and opposite matching.
+- **Inputs** (`db::daybook::context`, design §3): direction, amount band /
+  round, date, the parsed narration (channel, counterparty, VPA, IFSC bank,
+  remarks), raw statement columns (add-on holder name), account + kind +
+  parent, expense category / tags / comment / columns, import-time transfer
+  detection (incl. *cleared by user*), recurrence on the account. Features per
+  field in `classify::query`.
+- **Type**: decided from history only (`type_config`: name weight 0, score ≥
+  1.5 — two consistent decisions — and 75 % share), and only ever
+  **proposed** (`conflict` verdict = "Change to X?"). While it agrees it is a
+  hidden, *implicit* row confirmed with the entry's last accepted row
+  (`confirm_implicit_type`); when it's the only thing left it shows. A change
+  goes through `bank_type_options(entry, type, company?, opposite?)` (the new
+  type's rows pre-decided, nothing written) and `convert_bank_entry` (the Day
+  Book's store conversions — `clear_transfer_tag`, `convert_to_*`,
+  `set_transfer_pair`; the type and its values are reviewed and taught by
+  that one action). Two links between the same companies are learned
+  (`crossPostPair` / `transferPair`); a single possible value is proposed as
+  "the only option" (still to accept).
+- **Values** the classifier is sure of are **written** into the entry (state
+  `auto`, to review — like trades); disagreement with a stored value is a
+  `conflict`, never an overwrite. A reviewed value that no longer matches the
+  entry (changed in the Day Book) is back to review (`review_slot`); Day Book
+  edits don't teach the learner.
+- **Narration** = learned **templates** (labels = template ids, the segment
+  JSON as name; candidates = templates in history rendered for this entry +
+  "keep the statement narration" `stmt` + the expense comment); values are
+  compared as `stmt` / `n:<text>`. Accepting or typing a narration teaches
+  its derived template. Every entry has a narration row to accept.
+- **Fund transfers**: the pair and narration decided on one side review the
+  other (`mark_reviewed_plain`). **Cross-posting**: the mirror is reviewed
+  through its source's rows (a missing mirror head holds back the source too).
+- **Status** (`entry_status`): unclassified · potential · toAssign · toReview
+  · reviewed · pushed · deleted. **Only `reviewed` entries push.**
+- **Starting knowledge**: a seed file produced by a Claude Code CLI agent from
+  a live Tally (`docs/daybook-seed.md`; never committed —
+  `*daybook-seed*.json` is git-ignored), imported on **Settings → Bank
+  classifier — starting knowledge** (`import_daybook_seed` /
+  `daybook_seeds` / `remove_daybook_seed`): every GUID checked against the
+  masters cache (unknown → skipped with a reason), examples built through the
+  same feature adapter at half a decision's reward (`seed::SEED_REWARD`),
+  stored under `origin = seed:<hash>`.
+- **Not yet**: bulk accept / set on Classify Bank (the Day Book's bulk actions
+  remain there), the "similar past decisions" panel in the source column.

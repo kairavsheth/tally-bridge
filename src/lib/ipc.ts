@@ -5,6 +5,12 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { rememberCompanies } from "./companies";
 import type {
   AuthStatus,
+  BankEntryReview,
+  BankEntryType,
+  BankReviewPage,
+  BankTypeOptions,
+  SeedImportReport,
+  SeedInfo,
   CreateIpoArgs,
   IpoAllotmentRow,
   IpoCreateResult,
@@ -830,4 +836,62 @@ export function createStockItem(
   bse: string | null
 ): Promise<TallyMasterRef> {
   return invoke("create_stock_item", { company, name, group, nse, bse });
+}
+
+// --- Classify Bank ------------------------------------------------------------
+
+/** Run the bank classifier (all never-classified entries when `entryIds` is null). */
+export function classifyBankEntries(entryIds: number[] | null, rerun: boolean): Promise<TradeClassifyResult> {
+  return invoke("classify_bank_entries", { entryIds, rerun });
+}
+
+/** A page of the Classify Bank list: the Day Book query + a review-status filter. */
+export function bankReviewList(query: EntryQuery, statuses: string[], exclude: string[]): Promise<BankReviewPage> {
+  return invoke("bank_review_list", { query, statuses, exclude });
+}
+
+export function bankEntryReview(entryId: number): Promise<BankEntryReview> {
+  return invoke("bank_entry_review", { entryId });
+}
+
+/** Accept / choose values (keeping the type); teaches the learner. */
+export function recordBankDecisions(entryId: number, decisions: SlotDecision[]): Promise<BankEntryReview> {
+  return invoke("record_bank_decisions", { entryId, decisions });
+}
+
+/** The slots a type change would need, pre-decided (nothing is written). */
+export function bankTypeOptions(
+  entryId: number,
+  targetType: BankEntryType,
+  targetCompany: string | null,
+  oppositeId: number | null
+): Promise<BankTypeOptions> {
+  return invoke("bank_type_options", { entryId, targetType, targetCompany, oppositeId });
+}
+
+/** Change the entry's type with the values it needs (reviewed by this action). */
+export function convertBankEntry(
+  entryId: number,
+  targetType: BankEntryType,
+  decisions: SlotDecision[],
+  viaChip: boolean
+): Promise<BankEntryReview> {
+  return invoke("convert_bank_entry", { entryId, targetType, decisions, viaChip });
+}
+
+export function unreviewBankSlots(entryId: number, slots: string[]): Promise<BankEntryReview> {
+  return invoke("unreview_bank_slots", { entryId, slots });
+}
+
+/** Import a seed of historical decisions (docs/daybook-seed.md). */
+export function importDaybookSeed(path: string): Promise<SeedImportReport> {
+  return invoke("import_daybook_seed", { path });
+}
+
+export function daybookSeeds(): Promise<SeedInfo[]> {
+  return invoke("daybook_seeds");
+}
+
+export function removeDaybookSeed(origin: string | null): Promise<number> {
+  return invoke("remove_daybook_seed", { origin });
 }

@@ -818,6 +818,8 @@ export interface PushAccountStatus {
   potential: number;
   alreadyPushed: number;
   toPush: number;
+  /** Complete entries still to review on Classify Bank (held back). */
+  toReview: number;
 }
 
 export interface PushSummary {
@@ -827,6 +829,8 @@ export interface PushSummary {
   totalBlocked: number;
   totalIncomplete: number;
   totalPotential: number;
+  /** Complete entries (mirrors included) still to review on Classify Bank. */
+  totalToReview: number;
   /** Ready cross-posting mirror entries that push as Journal vouchers. */
   crossPostingJournals: number;
   /** Readiness per company — each company's books push on their own. */
@@ -842,6 +846,8 @@ export interface PushCompanyStatus {
   toPush: number;
   incomplete: number;
   potential: number;
+  /** Entries still to review on Classify Bank. */
+  toReview: number;
   readyToPush: boolean;
 }
 
@@ -1113,7 +1119,17 @@ export interface ScoredCandidate {
 }
 
 export type SlotState = "auto" | "suggested" | "conflict" | "reviewed" | "routine";
-export type SlotMaster = "company" | "ledger" | "stockItem" | "godown";
+export type SlotMaster =
+  | "company"
+  | "ledger"
+  | "stockItem"
+  | "godown"
+  // Classify Bank: a transaction type, an intercompany link (our half's
+  // ledger GUID), an opposite entry (id), a narration value.
+  | "type"
+  | "link"
+  | "entry"
+  | "narration";
 
 /** One assignable slot of a trade group on the auto-classify screen. */
 export interface ReviewSlot {
@@ -1134,6 +1150,9 @@ export interface ReviewSlot {
   reason: string | null;
   /** Group roles the slot's options are drawn from (empty = all). */
   roles: string[];
+  /** Not shown as its own row (a bank entry's type while it agrees with the
+   *  entry — confirmed with the entry's last row). */
+  hidden?: boolean;
 }
 
 /** A trade group's status — from the auto-classify + review system. */
@@ -1525,4 +1544,81 @@ export interface IpoCreateResult {
   groups: number;
   /** "Company: stock item" for every stock item created in Tally. */
   createdItems: string[];
+}
+
+// --- Classify Bank (bank-entry auto-classifier) -----------------------------
+
+/** A bank entry's transaction type. */
+export type BankEntryType = "normal" | "contra" | "cashContra" | "fundTransfer" | "crossPosting";
+
+export type BankReviewStatus =
+  | "unclassified"
+  | "potential"
+  | "toAssign"
+  | "toReview"
+  | "reviewed"
+  | "pushed"
+  | "deleted";
+
+/** A bank entry's status on Classify Bank — only `reviewed` entries push. */
+export interface BankReviewItem {
+  entryId: number;
+  status: BankReviewStatus;
+  entryType: BankEntryType;
+  toReview: number;
+  toAssign: number;
+  slots: ReviewSlot[];
+}
+
+/** A slot's possible values (ids as the slot stores them). */
+export interface SlotOptions {
+  slot: string;
+  options: { id: string; name: string }[];
+}
+
+export interface StatusCount {
+  status: BankReviewStatus;
+  count: number;
+}
+
+export interface BankReviewPage {
+  rows: LedgerEntryRow[];
+  items: BankReviewItem[];
+  total: number;
+  offset: number;
+  counts: StatusCount[];
+  learnedDecisions: number;
+}
+
+export interface BankEntryReview {
+  entry: LedgerEntryRow;
+  item: BankReviewItem;
+  options: SlotOptions[];
+  /** The linked transfer partner / cross-posting mirror / merged contra side. */
+  partner: LedgerEntryRow | null;
+  feasibleTypes: BankEntryType[];
+}
+
+/** What a type change would need, pre-decided by the classifier. */
+export interface BankTypeOptions {
+  entryId: number;
+  targetType: BankEntryType;
+  slots: ReviewSlot[];
+  options: SlotOptions[];
+}
+
+export interface SeedImportReport {
+  origin: string;
+  records: number;
+  imported: number;
+  examples: number;
+  skipped: number;
+  reasons: string[];
+}
+
+export interface SeedInfo {
+  origin: string;
+  examples: number;
+  uses: number;
+  updatedAt: string;
 }

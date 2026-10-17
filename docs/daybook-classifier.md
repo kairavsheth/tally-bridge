@@ -1,6 +1,7 @@
 # Bank auto-classifier + Classify Bank screen — design (draft 2)
 
-Status: **design on paper, nothing implemented.** Goal: reuse the assignment
+Status: **implemented (2026-10-17)** — see *Implementation notes* at the end
+for where the build deviates from this text. Goal: reuse the assignment
 learner behind Classify Trades (`learn/` + `trades::classify` + `db::learn`)
 for imported bank / card entries, on a new **Classify Bank** screen that has
 the Day Book's functionality, the Classify Trades UI and the Classify Trades
@@ -434,3 +435,29 @@ App side:
 - Should a type change ever be proposed on an already-merged/linked
   transfer (made at import), or are import-made transfers trusted as the type?
   Default: they can be challenged like any other type.
+
+---
+
+## Implementation notes (2026-10-17)
+
+Built as designed, with these deviations / specifics:
+
+- **Type thresholds**: a type change is proposed at score ≥ **1.5** (two
+  consistent decisions in a near-identical context) and a 75 % share — one
+  past decision is not enough (`classify::type_config`).
+- **Proposed type's rows** are *not* stored as `alt.*` verdicts: they are
+  computed on demand by `bank_type_options(entry, type, company?, opposite?)`
+  (pre-decided, nothing written), and `convert_bank_entry` applies the change
+  with the chosen values and teaches type + values in one action.
+- **Day Book edits don't teach** the learner; a value changed there after
+  review simply falls back to *to review* (the reviewed label no longer
+  matches the entry). Classify Bank is the review authority.
+- **Cross-posting push**: a mirror whose head was cleared now holds back the
+  paying company's source too (the head is a row of the source's review).
+- **Single option**: one possible value (one link, one cash ledger, one
+  linked company) is proposed as "the only option" — still to accept.
+- **Seed**: `origin = seed:<file hash>` on `learn_examples` (migration 0002),
+  reward 0.5 per record; the file's own `companies` / `ledgers` lists are
+  informational — GUIDs are checked against the app's masters cache.
+- **Not yet built**: bulk actions on Classify Bank, the "similar past
+  decisions" panel in the source column.

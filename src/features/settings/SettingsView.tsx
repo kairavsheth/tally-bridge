@@ -3,9 +3,13 @@ import { CaSettingsSection } from "../corporateActions/CaSettingsSection";
 import { GroupRolesSection } from "./GroupRolesSection";
 import { TradeDefaultsSection } from "../trades/TradeDefaultsSection";
 import { Combobox, type ComboOption } from "../../components/Combobox";
+import { open } from "@tauri-apps/plugin-dialog";
 import {
   authStatus,
+  daybookSeeds,
   deleteIntercompanyLink,
+  importDaybookSeed,
+  removeDaybookSeed,
   enrollBackupKey,
   fetchCompanies,
   fetchLedgers,
@@ -22,6 +26,7 @@ import type {
   EnrolledKeyInfo,
   IntercompanyBalance,
   IntercompanyLink,
+  SeedInfo,
   TallyCompany,
   TallyLedger,
 } from "../../lib/types";
@@ -182,6 +187,7 @@ export function SettingsView() {
 
       <TradeAiFixSection />
       <TradeDefaultsSection />
+      <BankSeedSection />
       <CaSettingsSection />
     </section>
   );
@@ -781,6 +787,92 @@ function IntercompanyLinksSection() {
           })}
         </tbody>
       </table>
+    </>
+  );
+}
+
+/** Bank classifier — starting knowledge imported from historical Tally
+ *  vouchers (docs/daybook-seed.md). Seeds count half a human decision and
+ *  can be removed without touching what you taught. */
+function BankSeedSection() {
+  const [seeds, setSeeds] = useState<SeedInfo[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const reload = () => daybookSeeds().then(setSeeds).catch((e) => setError(String(e)));
+  useEffect(() => {
+    reload();
+  }, []);
+
+  const importSeed = async () => {
+    const path = await open({
+      multiple: false,
+      title: "Import a bank-classifier seed",
+      filters: [{ name: "Seed", extensions: ["json"] }],
+    });
+    if (typeof path !== "string") return;
+    setBusy(true);
+    setError(null);
+    setNote(null);
+    try {
+      const r = await importDaybookSeed(path);
+      setNote(
+        `Imported ${r.imported} of ${r.records} records (${r.examples} examples)` +
+          (r.skipped ? ` — ${r.skipped} skipped: ${r.reasons.slice(0, 5).join("; ")}${r.reasons.length > 5 ? " …" : ""}` : ".")
+      );
+      await reload();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async (origin: string | null) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const n = await removeDaybookSeed(origin);
+      setNote(`Removed ${n} seed example${n === 1 ? "" : "s"}.`);
+      await reload();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <h3>Bank classifier — starting knowledge</h3>
+      <p class="placeholder small">
+        Classify Bank learns from your reviews. To start with knowledge, import a seed of historical
+        decisions extracted from Tally (a Claude Code CLI agent produces it — see{" "}
+        <code>docs/daybook-seed.md</code>). Every ledger and company in it is checked against the
+        masters cached here (refresh them first); unknown ones are skipped. A seed counts half a
+        reviewed decision, and removing it leaves what you taught untouched. Re-importing the same
+        file replaces it.
+      </p>
+      {seeds.length > 0 && (
+        <ul class="seed-list">
+          {seeds.map((s) => (
+            <li key={s.origin}>
+              <code>{s.origin}</code> · {s.examples} examples · {s.updatedAt}{" "}
+              <button class="link-btn" disabled={busy} onClick={() => remove(s.origin)}>
+                Remove
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div class="btn-row">
+        <button class="primary" disabled={busy} onClick={importSeed}>
+          {busy ? "Working…" : "Import seed…"}
+        </button>
+      </div>
+      {note && <p class="cache-note">{note}</p>}
+      {error && <p class="error">{error}</p>}
     </>
   );
 }

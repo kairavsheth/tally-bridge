@@ -23,6 +23,9 @@ export const KNOWN_FIELDS = [
   "expense",
   "addon",
   "category",
+  // Classify Bank only: the review status (applied by the screen, not the
+  // Day Book query backend).
+  "review",
 ];
 const KEYED_FIELDS = new Set(["statement", "expense"]);
 const CONTAINS_FIELDS = new Set(["ledger", "statement", "expense", "category"]);
@@ -43,7 +46,7 @@ const OP_TO_SYMBOL: Record<string, string> = { ge: ">=", le: "<=", ne: "!=", gt:
 // Each term is a friendly concept that maps to one structured clause. Used both
 // to suggest from bare words and to label the resulting chips.
 
-interface SmartTerm {
+export interface SmartTerm {
   /** Canonical label shown in the chip and the dropdown. */
   label: string;
   field: string;
@@ -74,8 +77,18 @@ export const SMART_TERMS: SmartTerm[] = [
   { label: "today", field: "period", value: "today", keywords: ["today"] },
 ];
 
+/** Classify Bank's review-status vocabulary (offered only on that screen). */
+export const REVIEW_TERMS: SmartTerm[] = [
+  { label: "to assign", field: "review", value: "toAssign", keywords: ["to assign", "assign", "choose", "missing"] },
+  { label: "to review", field: "review", value: "toReview", keywords: ["to review", "review", "check", "auto"] },
+  { label: "reviewed", field: "review", value: "reviewed", keywords: ["reviewed", "accepted", "ready"] },
+  { label: "waiting for the opposite entry", field: "review", value: "potential", keywords: ["potential", "opposite", "waiting"] },
+  { label: "not classified yet", field: "review", value: "unclassified", keywords: ["unclassified", "new"] },
+  { label: "pushed (review)", field: "review", value: "pushed", keywords: ["pushed"] },
+];
+
 function smartTerm(field: string, value: string): SmartTerm | undefined {
-  return SMART_TERMS.find((t) => t.field === field && t.value === value);
+  return [...SMART_TERMS, ...REVIEW_TERMS].find((t) => t.field === field && t.value === value);
 }
 
 // --- Flexible date parsing -------------------------------------------------
@@ -415,7 +428,12 @@ export interface Suggestion {
 }
 
 /** Suggestions for the token currently being typed, from the data context. */
-export function computeSuggestions(input: string, ctx: EntryFilterContext): Suggestion[] {
+export function computeSuggestions(
+  input: string,
+  ctx: EntryFilterContext,
+  extraTerms: SmartTerm[] = []
+): Suggestion[] {
+  const terms = [...SMART_TERMS, ...extraTerms];
   const ci = input.indexOf(":");
 
   // Field stage (no colon yet) — or a `statement.`/`expense.` key prompt.
@@ -444,7 +462,7 @@ export function computeSuggestions(input: string, ctx: EntryFilterContext): Sugg
 
     // 1) Accountant vocabulary: bare words resolve to a ready-made clause.
     if (lead) {
-      for (const term of SMART_TERMS) {
+      for (const term of terms) {
         const hay = [term.label, ...term.keywords];
         if (hay.some((h) => h.toLowerCase().includes(lead))) {
           out.push({ display: term.label, apply: neg + serializeClause(clause(term.field, term.value)), commit: true });
@@ -496,8 +514,8 @@ export function computeSuggestions(input: string, ctx: EntryFilterContext): Sugg
   }
 
   // Enum-ish fields whose values come from the vocabulary read as labels.
-  if (field === "direction" || field === "period" || field === "type" || field === "status") {
-    return SMART_TERMS.filter((t) => t.field === field)
+  if (field === "direction" || field === "period" || field === "type" || field === "status" || field === "review") {
+    return terms.filter((t) => t.field === field)
       .filter((t) => t.label.toLowerCase().includes(partial) || t.value.toLowerCase().includes(partial))
       .map((t) => ({ display: t.label, apply: `${negPrefix}${field}:${t.value}`, commit: true }));
   }

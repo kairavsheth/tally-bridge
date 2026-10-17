@@ -32,6 +32,13 @@ function readiness(a: PushAccountStatus) {
   if (a.incomplete > 0 || a.potential > 0) {
     return <span class="push-badge blocked">{a.incomplete + a.potential} blocking</span>;
   }
+  if (a.toReview > 0) {
+    return (
+      <span class="push-badge blocked" title="Complete but not yet reviewed on Classify Bank (Alt+B)">
+        {a.toReview} to review
+      </span>
+    );
+  }
   if (a.toPush > 0) return <span class="push-badge ready">{a.toPush} ready</span>;
   if (a.alreadyPushed > 0 && a.total === a.alreadyPushed) {
     return <span class="push-badge done">all pushed</span>;
@@ -148,7 +155,10 @@ export function VouchersView() {
             </div>
             <div class={"push-card" + (summary.totalBlocked > 0 ? " warn" : "")}>
               <span class="push-card-n">{summary.totalBlocked}</span>
-              <span class="push-card-l">blocking (unclassified / unresolved)</span>
+              <span class="push-card-l">
+                blocking (unclassified / unresolved
+                {summary.totalToReview > 0 && ` / ${summary.totalToReview} to review on Classify Bank`})
+              </span>
             </div>
             <div class="push-card">
               <span class="push-card-n">{summary.crossPostingJournals}</span>
@@ -247,7 +257,7 @@ export function VouchersView() {
                       </span>
                     </td>
                     <td class="num">{c.toPush}</td>
-                    <td class="num">{c.incomplete + c.potential || ""}</td>
+                    <td class="num">{c.incomplete + c.potential + c.toReview || ""}</td>
                     <td class="num">
                       <button
                         class="push-btn push-btn-sm"
@@ -257,7 +267,9 @@ export function VouchersView() {
                             ? undefined
                             : c.incomplete + c.potential > 0
                               ? "Classify this company's blocking entries first"
-                              : "Nothing to push"
+                              : c.toReview > 0
+                                ? `Review ${c.toReview} entr(y/ies) on Classify Bank (Alt+B) first`
+                                : "Nothing to push"
                         }
                         onClick={() => doPush(c.company)}
                       >
@@ -279,7 +291,8 @@ export function VouchersView() {
             )}
             {cutoff && !summary.readyToPush && summary.totalBlocked > 0 && (
               <span class="push-hint">
-                {summary.totalBlocked} entr(y/ies) must be classified before pushing
+                {summary.totalBlocked} entr(y/ies) must be classified
+                {summary.totalToReview > 0 && ` (${summary.totalToReview} reviewed on Classify Bank)`} before pushing
                 {summary.companies.length > 1 ? " everything — ready companies can push on their own above." : "."}
               </span>
             )}
