@@ -249,8 +249,8 @@ pub fn template_id(t: &[NarrationSegment]) -> String {
 /// original particulars). Always a narration candidate.
 pub const STATEMENT_TEMPLATE: &str = "stmt";
 
-/// Human form of a template: literal text with `@field` placeholders.
-#[cfg(test)]
+/// Human form of a template: literal text with `@field` placeholders (shown
+/// in Classify Bank's "similar past decisions").
 pub fn template_text(t: &[NarrationSegment]) -> String {
     if t.is_empty() {
         return "(statement narration)".into();

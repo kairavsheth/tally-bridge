@@ -1616,6 +1616,50 @@ export interface SeedImportReport {
   reasons: string[];
 }
 
+/** One remembered decision near an entry (Classify Bank's "similar past
+ *  decisions" — the kNN neighbours behind its suggestions). */
+export interface SimilarDecision {
+  labelId: string;
+  labelName: string;
+  similarity: number;
+  weight: number;
+  /** It votes for one of this entry's options. */
+  votes: boolean;
+  origin: "user" | "seed";
+  uses: number;
+  updatedAt: string;
+  source: SimilarSource | null;
+}
+
+export interface SimilarSource {
+  entryId: number;
+  company: string;
+  entryDate: string;
+  amount: number;
+  direction: "cr" | "dr";
+  particulars: string | null;
+  thisEntry: boolean;
+}
+
+export interface SlotNeighbours {
+  slot: string;
+  field: string;
+  label: string;
+  neighbours: SimilarDecision[];
+}
+
+/** A bulk review action on Classify Bank (each applied value is a decision). */
+export type BankBulkAction =
+  | { kind: "acceptAll" }
+  | { kind: "setLedger"; ledgerId: string }
+  | { kind: "setNarration"; segments: NarrationSegment[] };
+
+export interface BankBulkResult {
+  applied: number;
+  decisions: number;
+  skipped: { entryId: number; reason: string }[];
+}
+
 export interface SeedInfo {
   origin: string;
   examples: number;

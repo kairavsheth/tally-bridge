@@ -4249,3 +4249,89 @@ button.primary.danger-bg {
   padding: 8px 10px;
   overflow: auto;
 }
+
+/* Classify Bank — bulk bar over the list */
+.classify-bank .bank-bulk {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  background: #f7f7f1;
+  border-bottom: 1px solid #eeecdf;
+}
+.classify-bank .bank-bulk.on {
+  background: #eaf2ff;
+  border-bottom-color: #b9d4ff;
+}
+.classify-bank .bank-bulk-all {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.classify-bank .ri-check {
+  margin: 0 6px 0 0;
+  vertical-align: middle;
+}
+.classify-bank .bulk-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+/* Classify Bank — similar past decisions (source column) */
+.classify-bank .similar-group {
+  margin-bottom: 8px;
+}
+.classify-bank .similar-slot {
+  font-size: 11px;
+  font-weight: 600;
+  color: #666;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.classify-bank .similar-list {
+  list-style: none;
+  margin: 2px 0 0;
+  padding: 0;
+}
+.classify-bank .similar-list li {
+  padding: 3px 0;
+  border-bottom: 1px dashed #eeecdf;
+}
+.classify-bank .similar-list li.similar-off {
+  opacity: 0.55;
+}
+.classify-bank .similar-top {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+.classify-bank .similar-label {
+  overflow-wrap: anywhere;
+}
+.classify-bank .similar-meta {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  white-space: nowrap;
+}
+.classify-bank .similar-sim {
+  font-size: 11px;
+  color: #666;
+  font-variant-numeric: tabular-nums;
+}
+.classify-bank .similar-src {
+  display: block;
+  font-size: 11px;
+  color: #777;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}

@@ -369,7 +369,7 @@ because the book is large and paged).
   - Enter accepts the row and advances; Shift+Enter accepts all.
   - 1–9 chip; E edit; U un-review; Esc cancel.
   - Focus follows the DOM, with one roving tab stop per list.
-- **Bulk** (Day Book parity, later in the build): select many in the list →
+- **Bulk** (Day Book parity, built — see Implementation notes): select many in the list →
   accept all acceptable / set ledger / set narration template. Each applied
   value records as a decision.
 - Reused components: `ReviewLayout`, `SlotReview`, `SuggestionChips`,
@@ -459,5 +459,22 @@ Built as designed, with these deviations / specifics:
 - **Seed**: `origin = seed:<file hash>` on `learn_examples` (migration 0002),
   reward 0.5 per record; the file's own `companies` / `ledgers` lists are
   informational — GUIDs are checked against the app's masters cache.
-- **Not yet built**: bulk actions on Classify Bank, the "similar past
-  decisions" panel in the source column.
+- **Bulk** (`bulk_bank_review(entry_ids, action)`): tick entries in the list
+  (checkbox / Space, "select all N matching" → `bank_review_ids`), then
+  **Accept all** (per entry exactly what Shift+Enter takes — every visible
+  row with a value and no open disagreement, so a fresh entry's "keep the
+  statement narration" too), **Set ledger…** (a normal entry's counterpart
+  or a cash contra's cash ledger, picked per company) or **Set narration…**
+  (an `@mention` template incl. the derived fields, rendered per entry).
+  Each applied value goes through the same `record_one` path as the entry
+  panel (learned, reviewed, un-reviewable per entry); an entry the action
+  doesn't fit (another company's ledger, another type, an empty merged
+  field, read-only, nothing to accept) is skipped with its reason, never
+  failing the rest.
+- **Similar past decisions** (`bank_similar_decisions(entry)`, source
+  column): per row, the remembered decisions nearest to the entry
+  (`learn::nearest` — the same k / min-similarity the vote uses), with the
+  label (narration templates as `@field` text, another company's ledger
+  named with its company), similarity, origin (you / seed), weight, and the
+  entry that last taught it (click to open it if it is in the list). One
+  that isn't an option for this entry is dimmed (it doesn't vote).

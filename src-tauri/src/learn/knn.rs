@@ -261,6 +261,24 @@ fn name_scores(query: &Query, candidates: &[Candidate], cfg: &Config) -> Vec<f32
 }
 
 /// Weighted votes from the `k` nearest past decisions.
+/// The remembered decisions that vote for a query: `(similarity, index into
+/// examples)`, nearest first — at most `k`, each at least `min_similarity`.
+/// Also what the review screens show as "similar past decisions".
+pub fn nearest(features: &SparseVec, examples: &[Example], cfg: &Config) -> Vec<(f32, usize)> {
+    if features.is_empty() {
+        return Vec::new();
+    }
+    let mut near: Vec<(f32, usize)> = examples
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (features.cosine(&e.features), i))
+        .filter(|(s, _)| *s >= cfg.min_similarity)
+        .collect();
+    near.sort_by(|a, b| b.0.total_cmp(&a.0));
+    near.truncate(cfg.k);
+    near
+}
+
 fn knn_votes(
     query: &Query,
     candidates: &[Candidate],
@@ -277,15 +295,8 @@ fn knn_votes(
     let by_name: HashMap<String, usize> =
         candidates.iter().enumerate().map(|(i, c)| (clean::compact(&c.name), i)).collect();
 
-    let mut near: Vec<(f32, &Example)> = examples
-        .iter()
-        .map(|e| (query.features.cosine(&e.features), e))
-        .filter(|(s, _)| *s >= cfg.min_similarity)
-        .collect();
-    near.sort_by(|a, b| b.0.total_cmp(&a.0));
-    near.truncate(cfg.k);
-
-    for (sim, e) in near {
+    for (sim, i) in nearest(&query.features, examples, cfg) {
+        let e = &examples[i];
         let target = by_id
             .get(e.label_id.as_str())
             .map(|i| (*i, 1.0))

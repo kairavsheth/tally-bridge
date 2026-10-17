@@ -1430,6 +1430,84 @@ pub struct SeedImportReport {
     pub reasons: Vec<String>,
 }
 
+/// One remembered decision near an entry — Classify Bank's "similar past
+/// decisions" (the kNN neighbours that vote, nearest first).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimilarDecision {
+    pub label_id: String,
+    /// Display: a ledger / company / type name, a narration template as text.
+    pub label_name: String,
+    pub similarity: f32,
+    /// Accumulated reward (a human decision +1, a seed record +0.5, …).
+    pub weight: f32,
+    /// It votes for one of this entry's options (same GUID, or the same name
+    /// in another company).
+    pub votes: bool,
+    /// "user" | "seed".
+    pub origin: String,
+    pub uses: i64,
+    pub updated_at: String,
+    /// The entry that last taught it (user decisions only).
+    pub source: Option<SimilarSource>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimilarSource {
+    pub entry_id: i64,
+    pub company: String,
+    pub entry_date: NaiveDate,
+    pub amount: i64,
+    /// "cr" | "dr".
+    pub direction: String,
+    /// The original statement narration.
+    pub particulars: Option<String>,
+    /// The decision was taught by this very entry.
+    pub this_entry: bool,
+}
+
+/// The neighbours of one of an entry's slots.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotNeighbours {
+    pub slot: String,
+    pub field: String,
+    pub label: String,
+    pub neighbours: Vec<SimilarDecision>,
+}
+
+/// A bulk review action on Classify Bank; every applied value records as a
+/// decision (the learner learns from it).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum BankBulkAction {
+    /// Accept every acceptable row (what Shift+Enter accepts on one entry).
+    AcceptAll,
+    /// The counterpart of normal entries / the cash ledger of cash contras.
+    #[serde(rename_all = "camelCase")]
+    SetLedger { ledger_id: String },
+    /// An @mention narration template, rendered per entry.
+    SetNarration { segments: Vec<NarrationSegment> },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BankBulkResult {
+    /// Entries something was applied to.
+    pub applied: usize,
+    /// Decisions recorded across them.
+    pub decisions: usize,
+    pub skipped: Vec<BankBulkSkip>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BankBulkSkip {
+    pub entry_id: i64,
+    pub reason: String,
+}
+
 /// A stored seed (Settings → Bank classifier).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

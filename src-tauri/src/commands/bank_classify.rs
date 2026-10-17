@@ -22,9 +22,10 @@ use crate::db::{self, daybook as dbd, learn::AppliedReward, store};
 use crate::error::{Error, Result};
 use crate::learn::{self, Candidate, Config, Example, Scored};
 use crate::models::{
-    BankEntryReview, BankReviewItem, BankReviewPage, BankTypeOptions, EntryQuery, LedgerEntryRow,
-    NarrationSegment, ReviewSlot, SeedImportReport, SeedInfo, SlotAssignment, SlotDecision, SlotOptions,
-    StatusCount, TradeClassifyResult,
+    BankBulkAction, BankBulkResult, BankBulkSkip, BankEntryReview, BankReviewItem, BankReviewPage,
+    BankTypeOptions, EntryQuery, LedgerEntryRow, NarrationSegment, ReviewSlot, SeedImportReport, SeedInfo,
+    SimilarDecision, SimilarSource, SlotAssignment, SlotDecision, SlotNeighbours, SlotOptions, StatusCount,
+    TradeClassifyResult,
 };
 use crate::state::AppState;
 
@@ -736,19 +737,7 @@ pub async fn bank_review_list(
 ) -> Result<BankReviewPage> {
     with_db(&state, |conn| {
         let (offset, limit) = (query.offset.unwrap_or(0).max(0), query.limit.filter(|l| *l > 0));
-        let mut all = query.clone();
-        all.offset = None;
-        all.limit = None;
-        let rows: Vec<LedgerEntryRow> =
-            store::query_entries(conn, &all)?.rows.into_iter().filter(dbd::is_entity).collect();
-        let mut items = dbd::review_items(conn, &rows)?;
-        let mut counts: HashMap<String, i64> = HashMap::new();
-        for i in items.values() {
-            *counts.entry(i.status.clone()).or_default() += 1;
-        }
-        let keep = |s: &str| (statuses.is_empty() || statuses.iter().any(|x| x == s)) && !exclude.iter().any(|x| x == s);
-        let matching: Vec<LedgerEntryRow> =
-            rows.into_iter().filter(|r| items.get(&r.id).is_some_and(|i| keep(&i.status))).collect();
+        let (matching, mut items, counts) = review_matching(conn, &query, &statuses, &exclude)?;
         let total = matching.len() as i64;
         let page: Vec<LedgerEntryRow> = matching
             .into_iter()
@@ -756,8 +745,6 @@ pub async fn bank_review_list(
             .take(limit.map(|l| l as usize).unwrap_or(usize::MAX))
             .collect();
         let page_items = page.iter().filter_map(|r| items.remove(&r.id)).collect();
-        let mut counts: Vec<StatusCount> = counts.into_iter().map(|(status, count)| StatusCount { status, count }).collect();
-        counts.sort_by(|a, b| a.status.cmp(&b.status));
         Ok(BankReviewPage {
             rows: page,
             items: page_items,
@@ -767,6 +754,40 @@ pub async fn bank_review_list(
             learned_decisions: db::learn::example_count(conn, DOMAIN)?,
         })
     })
+}
+
+/// Every entry id the list's filter matches ("select all N matching").
+#[tauri::command]
+pub async fn bank_review_ids(
+    state: State<'_, AppState>,
+    query: EntryQuery,
+    statuses: Vec<String>,
+    exclude: Vec<String>,
+) -> Result<Vec<i64>> {
+    with_db(&state, |conn| Ok(review_matching(conn, &query, &statuses, &exclude)?.0.iter().map(|r| r.id).collect()))
+}
+
+type Matching = (Vec<LedgerEntryRow>, HashMap<i64, BankReviewItem>, Vec<StatusCount>);
+
+/// The Day Book query (unpaged), then the review status filter (`statuses` =
+/// any of; `exclude` = none of): the matching rows, their review items, and
+/// the status counts before the status filter.
+fn review_matching(conn: &Connection, query: &EntryQuery, statuses: &[String], exclude: &[String]) -> Result<Matching> {
+    let mut all = query.clone();
+    all.offset = None;
+    all.limit = None;
+    let rows: Vec<LedgerEntryRow> = store::query_entries(conn, &all)?.rows.into_iter().filter(dbd::is_entity).collect();
+    let items = dbd::review_items(conn, &rows)?;
+    let mut counts: HashMap<String, i64> = HashMap::new();
+    for i in items.values() {
+        *counts.entry(i.status.clone()).or_default() += 1;
+    }
+    let keep = |s: &str| (statuses.is_empty() || statuses.iter().any(|x| x == s)) && !exclude.iter().any(|x| x == s);
+    let matching: Vec<LedgerEntryRow> =
+        rows.into_iter().filter(|r| items.get(&r.id).is_some_and(|i| keep(&i.status))).collect();
+    let mut counts: Vec<StatusCount> = counts.into_iter().map(|(status, count)| StatusCount { status, count }).collect();
+    counts.sort_by(|a, b| a.status.cmp(&b.status));
+    Ok((matching, items, counts))
 }
 
 /// Everything the entry panel needs (slots with names, options, partner).
@@ -786,22 +807,202 @@ pub async fn record_bank_decisions(
 ) -> Result<BankEntryReview> {
     with_db(&state, |conn| {
         let mut cache = Cache::default();
-        let mut decisions = decisions;
-        // The opposite first (it changes which slots exist), narration last.
-        decisions.sort_by_key(|d| match d.slot.as_str() {
-            "opposite" => 0,
-            "type" => 1,
-            "narration" => 3,
-            _ => 2,
-        });
-        for d in &decisions {
-            record_one(conn, &mut cache, entry_id, d)?;
-        }
-        confirm_implicit_type(conn, entry_id)?;
-        let mut out = TradeClassifyResult::default();
-        classify_entry(conn, &mut cache, entry_id, false, &mut out)?;
+        record_decisions(conn, &mut cache, entry_id, decisions)?;
         entry_review(conn, &mut cache, entry_id)
     })
+}
+
+/// Apply and learn a set of decisions on one entry, then confirm an implicit
+/// type and re-classify what they changed.
+fn record_decisions(conn: &mut Connection, cache: &mut Cache, entry_id: i64, mut decisions: Vec<SlotDecision>) -> Result<()> {
+    // The opposite first (it changes which slots exist), narration last.
+    decisions.sort_by_key(|d| match d.slot.as_str() {
+        "opposite" => 0,
+        "type" => 1,
+        "narration" => 3,
+        _ => 2,
+    });
+    for d in &decisions {
+        record_one(conn, cache, entry_id, d)?;
+    }
+    confirm_implicit_type(conn, entry_id)?;
+    let mut out = TradeClassifyResult::default();
+    classify_entry(conn, cache, entry_id, false, &mut out)
+}
+
+// --- Bulk ---------------------------------------------------------------------
+
+/// Mirrors the screen's `slotPending` (`components/SlotReview.tsx`).
+fn slot_pending(s: &ReviewSlot) -> bool {
+    match s.state.as_deref() {
+        Some("routine" | "reviewed") => false,
+        Some("auto" | "suggested" | "conflict") => true,
+        _ => s.required && s.current_name.is_none(),
+    }
+}
+
+/// What "Accept all" (Shift+Enter) takes on one entry: every visible row with
+/// a value and no open disagreement (the type only when it needs no change).
+fn acceptable(item: &BankReviewItem) -> Vec<SlotDecision> {
+    item.slots
+        .iter()
+        .filter(|s| !s.hidden && slot_pending(s) && s.state.as_deref() != Some("conflict"))
+        .filter(|s| s.field == "type" || s.current_id.is_some())
+        .map(|s| SlotDecision { slot: s.slot.clone(), label_id: s.current_id.clone(), label_name: s.current_name.clone(), via_chip: false })
+        .collect()
+}
+
+/// The decisions a bulk action makes on one entry, or why it doesn't apply.
+fn bulk_decisions(conn: &Connection, cache: &mut Cache, id: i64, action: &BankBulkAction) -> std::result::Result<Vec<SlotDecision>, String> {
+    let l = load(conn, id).map_err(|e| e.to_string())?;
+    if read_only(&l) {
+        return Err("pushed or deleted — read-only".into());
+    }
+    let defs = dc::slots(&l.facts);
+    match action {
+        BankBulkAction::AcceptAll => {
+            let (item, _) = item_for(conn, cache, &l).map_err(|e| e.to_string())?;
+            let d = acceptable(&item);
+            if d.is_empty() {
+                let conflicts = item.slots.iter().any(|s| s.state.as_deref() == Some("conflict"));
+                return Err(if conflicts { "a disagreement needs a chip" } else { "nothing to accept" }.into());
+            }
+            Ok(d)
+        }
+        BankBulkAction::SetLedger { ledger_id } => {
+            let def = defs
+                .iter()
+                .find(|d| matches!(d.field, "counterLedger" | "cashLedger"))
+                .ok_or_else(|| format!("a {} has no counterpart ledger", dc::type_label(&l.facts.kind)))?;
+            let (ext, cash) = cache.ledgers(conn, &l.facts.company).map_err(|e| e.to_string())?;
+            let pool = if def.field == "cashLedger" { cash } else { ext };
+            let c = pool.iter().find(|c| &c.id == ledger_id).ok_or_else(|| {
+                if def.field == "cashLedger" { "not a cash ledger of the entry's company" } else { "not an external ledger of the entry's company" }
+                    .to_string()
+            })?;
+            Ok(vec![SlotDecision { slot: def.slot.into(), label_id: Some(c.id.clone()), label_name: Some(c.name.clone()), via_chip: false }])
+        }
+        BankBulkAction::SetNarration { segments } => {
+            let def = defs.iter().find(|d| d.master == Master::Narration).ok_or("no narration row")?;
+            let text = narration::render(segments, &l.fields).ok_or("a merged field is empty for this entry")?;
+            let c = narration_candidate(&text, &l.row);
+            Ok(vec![SlotDecision { slot: def.slot.into(), label_id: Some(c.id), label_name: Some(text), via_chip: false }])
+        }
+    }
+}
+
+/// Apply one bulk action to many entries; an entry it doesn't fit is skipped
+/// with the reason, never failing the rest. Each applied value is a decision
+/// the learner learns from, exactly as on the entry panel.
+#[tauri::command]
+pub async fn bulk_bank_review(state: State<'_, AppState>, entry_ids: Vec<i64>, action: BankBulkAction) -> Result<BankBulkResult> {
+    with_db(&state, |conn| bulk_review(conn, &entry_ids, &action))
+}
+
+fn bulk_review(conn: &mut Connection, ids: &[i64], action: &BankBulkAction) -> Result<BankBulkResult> {
+    let mut cache = Cache::default();
+    let mut out = BankBulkResult::default();
+    for &id in ids {
+        let result = bulk_decisions(conn, &mut cache, id, action).and_then(|d| {
+            let n = d.len();
+            record_decisions(conn, &mut cache, id, d).map(|_| n).map_err(|e| e.to_string())
+        });
+        match result {
+            Ok(n) => {
+                out.applied += 1;
+                out.decisions += n;
+            }
+            Err(reason) => out.skipped.push(BankBulkSkip { entry_id: id, reason }),
+        }
+        // Later entries vote with what earlier ones taught.
+        cache.history.clear();
+    }
+    Ok(out)
+}
+
+// --- Similar past decisions ---------------------------------------------------
+
+/// The remembered decisions nearest to an entry, per slot — the kNN
+/// neighbours behind its suggestions, so the user sees why.
+#[tauri::command]
+pub async fn bank_similar_decisions(state: State<'_, AppState>, entry_id: i64) -> Result<Vec<SlotNeighbours>> {
+    with_db(&state, |conn| similar_decisions(conn, &mut Cache::default(), entry_id))
+}
+
+fn similar_decisions(conn: &Connection, cache: &mut Cache, id: i64) -> Result<Vec<SlotNeighbours>> {
+    let l = load(conn, id)?;
+    let scope = Scope::of(&l.facts);
+    let mut sources: HashMap<i64, Option<LedgerEntryRow>> = HashMap::new();
+    let mut out = Vec::new();
+    for def in dc::slots(&l.facts) {
+        if def.master == Master::Entry {
+            continue;
+        }
+        let field = learned_field(def.field);
+        let (cfg, under) =
+            if def.master == Master::Type { (dc::type_config(), Under::default()) } else { (Config::default(), scope.under()) };
+        let q = dc::query(field, &l.ctx, &under);
+        let stored = db::learn::stored_examples(conn, DOMAIN, field)?;
+        let examples: Vec<Example> = stored.iter().map(|s| s.example.clone()).collect();
+        // What this entry's slot could take (narration: template ids).
+        let opts: Vec<Candidate> = if def.master == Master::Narration {
+            narration_templates(conn, cache, &l)?.into_iter().map(|(id, _)| Candidate { id, name: String::new() }).collect()
+        } else {
+            options(conn, cache, &l, &def, &scope)?
+        };
+        let mut neighbours = Vec::new();
+        for (similarity, i) in learn::nearest(&q.features, &examples, &cfg) {
+            let s = &stored[i];
+            let e = &s.example;
+            let votes = opts.iter().any(|c| {
+                c.id == e.label_id
+                    || (def.master != Master::Narration && learn::clean::compact(&c.name) == learn::clean::compact(&e.label_name))
+            });
+            let label_name = match def.master {
+                Master::Narration => serde_json::from_str::<Vec<NarrationSegment>>(&e.label_name)
+                    .map(|t| narration::template_text(&t))
+                    .unwrap_or_else(|_| e.label_name.clone()),
+                Master::Type => dc::type_label(&e.label_id).to_string(),
+                Master::Company => cache.company_name(conn, &e.label_id)?,
+                _ if !s.company.is_empty() && s.company != l.facts.company && def.master == Master::Ledger => {
+                    format!("{} (in {})", e.label_name, cache.company_name(conn, &s.company)?)
+                }
+                _ => e.label_name.clone(),
+            };
+            let source_id = s.source_ref.as_deref().and_then(|r| r.strip_prefix("entry:")).and_then(|r| r.parse::<i64>().ok());
+            let source = match source_id {
+                Some(sid) => {
+                    let row = match sources.entry(sid) {
+                        std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(v) => v.insert(store::get_entry(conn, sid)?),
+                    };
+                    row.as_ref().map(|r| SimilarSource {
+                        entry_id: r.id,
+                        company: r.company.clone(),
+                        entry_date: r.entry_date,
+                        amount: r.amount,
+                        direction: if r.debit_locked && !r.credit_locked { "cr" } else { "dr" }.into(),
+                        particulars: r.statement_narration.clone(),
+                        this_entry: r.id == id,
+                    })
+                }
+                None => None,
+            };
+            neighbours.push(SimilarDecision {
+                label_id: e.label_id.clone(),
+                label_name,
+                similarity,
+                weight: e.weight,
+                votes,
+                origin: if s.origin.starts_with("seed:") { "seed" } else { "user" }.into(),
+                uses: s.uses,
+                updated_at: s.updated_at.clone(),
+                source,
+            });
+        }
+        out.push(SlotNeighbours { slot: def.slot.into(), field: def.field.into(), label: def.label.clone(), neighbours });
+    }
+    Ok(out)
 }
 
 fn record_one(conn: &mut Connection, cache: &mut Cache, id: i64, d: &SlotDecision) -> Result<()> {
@@ -1354,6 +1555,66 @@ mod tests {
             .query_row("SELECT SUM(weight) FROM learn_examples WHERE domain='daybook' AND field='counterLedger'", [], |r| r.get(0))
             .unwrap();
         assert!(after.abs() < 1e-6, "{after}");
+    }
+
+    #[test]
+    fn bulk_actions_decide_many_and_similar_decisions_explain_the_next() {
+        let mut conn = setup();
+        let ps = [
+            "UPI/411111111111/SWIGGY/swiggy8@ybl/Payment",
+            "UPI/422222222222/SWIGGY/swiggy8@ybl/Payment",
+            "UPI/433333333333/SWIGGY/swiggy8@ybl/Payment",
+        ];
+        import(&mut conn, "h1", &[(ps[0], -45_000), (ps[1], -30_000), (ps[2], -12_000)]);
+        classify_all(&mut conn);
+        let ids: Vec<i64> = ps.iter().map(|p| id_of(&conn, p)).collect();
+
+        // Accept all takes only what has a value (keeping the statement
+        // narration); the missing ledger is still to assign.
+        let r = bulk_review(&mut conn, &ids, &BankBulkAction::AcceptAll).unwrap();
+        assert_eq!((r.applied, r.decisions), (3, 3), "{:?}", r.skipped);
+        assert_eq!(review(&conn, ids[0]).item.status, "toAssign");
+        // Another company's ledger never applies.
+        let r = bulk_review(&mut conn, &ids, &BankBulkAction::SetLedger { ledger_id: "exp-b".into() }).unwrap();
+        assert_eq!((r.applied, r.skipped.len()), (0, 3));
+        assert!(r.skipped[0].reason.contains("company"), "{:?}", r.skipped);
+
+        let r = bulk_review(&mut conn, &ids, &BankBulkAction::SetLedger { ledger_id: "food-a".into() }).unwrap();
+        assert_eq!((r.applied, r.decisions), (3, 3), "{:?}", r.skipped);
+        let segments = vec![
+            NarrationSegment { text: Some("Food – ".into()), field: None },
+            NarrationSegment { text: None, field: Some("counterparty".into()) },
+        ];
+        let r = bulk_review(&mut conn, &ids, &BankBulkAction::SetNarration { segments }).unwrap();
+        assert_eq!(r.applied, 3, "{:?}", r.skipped);
+        for &id in &ids {
+            let rv = review(&conn, id);
+            assert_eq!(rv.item.status, "reviewed", "{:?}", rv.item.slots);
+            assert_eq!(rv.entry.debit_ledger_guid.as_deref(), Some("food-a"));
+            assert!(rv.entry.narration.starts_with("Food – ") && rv.entry.narration.len() > 8, "{}", rv.entry.narration);
+        }
+
+        // The next one is proposed from them; bulk accept reviews it.
+        let next = "UPI/444444444444/SWIGGY/swiggy8@ybl/Payment";
+        import(&mut conn, "h2", &[(next, -20_000)]);
+        classify_all(&mut conn);
+        let n = id_of(&conn, next);
+        assert_eq!(review(&conn, n).item.status, "toReview");
+
+        // Why: the three decisions above are its nearest neighbours.
+        let sim = similar_decisions(&conn, &mut Cache::default(), n).unwrap();
+        let cl = sim.iter().find(|s| s.slot == "counterLedger").unwrap();
+        assert!(!cl.neighbours.is_empty() && cl.neighbours.len() <= 3, "{:?}", cl.neighbours);
+        let nb = &cl.neighbours[0];
+        assert!(nb.votes && nb.origin == "user" && nb.label_name == "Food Exps", "{nb:?}");
+        let src = nb.source.as_ref().unwrap();
+        assert!(ids.contains(&src.entry_id) && !src.this_entry && src.particulars.as_deref().unwrap().contains("SWIGGY"));
+        let nar = sim.iter().find(|s| s.slot == "narration").unwrap();
+        assert!(nar.neighbours.iter().any(|x| x.label_name == "Food – @counterparty"), "{:?}", nar.neighbours);
+
+        let r = bulk_review(&mut conn, &[n], &BankBulkAction::AcceptAll).unwrap();
+        assert_eq!(r.applied, 1, "{:?}", r.skipped);
+        assert_eq!(review(&conn, n).item.status, "reviewed");
     }
 
     /// `unreview_bank_slots` minus the Tauri state.

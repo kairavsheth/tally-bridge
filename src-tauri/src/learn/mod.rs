@@ -27,7 +27,7 @@ pub mod features;
 pub mod knn;
 
 pub use features::{FeatureBag, SparseVec};
-pub use knn::{classify, Candidate, Config, Example, Query, Scored};
+pub use knn::{classify, nearest, Candidate, Config, Example, Query, Scored};
 
 /// Domains served by the learner.
 pub const DOMAIN_TRADE: &str = "trade";

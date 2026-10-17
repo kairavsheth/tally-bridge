@@ -161,6 +161,43 @@ pub fn examples(conn: &Connection, domain: &str, field: &str) -> Result<Vec<Exam
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
+/// A remembered decision with where it came from (the "similar past
+/// decisions" panel): the example plus its company, origin (`user` /
+/// `seed:<hash>`), the entity that last taught it, and how often.
+#[derive(Debug, Clone)]
+pub struct StoredExample {
+    pub example: Example,
+    pub company: String,
+    pub origin: String,
+    pub source_ref: Option<String>,
+    pub uses: i64,
+    pub updated_at: String,
+}
+
+/// `examples` with their provenance (same rows, same order of filtering).
+pub fn stored_examples(conn: &Connection, domain: &str, field: &str) -> Result<Vec<StoredExample>> {
+    let mut stmt = conn.prepare(
+        "SELECT features, label_id, label_name, weight, company, origin, source_ref, uses, updated_at
+         FROM learn_examples WHERE domain = ?1 AND field = ?2 AND weight <> 0",
+    )?;
+    let rows = stmt.query_map(params![domain, field], |r| {
+        Ok(StoredExample {
+            example: Example {
+                features: SparseVec::from_json(&r.get::<_, String>(0)?),
+                label_id: r.get(1)?,
+                label_name: r.get(2)?,
+                weight: r.get::<_, f64>(3)? as f32,
+            },
+            company: r.get(4)?,
+            origin: r.get(5)?,
+            source_ref: r.get(6)?,
+            uses: r.get(7)?,
+            updated_at: r.get(8)?,
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
 /// Number of remembered decisions per domain (for the UI's "learned from N").
 pub fn example_count(conn: &Connection, domain: &str) -> Result<i64> {
     Ok(conn.query_row(

@@ -1779,5 +1779,19 @@ import assign nothing — the expense import will become pure matching).
   masters cache (unknown → skipped with a reason), examples built through the
   same feature adapter at half a decision's reward (`seed::SEED_REWARD`),
   stored under `origin = seed:<hash>`.
-- **Not yet**: bulk accept / set on Classify Bank (the Day Book's bulk actions
-  remain there), the "similar past decisions" panel in the source column.
+- **Bulk** (`bulk_bank_review(entry_ids, action)`, `BankBulkAction`
+  acceptAll / setLedger / setNarration): tick entries in the list (checkbox /
+  Space; "select all N matching" → `bank_review_ids`) → **Accept all** (per
+  entry what Shift+Enter takes), **Set ledger…** (counterpart / cash ledger,
+  per company), **Set narration…** (`MentionInput` template incl. the derived
+  `@Counterparty` / `@Month` …, rendered per entry). Every applied value is a
+  decision through the entry panel's own path (`record_decisions`); an entry
+  it doesn't fit is skipped with the reason (`BankBulkResult.skipped`).
+- **Similar past decisions** (`bank_similar_decisions(entry)` →
+  `SlotNeighbours[]`, source column): per row, the kNN neighbours
+  (`learn::nearest`, shared with the vote; `db::learn::stored_examples` adds
+  origin / source entry / uses) — label, similarity, you / seed, and the entry
+  that last taught it; a neighbour that isn't an option for the entry is
+  dimmed. Re-read after every decision.
+- **Not yet**: the Day Book's other bulk actions (type change, delete /
+  restore) stay on the Day Book.

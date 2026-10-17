@@ -4,6 +4,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { rememberCompanies } from "./companies";
 import type {
+  BankBulkAction,
+  BankBulkResult,
+  SlotNeighbours,
   AuthStatus,
   BankEntryReview,
   BankEntryType,
@@ -848,6 +851,21 @@ export function classifyBankEntries(entryIds: number[] | null, rerun: boolean): 
 /** A page of the Classify Bank list: the Day Book query + a review-status filter. */
 export function bankReviewList(query: EntryQuery, statuses: string[], exclude: string[]): Promise<BankReviewPage> {
   return invoke("bank_review_list", { query, statuses, exclude });
+}
+
+/** Every entry id the Classify Bank filter matches ("select all N"). */
+export function bankReviewIds(query: EntryQuery, statuses: string[], exclude: string[]): Promise<number[]> {
+  return invoke("bank_review_ids", { query, statuses, exclude });
+}
+
+/** Apply one bulk review action to many entries (unfit ones are skipped). */
+export function bulkBankReview(entryIds: number[], action: BankBulkAction): Promise<BankBulkResult> {
+  return invoke("bulk_bank_review", { entryIds, action });
+}
+
+/** The remembered decisions nearest to an entry, per slot. */
+export function bankSimilarDecisions(entryId: number): Promise<SlotNeighbours[]> {
+  return invoke("bank_similar_decisions", { entryId });
 }
 
 export function bankEntryReview(entryId: number): Promise<BankEntryReview> {

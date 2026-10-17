@@ -12,28 +12,42 @@
 // Normal" / "Change to Cross-posting" chips; changing opens the new type's
 // rows (pre-decided) and one Convert applies it. Otherwise the type is
 // confirmed together with the entry's last row. Same keys as Classify Trades.
+//
+// Bulk: tick entries in the list (Space on a list item, or "select all N
+// matching") → Accept all / Set ledger… / Set narration… over all of them;
+// every applied value is a decision the classifier learns from. The source
+// column shows the "similar past decisions" (the kNN neighbours) behind the
+// open entry's suggestions.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { Btn } from "../../components/Button";
 import { Combobox, type ComboOption } from "../../components/Combobox";
 import { useDialogs } from "../../components/dialogs";
+import { Modal } from "../../components/Modal";
 import { ReviewLayout } from "../../components/ReviewLayout";
 import { SlotRow, slotAcceptable, slotPending } from "../../components/SlotReview";
 import { SuggestionChips } from "../../components/SuggestionChips";
 import { companyName } from "../../lib/companies";
 import {
   bankEntryReview,
+  bankReviewIds,
   bankReviewList,
+  bankSimilarDecisions,
+  bulkBankReview,
   bankTypeOptions,
   classifyBankEntries,
   convertBankEntry,
   deleteEntry,
   entryDetail,
   entryFilterContext,
+  fetchLedgers,
+  narrationFieldOptions,
   recordBankDecisions,
   restoreEntry,
   unreviewBankSlots,
 } from "../../lib/ipc";
 import type {
+  BankBulkAction,
+  BankBulkResult,
   BankEntryReview,
   BankEntryType,
   BankReviewItem,
@@ -42,10 +56,14 @@ import type {
   EntryDetail,
   EntryFilterContext,
   LedgerEntryRow,
+  NarrationSegment,
   ReviewSlot,
   SlotDecision,
+  SlotNeighbours,
   StatusCount,
 } from "../../lib/types";
+import { MentionInput } from "../classify/MentionInput";
+import { loadTemplates, normalizeSegments, removeTemplate, saveTemplate, templateLabel, type SavedTemplate } from "../classify/narrationTemplates";
 import { QueryBar } from "../classify/QueryBar";
 import {
   implicitDateDefault,
@@ -113,6 +131,21 @@ function splitReview(items: QueryItem[]) {
   };
 }
 
+/** The classifier's derived narration fields, beside the statement / expense
+ *  columns (`daybook::classify::derived_fields`). */
+const DERIVED_FIELDS = ["Counterparty", "Month", "FY", "Channel", "Category", "Tags", "Comment"];
+
+/** "Applied to 12 entries (24 decisions) · 3 skipped: …" */
+function bulkSummary(r: BankBulkResult): string {
+  const by = new Map<string, number>();
+  for (const s of r.skipped) by.set(s.reason, (by.get(s.reason) ?? 0) + 1);
+  const skipped = [...by].map(([reason, n]) => `${n} ${reason}`).join("; ");
+  return (
+    `Applied to ${r.applied} entr${r.applied === 1 ? "y" : "ies"} (${r.decisions} decision${r.decisions === 1 ? "" : "s"} — the classifier learns from them)` +
+    (r.skipped.length ? ` · ${r.skipped.length} skipped: ${skipped}` : "")
+  );
+}
+
 /** The draft of a type change: the target type, the pre-decided rows, and
  *  the user's picks. */
 interface TypeChange {
@@ -145,6 +178,13 @@ export function ClassifyBankView() {
   const [notice, setNotice] = useState<string | null>(null);
   const [recent, setRecent] = useState<SavedQuery[]>([]);
   const [starred, setStarred] = useState<SavedQuery[]>([]);
+  // Bulk selection: ticked entries, or every entry the filter matches.
+  const [checked, setChecked] = useState<Set<number>>(new Set());
+  const [matchAll, setMatchAll] = useState(false);
+  const [bulkModal, setBulkModal] = useState<"ledger" | "narration" | null>(null);
+  /** Bumped after every decision, so the source column re-reads its
+   *  "similar past decisions". */
+  const [learnVersion, setLearnVersion] = useState(0);
   const itemsRef = useRef(items);
   itemsRef.current = items;
   const recordTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -154,16 +194,22 @@ export function ClassifyBankView() {
   const loadSeq = useRef(0);
 
   /** Load (or append) a page; never-classified entries are classified first. */
+  /** The list's query (the Day Book part) and its review-status filter. */
+  const currentQuery = (page?: { limit: number; offset: number }) => {
+    const { rest, statuses, exclude } = splitReview(itemsRef.current);
+    // The date window counts the review chips as filters (this financial
+    // year rather than last month), so older entries still to review show.
+    const def = implicitDateDefault(itemsRef.current);
+    const query = itemsToQuery(def ? [...rest, def] : rest, page);
+    if (statuses.includes("deleted")) query.includeDeleted = true;
+    return { query, statuses, exclude };
+  };
+
   const load = async (offset = 0, classified = false) => {
     const seq = ++loadSeq.current;
     setLoading(true);
     try {
-      const { rest, statuses, exclude } = splitReview(itemsRef.current);
-      // The date window counts the review chips as filters (this financial
-      // year rather than last month), so older entries still to review show.
-      const def = implicitDateDefault(itemsRef.current);
-      const query = itemsToQuery(def ? [...rest, def] : rest, { limit: PAGE_SIZE, offset });
-      if (statuses.includes("deleted")) query.includeDeleted = true;
+      const { query, statuses, exclude } = currentQuery({ limit: PAGE_SIZE, offset });
       const page = await bankReviewList(query, statuses, exclude);
       const fresh = page.items.filter((i) => i.status === "unclassified").map((i) => i.entryId);
       if (fresh.length && !classified) {
@@ -184,6 +230,8 @@ export function ClassifyBankView() {
   };
 
   useEffect(() => {
+    setChecked(new Set());
+    setMatchAll(false);
     load(0);
   }, [items]);
 
@@ -243,6 +291,7 @@ export function ClassifyBankView() {
   /** Apply a fresh review of the open entry (and its list item). */
   const applyDetail = (d: BankEntryReview) => {
     setDetail(d);
+    setLearnVersion((v) => v + 1);
     setReviewMap((m) => ({ ...m, [d.entry.id]: d.item }));
     setRows((rs) => rs.map((r) => (r.id === d.entry.id ? d.entry : r)));
   };
@@ -527,6 +576,72 @@ export function ClassifyBankView() {
       return bankEntryReview(e!.id);
     }, "Entry restored.");
 
+  // --- Bulk ---------------------------------------------------------------
+
+  const toggleChecked = (id: number) => {
+    setMatchAll(false);
+    setChecked((c) => {
+      const n = new Set(c);
+      if (n.has(id)) n.delete(id);
+      else n.add(id);
+      return n;
+    });
+  };
+  const clearChecked = () => {
+    setChecked(new Set());
+    setMatchAll(false);
+  };
+  const allLoadedChecked = rows.length > 0 && rows.every((r) => checked.has(r.id));
+  const bulkCount = matchAll ? total : checked.size;
+  /** The companies a ledger can be picked from (the ticked rows', or every
+   *  loaded row's when the whole filter is selected). */
+  const bulkCompanies = useMemo(() => {
+    const src = matchAll ? rows : rows.filter((r) => checked.has(r.id));
+    return Array.from(new Set(src.map((r) => r.company)));
+  }, [rows, checked, matchAll]);
+
+  const runBulk = async (action: BankBulkAction, what: string): Promise<boolean> => {
+    setError(null);
+    let ids: number[];
+    try {
+      if (matchAll) {
+        const { query, statuses, exclude } = currentQuery();
+        ids = await bankReviewIds(query, statuses, exclude);
+      } else {
+        ids = [...checked];
+      }
+    } catch (err) {
+      setError(String(err));
+      return false;
+    }
+    if (!ids.length) return false;
+    const ok = await dialogs.confirm({
+      title: what,
+      message: `${what} on ${ids.length} entr${ids.length === 1 ? "y" : "ies"}? Each value applied is a decision the classifier learns from (undo per entry with Un-review). Entries it doesn't fit are skipped.`,
+      confirmLabel: "Apply",
+    });
+    if (!ok) return false;
+    setBusy(true);
+    try {
+      const r = await bulkBankReview(ids, action);
+      clearChecked();
+      setBulkModal(null);
+      await load(0);
+      if (selected != null) {
+        const d = await bankEntryReview(selected);
+        setDetail(d);
+      }
+      setLearnVersion((v) => v + 1);
+      setNotice(bulkSummary(r));
+      return true;
+    } catch (err) {
+      setError(String(err));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
   // --- Keyboard -----------------------------------------------------------
 
   const onKeyDown = (ev: KeyboardEvent) => {
@@ -563,6 +678,9 @@ export function ClassifyBankView() {
     } else if (inList && (ev.key === "ArrowDown" || ev.key === "ArrowUp")) {
       ev.preventDefault();
       move(ev.key === "ArrowDown" ? 1 : -1, "list");
+    } else if (inList && ev.key === " ") {
+      ev.preventDefault();
+      if (selected != null) toggleChecked(selected);
     } else if (inList && ev.key === "Enter") {
       ev.preventDefault();
       const first = navSlots.find(slotPending) ?? navSlots[0];
@@ -621,6 +739,22 @@ export function ClassifyBankView() {
 
   const list = (
     <div ref={listRef} class="bank-review-list">
+      {rows.length > 0 && (
+        <BulkBar
+          count={bulkCount}
+          total={total}
+          loaded={rows.length}
+          allLoaded={allLoadedChecked}
+          matchAll={matchAll}
+          busy={busy}
+          onToggleLoaded={() => (allLoadedChecked || matchAll ? clearChecked() : setChecked(new Set(rows.map((r) => r.id))))}
+          onMatchAll={() => setMatchAll(true)}
+          onClear={clearChecked}
+          onAccept={() => runBulk({ kind: "acceptAll" }, "Accept all")}
+          onLedger={() => setBulkModal("ledger")}
+          onNarration={() => setBulkModal("narration")}
+        />
+      )}
       {rows.length === 0 && (
         <p class="placeholder review-empty">{loading ? "Classifying…" : "Nothing matches the filter — all caught up?"}</p>
       )}
@@ -639,6 +773,17 @@ export function ClassifyBankView() {
           >
             <div class="ri-top">
               <span>
+                <input
+                  type="checkbox"
+                  class="ri-check"
+                  tabIndex={-1}
+                  checked={matchAll || checked.has(r.id)}
+                  title="Select for a bulk action (Space)"
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    toggleChecked(r.id);
+                  }}
+                />
                 {r.entryDate} · <span class={cr ? "amt-cr" : "amt-dr"}>₹{rupees(r.amount)} {cr ? "Cr" : "Dr"}</span>
               </span>
               <ReviewTags item={it} />
@@ -843,10 +988,34 @@ export function ClassifyBankView() {
         storageKey="classifyBank.layout"
         list={list}
         detail={detailView}
-        source={e ? { title: "Statement row", content: () => <BankSourcePanel entryId={e.id} /> } : null}
+        source={
+          e
+            ? {
+                title: "Statement row",
+                content: () => <BankSourcePanel entryId={e.id} version={learnVersion} onOpen={(id) => rows.some((r) => r.id === id) && select(id)} />,
+              }
+            : null
+        }
       />
+      {bulkModal === "ledger" && (
+        <BulkLedgerModal
+          count={bulkCount}
+          companies={bulkCompanies}
+          busy={busy}
+          onApply={(ledgerId, name) => runBulk({ kind: "setLedger", ledgerId }, `Set ledger ${name}`)}
+          onClose={() => setBulkModal(null)}
+        />
+      )}
+      {bulkModal === "narration" && (
+        <BulkNarrationModal
+          count={bulkCount}
+          busy={busy}
+          onApply={(segments) => runBulk({ kind: "setNarration", segments }, "Set narration")}
+          onClose={() => setBulkModal(null)}
+        />
+      )}
       <div class="import-footer">
-        <span class="hints">↑/↓ row (in the list: entry) · PgUp/PgDn entry · Enter ✓ row · Shift+Enter all · 1–9 chip · U un-review · E edit · Esc cancel</span>
+        <span class="hints">↑/↓ row (in the list: entry · Space select) · PgUp/PgDn entry · Enter ✓ row · Shift+Enter all · 1–9 chip · U un-review · E edit · Esc cancel</span>
         <span class="footer-spacer" />
         <span class="muted-dark">
           {total} shown{dateHint && ` (${dateHint}, by default)`} · {count("toAssign")} to assign · {count("toReview")} to review
@@ -1066,9 +1235,185 @@ function PartnerLine({ partner, kind }: { partner: LedgerEntryRow; kind: BankEnt
   );
 }
 
-/** The source column: the original statement row and expense row. */
-function BankSourcePanel({ entryId }: { entryId: number }) {
+/** The bulk bar over the list: select loaded / all matching, and the actions. */
+function BulkBar(p: {
+  count: number;
+  total: number;
+  loaded: number;
+  allLoaded: boolean;
+  matchAll: boolean;
+  busy: boolean;
+  onToggleLoaded: () => void;
+  onMatchAll: () => void;
+  onClear: () => void;
+  onAccept: () => void;
+  onLedger: () => void;
+  onNarration: () => void;
+}) {
+  return (
+    <div class={`bank-bulk${p.count ? " on" : ""}`}>
+      <label class="bank-bulk-all" title={p.allLoaded || p.matchAll ? "Clear the selection" : "Select every loaded entry"}>
+        <input type="checkbox" checked={p.allLoaded || p.matchAll} onChange={p.onToggleLoaded} />
+        {p.count ? <span class="bulk-count">{p.count} selected</span> : <span class="hints">Select…</span>}
+      </label>
+      {p.count > 0 && (
+        <>
+          {!p.matchAll && p.allLoaded && p.total > p.loaded && (
+            <button type="button" class="link-btn" onClick={p.onMatchAll}>
+              Select all {p.total} matching
+            </button>
+          )}
+          <span class="footer-spacer" />
+          <button type="button" class="ghost" disabled={p.busy} onClick={p.onAccept} title="Accept every acceptable row of each selected entry">
+            ✓ Accept all
+          </button>
+          <button type="button" class="ghost" disabled={p.busy} onClick={p.onLedger} title="Set the counterpart / cash ledger">
+            Set ledger…
+          </button>
+          <button type="button" class="ghost" disabled={p.busy} onClick={p.onNarration} title="Set an @mention narration template">
+            Set narration…
+          </button>
+          <button type="button" class="template-x" onClick={p.onClear} title="Clear the selection">
+            ✕
+          </button>
+        </>
+      )}
+    </div>
+  );
+}
+
+/** Bulk "Set ledger": a normal entry's counterpart, a cash contra's cash
+ *  ledger; entries of other companies (or other types) are skipped. */
+function BulkLedgerModal(p: {
+  count: number;
+  companies: string[];
+  busy: boolean;
+  onApply: (ledgerId: string, name: string) => void;
+  onClose: () => void;
+}) {
+  const [company, setCompany] = useState(p.companies[0] ?? "");
+  const [options, setOptions] = useState<ComboOption[]>([]);
+  const [ledger, setLedger] = useState("");
+  useEffect(() => {
+    setLedger("");
+    if (!company) return setOptions([]);
+    let live = true;
+    fetchLedgers(company, false, false)
+      .then((r) => {
+        if (!live) return;
+        const ext = r.ledgers.filter((l) => !l.isBank && !l.isCash && l.linkGroup == null);
+        const cash = r.ledgers.filter((l) => l.isCash);
+        setOptions([
+          ...ext.map((l) => ({ value: l.guid, label: l.name })),
+          ...cash.map((l) => ({ value: l.guid, label: l.name, hint: "cash" })),
+        ]);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [company]);
+  const name = options.find((o) => o.value === ledger)?.label ?? "";
+  return (
+    <Modal
+      open
+      title={`Set ledger · ${p.count} selected`}
+      onCancel={p.onClose}
+      footer={
+        <>
+          <button class="ghost" onClick={p.onClose} disabled={p.busy}>
+            Cancel
+          </button>
+          <button class="primary" disabled={p.busy || !ledger} onClick={() => p.onApply(ledger, name)}>
+            {p.busy ? "Applying…" : "Apply"}
+          </button>
+        </>
+      }
+    >
+      <p class="placeholder small">
+        Sets the counterpart of normal entries (an external ledger) or the cash ledger of cash contras. Entries of another company or
+        type are skipped.
+      </p>
+      {p.companies.length > 1 && (
+        <label class="bulk-field">
+          Company
+          <select value={company} onChange={(ev) => setCompany((ev.target as HTMLSelectElement).value)}>
+            {p.companies.map((c) => (
+              <option key={c} value={c}>
+                {companyName(c)}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <Combobox options={options} value={ledger} onChange={setLedger} placeholder="Ledger…" emptyText="No ledgers cached for this company" />
+    </Modal>
+  );
+}
+
+/** Bulk "Set narration": an @mention template, rendered per entry (entries
+ *  missing a merged field are skipped); it is learned as a template. */
+function BulkNarrationModal(p: {
+  count: number;
+  busy: boolean;
+  onApply: (segments: NarrationSegment[]) => void;
+  onClose: () => void;
+}) {
+  const [segments, setSegments] = useState<NarrationSegment[]>([]);
+  const [fields, setFields] = useState<string[]>(DERIVED_FIELDS);
+  const [templates, setTemplates] = useState<SavedTemplate[]>([]);
+  useEffect(() => {
+    narrationFieldOptions()
+      .then((f) => setFields([...DERIVED_FIELDS, ...f.filter((x) => !DERIVED_FIELDS.some((d) => d.toLowerCase() === x.toLowerCase()))]))
+      .catch(() => {});
+    loadTemplates().then(setTemplates).catch(() => {});
+  }, []);
+  const segs = normalizeSegments(segments);
+  return (
+    <Modal
+      open
+      title={`Set narration · ${p.count} selected`}
+      onCancel={p.onClose}
+      footer={
+        <>
+          <button class="ghost" onClick={p.onClose} disabled={p.busy}>
+            Cancel
+          </button>
+          <button class="primary" disabled={p.busy || segs.length === 0} onClick={() => p.onApply(segs)}>
+            {p.busy ? "Applying…" : "Apply"}
+          </button>
+        </>
+      }
+    >
+      <p class="placeholder small">
+        Type the narration; @ merges a column or a derived field (@Counterparty, @Month…), filled in per entry. Entries where a merged
+        field is empty are skipped.
+      </p>
+      <MentionInput fields={fields} value={segments} onChange={setSegments} placeholder="Narration — type, @ to merge a field…" />
+      <div class="template-row">
+        <button class="ghost" disabled={segs.length === 0} title="Save this template" onClick={() => saveTemplate(segments).then(setTemplates).catch(() => {})}>
+          ☆ Save
+        </button>
+        {templates.map((t, i) => (
+          <span class="template-pill" key={i}>
+            <button class="link-btn" onClick={() => setSegments(t.segments)}>
+              {templateLabel(t.segments)}
+            </button>
+            <button class="template-x" title="Remove" onClick={() => removeTemplate(t.segments).then(setTemplates).catch(() => {})}>
+              ✕
+            </button>
+          </span>
+        ))}
+      </div>
+    </Modal>
+  );
+}
+
+/** The source column: the original statement row and expense row, and the
+ *  similar past decisions behind the suggestions. */
+function BankSourcePanel({ entryId, version, onOpen }: { entryId: number; version: number; onOpen: (id: number) => void }) {
   const [d, setD] = useState<EntryDetail | null>(null);
+  const [similar, setSimilar] = useState<SlotNeighbours[] | null>(null);
   useEffect(() => {
     let live = true;
     entryDetail(entryId)
@@ -1078,6 +1423,15 @@ function BankSourcePanel({ entryId }: { entryId: number }) {
       live = false;
     };
   }, [entryId]);
+  useEffect(() => {
+    let live = true;
+    bankSimilarDecisions(entryId)
+      .then((x) => live && setSimilar(x))
+      .catch(() => live && setSimilar([]));
+    return () => {
+      live = false;
+    };
+  }, [entryId, version]);
   const grid = (title: string, cols: { key: string; value: string }[]) =>
     cols.length > 0 && (
       <div class="detail-block">
@@ -1109,5 +1463,59 @@ function BankSourcePanel({ entryId }: { entryId: number }) {
       ),
     [d]
   );
-  return <div class="bank-source">{d ? body : <p class="placeholder">Loading…</p>}</div>;
+  return (
+    <div class="bank-source">
+      {d ? body : <p class="placeholder">Loading…</p>}
+      <SimilarDecisions groups={similar} onOpen={onOpen} />
+    </div>
+  );
+}
+
+/** The kNN neighbours that vote on each row, nearest first. */
+function SimilarDecisions({ groups, onOpen }: { groups: SlotNeighbours[] | null; onOpen: (id: number) => void }) {
+  if (!groups) return null;
+  const shown = groups.filter((g) => g.neighbours.length);
+  return (
+    <div class="detail-block similar">
+      <h4 class="detail-h">Similar past decisions</h4>
+      {shown.length === 0 && (
+        <p class="hints">None yet — the classifier learns from every row you accept (and from a seed, Settings → Bank classifier).</p>
+      )}
+      {shown.map((g) => (
+        <div class="similar-group" key={g.slot}>
+          <div class="similar-slot">{g.label}</div>
+          <ul class="similar-list">
+            {g.neighbours.map((n, i) => (
+              <li
+                key={i}
+                class={n.votes ? "" : "similar-off"}
+                title={
+                  (n.votes ? "" : "Not an option for this entry, so it doesn't vote. ") +
+                  `Weight ${n.weight.toFixed(1)} · used ${n.uses}× · last ${n.updatedAt}`
+                }
+              >
+                <div class="similar-top">
+                  <span class="similar-label">{n.labelName}</span>
+                  <span class="similar-meta">
+                    <span class={n.origin === "seed" ? "badge" : "badge badge-ok"}>{n.origin === "seed" ? "seed" : "you"}</span>
+                    <span class="similar-sim">{Math.round(n.similarity * 100)}%</span>
+                    {n.weight < 0 && <span class="badge badge-conflict">rejected</span>}
+                  </span>
+                </div>
+                {n.source &&
+                  (n.source.thisEntry ? (
+                    <div class="similar-src">this entry</div>
+                  ) : (
+                    <button type="button" class="similar-src link-btn" onClick={() => onOpen(n.source!.entryId)} title="Open this entry (if it is in the list)">
+                      {n.source.entryDate} · ₹{rupees(n.source.amount)} {n.source.direction === "cr" ? "Cr" : "Dr"} ·{" "}
+                      {companyName(n.source.company)} · {n.source.particulars ?? ""}
+                    </button>
+                  ))}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))}
+    </div>
+  );
 }
