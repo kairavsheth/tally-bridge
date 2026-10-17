@@ -239,7 +239,7 @@ export function ExpenseImportView() {
     const e = edits[r.index];
     if (e && e.counterpartGuid !== undefined)
       return { guid: e.counterpartGuid, name: e.counterpartName ?? null };
-    return { guid: r.suggestedLedgerGuid, name: r.suggestedLedgerName };
+    return { guid: null, name: null };
   };
 
   const useCommentFor = (r: ExpenseRow): boolean => {

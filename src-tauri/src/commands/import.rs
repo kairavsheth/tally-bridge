@@ -10,7 +10,7 @@ use crate::models::{
     ParsedTransaction, PreviewRow, StatementSummary, TransferCandidate,
 };
 use crate::state::AppState;
-use crate::{csv_import, db, rules};
+use crate::{csv_import, db};
 
 /// Parse a statement for import into a company's bank ledger, and reconcile
 /// it: confirm the account against the ledger, compute idempotency keys and
@@ -367,13 +367,7 @@ pub async fn confirm_import(
         }
     }
 
-    let compiled: Vec<rules::CompiledRule> = db::store::load_rules(conn)?
-        .into_iter()
-        .filter(|r| r.enabled)
-        .filter_map(|r| rules::CompiledRule::compile(r).ok())
-        .collect();
-
-    db::store::save_import(conn, &args, &compiled, &flagged)
+    db::store::save_import(conn, &args, &flagged)
 }
 
 #[tauri::command]

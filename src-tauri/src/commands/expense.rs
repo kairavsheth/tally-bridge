@@ -20,7 +20,7 @@ use crate::models::{
     ExpenseImportPreview, ExpenseRow, MetaField,
 };
 use crate::state::AppState;
-use crate::{csv_import, db, rules};
+use crate::{csv_import, db};
 
 #[tauri::command]
 pub async fn import_expense_report(
@@ -61,7 +61,7 @@ pub async fn import_expense_report(
     let parsed = expense::build_rows(&tbl.headers, &tbl.body, &cols);
     let distinct = expense::distinct_accounts(&parsed);
 
-    // Everything below needs the DB (ledger cache + existing entries + rules).
+    // Everything below needs the DB (ledger cache + existing entries).
     let guard = state.db.lock().unwrap();
     let conn = guard
         .as_ref()
@@ -144,13 +144,6 @@ pub async fn import_expense_report(
     let candidates = db::store::active_entries_for_match(conn, &bound_guids)?;
     let matches = matching::match_rows(&inputs, &candidates);
 
-    // Category -> counterpart ledger suggestion via the rules engine.
-    let compiled: Vec<rules::CompiledRule> = db::store::load_rules(conn)?
-        .into_iter()
-        .filter(|r| r.enabled)
-        .filter_map(|r| rules::CompiledRule::compile(r).ok())
-        .collect();
-
     let mut matched_count = 0usize;
     let mut unmatched_count = 0usize;
     let mut unbound_count = 0usize;
@@ -179,21 +172,6 @@ pub async fn import_expense_report(
             "unmatched"
         };
 
-        // Suggest a counterpart from category, then particulars/comment.
-        let (mut sug_guid, mut sug_name) = (None, None);
-        if status == "matched" {
-            for text in [p.category.as_deref(), p.particulars.as_deref(), p.comment.as_deref()]
-                .into_iter()
-                .flatten()
-            {
-                if let Some(hit) = rules::first_match(&compiled, text) {
-                    sug_guid = hit.rule.ledger_guid.clone();
-                    sug_name = Some(hit.rule.ledger_name.clone());
-                    break;
-                }
-            }
-        }
-
         rows.push(ExpenseRow {
             index: i,
             txn_date: p.txn_date,
@@ -210,8 +188,6 @@ pub async fn import_expense_report(
             matched_entry_id: m.entry_id,
             matched_on: m.matched_on.clone(),
             matched_narration: m.narration.clone(),
-            suggested_ledger_guid: sug_guid,
-            suggested_ledger_name: sug_name,
         });
     }
 

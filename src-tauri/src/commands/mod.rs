@@ -10,7 +10,6 @@ pub mod group_roles;
 pub mod import;
 pub mod intercompany;
 pub mod ipo;
-pub mod rules;
 pub mod stock_items;
 pub mod tally;
 pub mod trade_classify;

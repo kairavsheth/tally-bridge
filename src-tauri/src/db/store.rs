@@ -14,40 +14,15 @@ use crate::error::{Error, Result};
 use crate::expense::matching::Candidate;
 use crate::ingest::contra::KnownAccount;
 use crate::models::{
-    BulkAvailability, ClassificationRule, ConfirmExpenseArgs, ConfirmImportArgs, DateGap,
+    BulkAvailability, ConfirmExpenseArgs, ConfirmImportArgs, DateGap,
     EntryFilterContext, EntryPage, EntryQuery, ExpenseApplyResult, ExpenseValues, FilterClause,
-    ImportSaveResult, LedgerEntryRow, LedgerLite, MatchKind, PushAccountStatus, PushSummary,
+    ImportSaveResult, LedgerEntryRow, LedgerLite, PushAccountStatus, PushSummary,
 };
-use crate::rules::CompiledRule;
 
 pub fn find_statement_by_hash(conn: &Connection, file_hash: &str) -> Result<Option<i64>> {
     Ok(conn
         .query_row("SELECT id FROM statements WHERE file_hash = ?1", [file_hash], |r| r.get(0))
         .optional()?)
-}
-
-pub fn load_rules(conn: &Connection) -> Result<Vec<ClassificationRule>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, pattern, match_kind, ledger_guid, ledger_name, voucher_type, enabled, auto_apply
-         FROM rules ORDER BY id",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok(ClassificationRule {
-            id: r.get(0)?,
-            pattern: r.get(1)?,
-            match_kind: match r.get::<_, String>(2)?.as_str() {
-                "exact" => MatchKind::Exact,
-                "regex" => MatchKind::Regex,
-                _ => MatchKind::Contains,
-            },
-            ledger_guid: r.get(3)?,
-            ledger_name: r.get(4)?,
-            voucher_type: r.get(5)?,
-            enabled: r.get(6)?,
-            auto_apply: r.get(7)?,
-        })
-    })?;
-    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
 /// Active (non-deleted) dedupe keys already stored for an account, mapped to
@@ -759,15 +734,14 @@ pub fn clear_transfer_tag(conn: &mut Connection, entry_id: i64) -> Result<()> {
 }
 
 /// Persist a confirmed import. Each kept transaction becomes one ledger entry
-/// with the bank ledger locked on the correct side; rules autofill or suggest
-/// the open side; a contra/fund transfer whose opposite side is already present
+/// with the bank ledger locked on the correct side and the open side left
+/// for classification; a contra/fund transfer whose opposite side is already present
 /// is auto-merged/linked, otherwise it leaves a signature for a later import;
 /// skipped duplicates are written as soft-deleted entries with the user's
 /// comment.
 pub fn save_import(
     conn: &mut Connection,
     args: &ConfirmImportArgs,
-    rules: &[CompiledRule],
     // Per-row flag: a kept row whose running balance does not tally. Aligned
     // with `args.rows`. Such rows are recorded as overridden with the comment.
     flagged: &[bool],
@@ -829,33 +803,12 @@ pub fn save_import(
         let is_deposit = row.amount >= 0;
         let direction = if is_deposit { "cr" } else { "dr" };
         // Bank side is locked; deposit -> bank on debit, withdrawal -> credit.
-        let (mut debit_guid, mut debit_name, debit_locked, mut credit_guid, mut credit_name, credit_locked) =
+        let (debit_guid, debit_name, debit_locked, credit_guid, credit_name, credit_locked) =
             if is_deposit {
                 (Some(args.bank_ledger_guid.clone()), Some(args.bank_ledger_name.clone()), 1, None, None, 0)
             } else {
                 (None, None, 0, Some(args.bank_ledger_guid.clone()), Some(args.bank_ledger_name.clone()), 1)
             };
-
-        // Rules: auto-apply fills the open side, others become suggestions.
-        let mut suggestions: Vec<serde_json::Value> = Vec::new();
-        if let Some(m) = crate::rules::first_match(rules, &row.particulars) {
-            if m.rule.auto_apply {
-                if is_deposit {
-                    credit_guid = m.rule.ledger_guid.clone();
-                    credit_name = Some(m.rule.ledger_name.clone());
-                } else {
-                    debit_guid = m.rule.ledger_guid.clone();
-                    debit_name = Some(m.rule.ledger_name.clone());
-                }
-            } else {
-                suggestions.push(serde_json::json!({
-                    "ledger": m.rule.ledger_name,
-                    "ledgerGuid": m.rule.ledger_guid,
-                    "source": "rule",
-                    "ruleId": m.rule.id,
-                }));
-            }
-        }
 
         let both_sides = debit_name.is_some() && credit_name.is_some();
         let status = if both_sides { "valid" } else { "incomplete" };
@@ -886,7 +839,6 @@ pub fn save_import(
         });
         let metadata = serde_json::json!({
             "raw": row.raw,
-            "suggested": suggestions,
             "reference": row.reference,
             "transferDetection": transfer_detection,
             // The editable narration defaults to blank; keep the parser's
@@ -1101,7 +1053,6 @@ fn read_raw_entry(r: &rusqlite::Row) -> rusqlite::Result<RawEntry> {
             tally_voucher_id: r.get(26)?,
             entry_type,
             transfer_detection: None,
-            suggestions: suggestions_from_metadata(&metadata),
             expense: expense_from_metadata(&metadata),
             statement_narration: statement_narration_from_metadata(&metadata),
             company: r.get(22)?,
@@ -1827,19 +1778,6 @@ fn statement_narration_from_metadata(metadata: &str) -> Option<String> {
         .get("statementNarration")?
         .as_str()
         .map(String::from)
-}
-
-fn suggestions_from_metadata(metadata: &str) -> Vec<String> {
-    serde_json::from_str::<serde_json::Value>(metadata)
-        .ok()
-        .and_then(|v| v.get("suggested").cloned())
-        .and_then(|s| s.as_array().cloned())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.get("ledger").and_then(|l| l.as_str()).map(String::from))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// Set the open (counterpart) side of an entry to an external ledger. Refuses
@@ -3268,27 +3206,12 @@ mod tests {
         ConfirmRow { transfer: Some(t), ..row(amount, particulars, dedupe) }
     }
 
-    fn rule(pattern: &str, ledger: &str, auto_apply: bool) -> CompiledRule {
-        CompiledRule::compile(ClassificationRule {
-            id: 1,
-            pattern: pattern.into(),
-            match_kind: MatchKind::Contains,
-            ledger_guid: Some("led-x".into()),
-            ledger_name: ledger.into(),
-            voucher_type: None,
-            enabled: true,
-            auto_apply,
-        })
-        .unwrap()
-    }
-
     #[test]
     fn bank_side_is_locked_on_correct_side() {
         let mut conn = crate::db::open_in_memory().unwrap();
         let r = save_import(
             &mut conn,
             &args(vec![row(50_000, "SALARY", "k1"), row(-20_000, "ATM", "k2")]),
-            &[],
             &[],
         )
         .unwrap();
@@ -3309,26 +3232,12 @@ mod tests {
     }
 
     #[test]
-    fn auto_apply_fills_and_validates_open_side() {
-        let mut conn = crate::db::open_in_memory().unwrap();
-        let rules = vec![rule("salary", "Salary Income", true)];
-        save_import(&mut conn, &args(vec![row(50_000, "NEFT SALARY", "k1")]), &rules, &[]).unwrap();
-        let (cg, status): (Option<String>, String) = conn
-            .query_row("SELECT credit_ledger_guid, status FROM ledger_entries", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .unwrap();
-        assert_eq!(cg.as_deref(), Some("led-x"));
-        assert_eq!(status, "valid");
-    }
-
-    #[test]
     fn skipped_rows_are_soft_deleted_with_comment() {
         let mut conn = crate::db::open_in_memory().unwrap();
         let mut rows = vec![row(100, "KEEP", "k1"), row(200, "SKIP", "k2")];
         rows[1].skip = true;
         rows[1].comment = Some("duplicate of January import".into());
-        let r = save_import(&mut conn, &args(rows), &[], &[]).unwrap();
+        let r = save_import(&mut conn, &args(rows), &[]).unwrap();
         assert_eq!(r.saved, 1);
         assert_eq!(r.skipped, 1);
         let (deleted, comment): (i64, Option<String>) = conn
@@ -3354,7 +3263,6 @@ mod tests {
                 "h-push",
                 vec![row(50_000, "SALARY", "k1"), row(-20_000, "RENT", "k2")],
             ),
-            &[],
             &[],
         )
         .unwrap();
@@ -3414,7 +3322,7 @@ mod tests {
         );
         a.override_balance = true;
         a.override_comment = Some("opening fixed in Tally afterwards".into());
-        save_import(&mut conn, &a, &[], &[]).unwrap();
+        save_import(&mut conn, &a, &[]).unwrap();
 
         let id = id_of(&conn, "SWIGGY");
         let e = get_entry(&conn, id).unwrap().unwrap();
@@ -3430,17 +3338,17 @@ mod tests {
     #[test]
     fn idempotency_blocks_a_second_active_copy() {
         let mut conn = crate::db::open_in_memory().unwrap();
-        save_import(&mut conn, &args(vec![row(100, "X", "dup")]), &[], &[]).unwrap();
+        save_import(&mut conn, &args(vec![row(100, "X", "dup")]), &[]).unwrap();
         let mut a = args(vec![row(100, "X", "dup")]);
         a.file_hash = "hash-2".into();
         // Same active dedupe_key -> unique index violation.
-        assert!(save_import(&mut conn, &a, &[], &[]).is_err());
+        assert!(save_import(&mut conn, &a, &[]).is_err());
     }
 
     #[test]
     fn overlap_is_visible_via_active_dedupe_keys() {
         let mut conn = crate::db::open_in_memory().unwrap();
-        save_import(&mut conn, &args(vec![row(100, "X", "bank-guid-1|H|k")]), &[], &[]).unwrap();
+        save_import(&mut conn, &args(vec![row(100, "X", "bank-guid-1|H|k")]), &[]).unwrap();
         let keys = active_dedupe_keys(&conn, "bank-guid-1").unwrap();
         assert!(keys.contains_key("bank-guid-1|H|k"));
     }
@@ -3448,19 +3356,19 @@ mod tests {
     #[test]
     fn override_duplicate_imports_active_without_collision() {
         let mut conn = crate::db::open_in_memory().unwrap();
-        save_import(&mut conn, &args(vec![row(100, "X", "dup")]), &[], &[]).unwrap();
+        save_import(&mut conn, &args(vec![row(100, "X", "dup")]), &[]).unwrap();
         let mut a = args(vec![row(100, "X", "dup")]);
         a.file_hash = "hash-2".into();
         a.rows[0].override_duplicate = true;
         a.rows[0].comment = Some("genuinely a second payment".into());
-        let r = save_import(&mut conn, &a, &[], &[]).unwrap();
+        let r = save_import(&mut conn, &a, &[]).unwrap();
         assert_eq!(r.saved, 1);
     }
 
     #[test]
     fn set_counterpart_refused_on_locked_side() {
         let mut conn = crate::db::open_in_memory().unwrap();
-        save_import(&mut conn, &args(vec![row(50_000, "DEP", "k1")]), &[], &[]).unwrap();
+        save_import(&mut conn, &args(vec![row(50_000, "DEP", "k1")]), &[]).unwrap();
         let id: i64 = conn.query_row("SELECT id FROM ledger_entries", [], |r| r.get(0)).unwrap();
         // Deposit: debit side is the locked bank; credit is open and settable.
         set_counterpart(&conn, id, "led-rev", "Some Income").unwrap();
@@ -3476,7 +3384,7 @@ mod tests {
     #[test]
     fn soft_delete_requires_comment() {
         let mut conn = crate::db::open_in_memory().unwrap();
-        save_import(&mut conn, &args(vec![row(100, "X", "k1")]), &[], &[]).unwrap();
+        save_import(&mut conn, &args(vec![row(100, "X", "k1")]), &[]).unwrap();
         let id: i64 = conn.query_row("SELECT id FROM ledger_entries", [], |r| r.get(0)).unwrap();
         assert!(soft_delete(&conn, id, "  ").is_err());
         soft_delete(&conn, id, "entered twice").unwrap();
@@ -3494,7 +3402,7 @@ mod tests {
         // Account B receives 5,000 from account ...1111 on 1 May.
         let mut b_in = row(50_000, "NEFT FROM A/C XXXX1111", "k-b");
         b_in.txn_date = NaiveDate::from_ymd_opt(2026, 5, 1).unwrap();
-        save_import(&mut conn, &bank_args("bank-guid-2", "B Bank", "h-b", vec![b_in]), &[], &[]).unwrap();
+        save_import(&mut conn, &bank_args("bank-guid-2", "B Bank", "h-b", vec![b_in]), &[]).unwrap();
 
         // The opposite side: account A pays 5,000 to ...2222 the same day.
         let partner = find_contra_partner(
@@ -3516,11 +3424,11 @@ mod tests {
         // Deposit into B mentioning A's tail; withdrawal from A mentioning B's.
         let mut b_in = row(50_000, "NEFT FROM A/C XXXX1111", "k-b");
         b_in.txn_date = NaiveDate::from_ymd_opt(2026, 5, 1).unwrap();
-        save_import(&mut conn, &bank_args("bank-guid-2", "B Bank", "h-b", vec![b_in]), &[], &[]).unwrap();
+        save_import(&mut conn, &bank_args("bank-guid-2", "B Bank", "h-b", vec![b_in]), &[]).unwrap();
 
         let mut a_out = row(-50_000, "TRANSFER TO A/C XXXX2222", "k-a");
         a_out.txn_date = NaiveDate::from_ymd_opt(2026, 5, 1).unwrap();
-        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "h-a", vec![a_out]), &[], &[]).unwrap();
+        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "h-a", vec![a_out]), &[]).unwrap();
 
         let a_id: i64 = conn
             .query_row("SELECT id FROM ledger_entries WHERE json_extract(metadata,'$.statementNarration') LIKE 'TRANSFER%'", [], |r| r.get(0))
@@ -3575,7 +3483,7 @@ mod tests {
         cache_two_bank_ledgers(&conn);
         let mut b_in = row(50_000, "NEFT FROM A/C XXXX1111", "k-b");
         b_in.txn_date = NaiveDate::from_ymd_opt(2026, 5, 1).unwrap();
-        save_import(&mut conn, &bank_args("bank-guid-2", "B Bank", "h-b", vec![b_in]), &[], &[]).unwrap();
+        save_import(&mut conn, &bank_args("bank-guid-2", "B Bank", "h-b", vec![b_in]), &[]).unwrap();
         // Different amount -> no match.
         let none = find_contra_partner(
             &conn,
@@ -3604,11 +3512,11 @@ mod tests {
     #[test]
     fn duplicate_file_hash_rejected() {
         let mut conn = crate::db::open_in_memory().unwrap();
-        save_import(&mut conn, &args(vec![row(100, "X", "k1")]), &[], &[]).unwrap();
+        save_import(&mut conn, &args(vec![row(100, "X", "k1")]), &[]).unwrap();
         let mut a = args(vec![row(100, "X", "k2")]);
-        assert!(save_import(&mut conn, &a, &[], &[]).is_err()); // same hash
+        assert!(save_import(&mut conn, &a, &[]).is_err()); // same hash
         a.file_hash = "hash-2".into();
-        assert!(save_import(&mut conn, &a, &[], &[]).is_ok());
+        assert!(save_import(&mut conn, &a, &[]).is_ok());
     }
 
     fn sig_count(conn: &Connection) -> i64 {
@@ -3634,7 +3542,6 @@ mod tests {
             &mut conn,
             &bank_args("bank-guid-1", "A Bank", "h-a", vec![row_t(-50_000, "TFR TO B", "k-a", t)]),
             &[],
-            &[],
         )
         .unwrap();
         assert_eq!(r.contra_flagged, 1);
@@ -3653,14 +3560,12 @@ mod tests {
             &mut conn,
             &bank_args("bank-guid-1", "A Bank", "h-a", vec![row_t(-50_000, "TFR TO B", "k-a", t)]),
             &[],
-            &[],
         )
         .unwrap();
         // B's deposit does NOT name A, yet the signature links them.
         let r = save_import(
             &mut conn,
             &bank_args("bank-guid-2", "B Bank", "h-b", vec![row(50_000, "NEFT CREDIT", "k-b")]),
-            &[],
             &[],
         )
         .unwrap();
@@ -3721,7 +3626,6 @@ mod tests {
                 vec![row_t(50_000, "C DEP FROM A", "k-c", transfer("contra", "bank-guid-1", "Demo Co", None))],
             ),
             &[],
-            &[],
         )
         .unwrap();
         assert_eq!(status_of(&conn, "C DEP FROM A").0, "potential");
@@ -3730,7 +3634,6 @@ mod tests {
         save_import(
             &mut conn,
             &bank_args("bank-guid-2", "B Bank", "h-b", vec![row(50_000, "B DEP", "k-b")]),
-            &[],
             &[],
         )
         .unwrap();
@@ -3744,7 +3647,6 @@ mod tests {
                 "h-a",
                 vec![row_t(-50_000, "A TO B", "k-a", transfer("contra", "bank-guid-2", "Demo Co", None))],
             ),
-            &[],
             &[],
         )
         .unwrap();
@@ -3774,7 +3676,6 @@ mod tests {
             &mut conn,
             &bank_args("bank-guid-1", "A Bank", "h-a", vec![row_t(-50_000, "TFR TO B", "k-a", t)]),
             &[],
-            &[],
         )
         .unwrap();
         // B's deposit names nothing, but the preview lookup still finds A.
@@ -3797,7 +3698,6 @@ mod tests {
             &mut conn,
             &bank_args("bank-guid-1", "A Bank", "h-a", vec![row_t(-70_000, "RTGS TO COB", "k-a", t)]),
             &[],
-            &[],
         )
         .unwrap();
         assert_eq!(sig_count(&conn), 1);
@@ -3805,7 +3705,6 @@ mod tests {
         let r = save_import(
             &mut conn,
             &co_args("Company B", "co-b-od", "B OD A/c", "h-b", vec![row(70_000, "FUND RECEIVED", "k-b")]),
-            &[],
             &[],
         )
         .unwrap();
@@ -3828,7 +3727,6 @@ mod tests {
         save_import(
             &mut conn,
             &bank_args("bank-guid-1", "A Bank", "h-a", vec![row_t(-50_000, "TFR TO B", "k-a", t)]),
-            &[],
             &[],
         )
         .unwrap();
@@ -3951,7 +3849,6 @@ mod tests {
             conn,
             &bank_args("bank-guid-1", "A Bank", hash, vec![row_t(-30_000, "ATM WDL", "k-cash", t)]),
             &[],
-            &[],
         )
         .unwrap();
         id_of(conn, "ATM WDL")
@@ -4038,7 +3935,6 @@ mod tests {
             &mut conn,
             &bank_args("bank-guid-1", "A Bank", "h-norm", vec![row(-30_000, "SELF CASH", "k-norm")]),
             &[],
-            &[],
         )
         .unwrap();
         let id = id_of(&conn, "SELF CASH");
@@ -4120,8 +4016,8 @@ mod tests {
     fn convert_to_contra_merges_same_company_opposite() {
         let mut conn = crate::db::open_in_memory().unwrap();
         cache_two_bank_ledgers(&conn);
-        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "ha", vec![row(-50_000, "TFR TO B", "ka")]), &[], &[]).unwrap();
-        save_import(&mut conn, &bank_args("bank-guid-2", "B Bank", "hb", vec![row(50_000, "TFR FROM A", "kb")]), &[], &[]).unwrap();
+        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "ha", vec![row(-50_000, "TFR TO B", "ka")]), &[]).unwrap();
+        save_import(&mut conn, &bank_args("bank-guid-2", "B Bank", "hb", vec![row(50_000, "TFR FROM A", "kb")]), &[]).unwrap();
         let a = id_of(&conn, "TFR TO B");
         let b = id_of(&conn, "TFR FROM A");
         let cands = transfer_candidates(&conn, a, "contra").unwrap();
@@ -4135,8 +4031,8 @@ mod tests {
     fn convert_to_transfer_links_and_sets_pair() {
         let mut conn = crate::db::open_in_memory().unwrap();
         let link = seed_intercompany(&conn);
-        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "ha", vec![row(-50_000, "RTGS TO B", "ka")]), &[], &[]).unwrap();
-        save_import(&mut conn, &co_args("Company B", "co-b-bank", "B Bank", "hb", vec![row(50_000, "RTGS FROM A", "kb")]), &[], &[]).unwrap();
+        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "ha", vec![row(-50_000, "RTGS TO B", "ka")]), &[]).unwrap();
+        save_import(&mut conn, &co_args("Company B", "co-b-bank", "B Bank", "hb", vec![row(50_000, "RTGS FROM A", "kb")]), &[]).unwrap();
         let a = id_of(&conn, "RTGS TO B");
         let b = id_of(&conn, "RTGS FROM A");
         // A same-company opposite must NOT appear for a fund transfer.
@@ -4156,7 +4052,7 @@ mod tests {
     fn convert_to_cross_posting_creates_mirror() {
         let mut conn = crate::db::open_in_memory().unwrap();
         let link = seed_intercompany(&conn);
-        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "ha", vec![row(-30_000, "VENDOR PMT", "ka")]), &[], &[]).unwrap();
+        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "ha", vec![row(-30_000, "VENDOR PMT", "ka")]), &[]).unwrap();
         let a = id_of(&conn, "VENDOR PMT");
         convert_to_cross_posting(&mut conn, a, link, "exp-b", "Office Expenses").unwrap();
         let src = get_entry(&conn, a).unwrap().unwrap();
@@ -4199,7 +4095,7 @@ mod tests {
     fn cross_post_rejects_non_external_head() {
         let mut conn = crate::db::open_in_memory().unwrap();
         let link = seed_intercompany(&conn);
-        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "ha", vec![row(-30_000, "PMT", "ka")]), &[], &[]).unwrap();
+        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "ha", vec![row(-30_000, "PMT", "ka")]), &[]).unwrap();
         let a = id_of(&conn, "PMT");
         // fam-b is a Family Loans ledger, not an external head.
         assert!(convert_to_cross_posting(&mut conn, a, link, "fam-b", "Loan from A").is_err());
@@ -4210,7 +4106,7 @@ mod tests {
         let mut conn = crate::db::open_in_memory().unwrap();
         cache_two_bank_ledgers(&conn);
         let t = transfer("contra", "bank-guid-2", "Demo Co", None);
-        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "ha", vec![row_t(-50_000, "TFR TO B", "ka", t)]), &[], &[]).unwrap();
+        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "ha", vec![row_t(-50_000, "TFR TO B", "ka", t)]), &[]).unwrap();
         let id = id_of(&conn, "TFR TO B");
         assert!(set_counterpart(&conn, id, "led-x", "Some Ledger").is_err());
     }
@@ -4219,7 +4115,7 @@ mod tests {
     fn bulk_set_narration_propagates_and_counts() {
         let mut conn = crate::db::open_in_memory().unwrap();
         cache_two_bank_ledgers(&conn);
-        save_import(&mut conn, &args(vec![row(100, "X", "k1"), row(200, "Y", "k2")]), &[], &[]).unwrap();
+        save_import(&mut conn, &args(vec![row(100, "X", "k1"), row(200, "Y", "k2")]), &[]).unwrap();
         let i1 = id_of(&conn, "X");
         let i2 = id_of(&conn, "Y");
         assert_eq!(bulk_set_narration(&mut conn, &[i1, i2], "RENAMED").unwrap(), 2);
@@ -4231,7 +4127,7 @@ mod tests {
     fn import_blank_narration_preserves_original() {
         let mut conn = crate::db::open_in_memory().unwrap();
         cache_two_bank_ledgers(&conn);
-        save_import(&mut conn, &args(vec![row(100, "VENDOR PMT", "k1")]), &[], &[]).unwrap();
+        save_import(&mut conn, &args(vec![row(100, "VENDOR PMT", "k1")]), &[]).unwrap();
         let id = id_of(&conn, "VENDOR PMT");
         let e = get_entry(&conn, id).unwrap().unwrap();
         assert_eq!(e.narration, ""); // editable narration starts blank
@@ -4248,7 +4144,7 @@ mod tests {
             r
         }]);
         a.headers = vec!["Date".into(), "Particulars".into(), "Amount".into()];
-        save_import(&mut conn, &a, &[], &[]).unwrap();
+        save_import(&mut conn, &a, &[]).unwrap();
         let id = id_of(&conn, "VENDOR PMT");
         let d = entry_detail(&conn, id).unwrap().unwrap();
         assert_eq!(d.statement_narration.as_deref(), Some("VENDOR PMT"));
@@ -4261,7 +4157,7 @@ mod tests {
     fn clear_counterpart_resets_open_side() {
         let mut conn = crate::db::open_in_memory().unwrap();
         cache_two_bank_ledgers(&conn);
-        save_import(&mut conn, &args(vec![row(-100, "ATM", "k1")]), &[], &[]).unwrap();
+        save_import(&mut conn, &args(vec![row(-100, "ATM", "k1")]), &[]).unwrap();
         let id = id_of(&conn, "ATM");
         set_counterpart(&conn, id, "led-x", "Cash").unwrap();
         assert_eq!(get_entry(&conn, id).unwrap().unwrap().status, "valid");
@@ -4279,7 +4175,6 @@ mod tests {
             &mut conn,
             &args(vec![row(100, "A", "k1"), row(200, "B", "k2"), row(300, "C", "k3")]),
             &[],
-            &[],
         )
         .unwrap();
         assert_eq!(query_entry_ids(&conn, &q(vec![])).unwrap().len(), 3);
@@ -4296,7 +4191,7 @@ mod tests {
         };
         let mut a = args(vec![mk(100, "P1", "Swiggy", "k1"), mk(200, "P2", "Zomato", "k2")]);
         a.headers = vec!["Vendor".into()];
-        save_import(&mut conn, &a, &[], &[]).unwrap();
+        save_import(&mut conn, &a, &[]).unwrap();
         let (i1, i2) = (id_of(&conn, "P1"), id_of(&conn, "P2"));
         use crate::models::NarrationSegment as Seg;
         let segs = vec![
@@ -4330,13 +4225,11 @@ mod tests {
                 vec![row(50_000, "SALARY CREDIT", "k1"), row(-2_000, "SWIGGY ORDER", "k2")],
             ),
             &[],
-            &[],
         )
         .unwrap();
         save_import(
             conn,
             &co_args("Company B", "co-b-od", "B OD A/c", "h2", vec![row(7_000, "FUND IN", "k3")]),
-            &[],
             &[],
         )
         .unwrap();
@@ -4357,7 +4250,7 @@ mod tests {
             "Primary / Addon Customer Name".into(),
             "Description".into(),
         ];
-        save_import(&mut conn, &a, &[], &[]).unwrap();
+        save_import(&mut conn, &a, &[]).unwrap();
 
         // addon:ACB matches only the ACB row (trailing space trimmed).
         let acb = query_entries(&conn, &q(vec![fc("addon", "eq", "ACB")])).unwrap();
@@ -4449,7 +4342,6 @@ mod tests {
                     row(-2_000, "SWIGGY ORDER", "k2"),
                 ],
             ),
-            &[],
             &[],
         )
         .unwrap();
@@ -4593,7 +4485,6 @@ mod tests {
             &mut conn,
             &bank_args("bank-guid-1", "A Bank", "h1", vec![row(-5_000, "RENT", "kr"), row(-3_000, "MISC", "km")]),
             &[],
-            &[],
         )
         .unwrap();
         let rent: i64 =
@@ -4625,7 +4516,7 @@ mod tests {
         older.txn_date = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
         let mut newer = row(20_000, "MARCH", "k-mar");
         newer.txn_date = NaiveDate::from_ymd_opt(2026, 3, 9).unwrap();
-        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "h1", vec![newer, older]), &[], &[])
+        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "h1", vec![newer, older]), &[])
             .unwrap();
 
         let rows = query_entries(&conn, &q(vec![])).unwrap().rows;
@@ -4656,7 +4547,7 @@ mod tests {
     #[test]
     fn restore_entry_round_trips_and_guards() {
         let mut conn = crate::db::open_in_memory().unwrap();
-        save_import(&mut conn, &args(vec![row(50_000, "SALARY", "k1")]), &[], &[]).unwrap();
+        save_import(&mut conn, &args(vec![row(50_000, "SALARY", "k1")]), &[]).unwrap();
         let id = first_id(&conn);
 
         // Restoring an active entry is rejected.
@@ -4685,7 +4576,6 @@ mod tests {
         save_import(
             &mut conn,
             &args(vec![row(50_000, "SALARY", "k1"), row(-2_000, "SWIGGY", "k2")]),
-            &[],
             &[],
         )
         .unwrap();

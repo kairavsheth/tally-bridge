@@ -10,9 +10,10 @@ connection**, persisted as `tally.host`/`tally.port` and applied to the live
 user-triggered calls: **Fetch corporate actions** (Import Trades) reads NSE's
 public corporate-actions feed + security lists, BSE's bhavcopy, and the
 BharatStock API for BSE-only stocks; **Create stock item** reads the same
-exchange lists (see *Corporate actions module*). (A
-rule/history-based suggestion engine is scaffolded but currently **parked** —
-classification is manual; see *Current status*.)
+exchange lists (see *Corporate actions module*). (Bank-side classification
+is manual for now; the **assignment learner** (`learn/`, already live on
+Classify Trades) is to be wired into the Day Book / expense import as the
+auto-classifier — **pending implementation**, see *Current status*.)
 
 ## Tech stack
 
@@ -58,8 +59,6 @@ Strict layering in the Rust backend (`src-tauri/src/lib.rs` documents it):
 | `corporate_actions/` | **Corporate actions from the BharatStock API** (pure except `api`): `api` (HTTPS client — `GET /v1/stocks/{ticker}?exchange=` resolve, `GET /v1/stocks/{symbol}/corporate-actions` paged; responses classified quota / invalid key / not found / network), `keys` (rotation across several free-tier keys, 25 requests per key per UTC day), `nse` (**NSE's public corporate-actions feed** — `nseindia.com/api/corporates-corporateActions?index=equities|sme&symbol=`, a symbol's whole history, no key/quota; the primary source), `listings` (NSE's `EQUITY_L`/`SME_EQUITY_L` + BSE's daily bhavcopy — key-less ISIN ↔ NSE/BSE ticker index, downloaded once a day), `isin` (shape + Luhn check digit), `names` (Tally stock name vs API company name agreement), `subject` (API type + subject text → kind; suggested ratio/price), `eligibility` (holding at the close before the ex-date, per godown). `CaActionInputs`/`CaHoldingInputs`, `missing_inputs`, `holding_qty`. DB context in `commands/corporate_actions`, persistence in `db/corporate_actions.rs`. See *Corporate actions module*. |
 | `ingest/` | Import reconciliation (pure logic, given DB/Tally context by the command layer): `entity` (mask-aware account matching), `dedupe` (idempotency keys), `balance` (continuity + per-row running-balance flags, kept-rows-only), `contra` (same-company inter-account transfer detection — narration mentions another account by masked last-4 or full account number, via `account_in_runs`), `fund_transfer` (cross-company transfer detection — same account-number narration signal as contra, counterpart in another company). |
 | `learn/` | **Human-in-the-loop assignment learner** (pure, domain-agnostic, reusable): `clean` (noise stripping + keyword extraction; `name_keywords` keeps short numbers like FY suffixes), `features` (namespaced, weighted, L2-normalised sparse context vectors), `knn` (kNN vote over remembered decisions + idf name match vs the candidate masters; **abstains** on doubt and returns ranked suggestions), `Outcome`/`rewards_for` (review action → signed reward). Masters are labels by **Tally GUID**. Domain adapter for trades: `trades::classify`; persistence: `db::learn`. See *Auto-classify (assignment learner)*. |
-| `classify/` | Suggestion engine: rules first, then narration history. (history side still a stub.) **PARKED — inert no-op; see *Current status*.** |
-| `rules/` | Pure matching engine (contains/exact/regex), `CompiledRule`, `first_match`. No I/O. **PARKED — inert no-op; see *Current status*.** |
 | `vouchers/` | Classified entry → Tally voucher `<TALLYMESSAGE>` (`render_tally_message`): voucher type from **both ledgers' group roles** via `tally::xml::voucher_type(debit_money, credit_money)` (money=Cash/Bank-not-OD, `group_roles::is_money`: money↔money=Contra, money debit=Receipt, money credit=Payment, else Journal); stable `REMOTEID` for idempotent re-push. Driven by `commands/vouchers` (`push_summary` + chronological, resumable `push_vouchers`). `vouchers/trade.rs` renders a trade group as a Journal voucher (verified template shape; consumed once trade push wires in). |
 | `tally/` | HTTP client + XML envelope builders/parsers. **Every `TallyClient` method takes a company GUID** and resolves its current name (writes: always live; reads: a ≤20 s memo); writes take names only from a live `LiveMasters` snapshot (`live_masters(company, MasterSet)` → `ledger(guid)` / `stock_item(guid)` / `godown(guid)`, an error if the GUID is gone from Tally) — see *Tally entity identity*. `xml.rs` builds the company/ledger export envelopes and parses GUID, `<BANKDETAILS>` account no, parent group, opening/closing balances, plus the account-/stock-group trees (`account_groups_request`, `stock_groups_request`, `PARENT` on every master). The parsed bank/cash/link flags are only provisional guesses — the cache re-derives them from the user's **group roles**. All Tally XML quirks stay here. **Verified against a live Tally version.** |
 | `intercompany` | **Intercompany linked accounts** (pure): `reciprocal_links` finds Family-Loan / Add-on-Card ledger pairs whose `LINKEDCOMPANY`/`LINKEDLEDGER` UDFs point at each other across **every** company combination; `compare_balances` checks the two closing balances are equal and opposite (Tally sign ⇒ `a + b = 0`), net of the app's unpushed entries (`db::intercompany::pending_net`) → `matched` / `pendingPush` / `mismatch` / `unknown`. See *Intercompany accounts*. |
@@ -99,10 +98,7 @@ screen / Alt+W was **removed** — Classify Trades replaced it),
 **Alt+A** Corporate Actions (`CorporateActionsView` — fetched corporate actions + their inputs, and the Stock mapping list),
 **Alt+P** Push to Tally (the home/summary + voucher-push screen, `VouchersView`),
 **Alt+U** Push Trades to Tally (the trade-voucher push screen,
-`TradeVouchersView`), **Alt+G** Settings, **Alt+L** Lock. (The **Rules** screen /
-**Alt+R** is **parked**: its `RulesView` import, MENU entry and render are
-commented out in `app.tsx` — uncomment all three to bring it back once rule
-persistence lands; see *Current status*.)
+`TradeVouchersView`), **Alt+G** Settings, **Alt+L** Lock.
 Switching screens remounts the
 view; each screen autofocuses its first control on mount (ImportView focuses
 the Company picker) — replicate this for new screens.
@@ -264,10 +260,10 @@ enrichment of existing entries.
   **date + account + amount** (`amount.abs()`); particulars only break ties /
   are reported. A statement entry is claimed by at most one expense row. Row
   status: `matched | unmatched | unbound | invalid` (missing date/amount).
-- **Classify hint**: for matched rows the category (then particulars/comment)
-  is run through the rules engine to suggest a counterpart ledger. **(Inert
-  while the rules engine is parked — the rules table is always empty, so no
-  suggestion is produced; see *Current status*.)**
+- **Counterpart**: the user may pick a counterpart ledger per matched row; no
+  suggestion is offered yet (the auto-classifier — the assignment learner with
+  category/tags as context — is **pending implementation**; see *Current
+  status*).
 
 ### 2. Confirm — `confirm_expense_import(args)`
 
@@ -1010,7 +1006,7 @@ wired** to it (planned once it proves itself).
   date, investor, demat, contract no, net obligation, lines and charges;
   identity keys are re-derived and a clash with another import is refused; the
   group is re-classified.
-- **Reuse for the Day Book**: add a `daybook` domain adapter (narration
+- **Reuse for the Day Book** (pending — see *Current status*): add a `daybook` domain adapter (narration
   tokens/counterparty, direction, account, expense-report category/tags as
   extra context) producing `SlotSpec`-like queries; the engine, store, chips,
   slot rows and layout need no change.
@@ -1128,8 +1124,8 @@ own parent groups are offered too, so the picker works regardless).
   puts the bank ledger on the **debit** side; a Dr (withdrawal) on the
   **credit** side. `amount` is always positive (direction carried by which
   side holds the bank ledger). The open (counterpart) side stays NULL until
-  the user classifies it in the Day Book (auto-apply rules *would* fill it at
-  import, but the rules engine is currently parked — see *Current status*).
+  the user classifies it in the Day Book (the auto-classifier will suggest it
+  once wired — **pending implementation**, see *Current status*).
   `status` is `incomplete`
   until both sides set, then `valid`. The open side can also be **cleared back
   to NULL** (`clear_counterpart` / `clearEntryCounterpart`), not only re-edited.
@@ -1218,10 +1214,10 @@ own parent groups are offered too, so the picker works regardless).
   statement→transaction link is purely for backtracking.
 - **Cross-company mirrors**: schema only (`is_mirror`, `mirror_source_id`) —
   no logic/UI yet.
-- **Suggestions always require user review.** The single exception: rules the
-  user explicitly marked `auto_apply`. Rule evaluation is ordered, first match
-  wins. **(All of this is currently parked/inert — see *Current status*;
-  classification is manual in the Day Book until the rules engine is finished.)**
+- **Suggestions are reviewable.** Assignments come from the assignment learner
+  (`learn/`): it auto-fills only when confident, and every auto value stays
+  `toReview` until a human accepts it (see *Auto-classify*). Bank-side
+  (Day Book) classification is manual until the learner is wired there.
 - Statement imports dedupe whole files on SHA-256 (`statements.file_hash`).
 - Every Tally push is logged in `voucher_log` (request + response XML).
 
@@ -1275,7 +1271,7 @@ label refreshed by `db::cache::refresh_display_names` and never a key.
   dedupe_key, both ledger GUIDs, and the partial-unique
   `idx_entries_dedupe_active`. `metadata` JSON holds `{ raw: [...],
   statementNarration (preserved original; `narration` itself defaults blank),
-  suggested: [{ledger, ledgerGuid, source, ruleId}], reference,
+  reference,
   transferDetection: {kind, counterpartGuid, counterpartLedger,
   counterpartCompany, clearedByUser} }`, plus `expense: {category, tags,
   comment, source, fileHash, fileName, columns:[{key,value}…]}` once an expense
@@ -1352,10 +1348,6 @@ label refreshed by `db::cache::refresh_display_names` and never a key.
   `(domain, entity_id, slot, field, label_id, label_name, state, confidence,
   suggestions, reason, context, rewards, …)` — the assignment learner; labels
   are master GUIDs, `company` the company GUID.
-- **`rules`** `(id PK, pattern, match_kind, ledger_guid, ledger_name,
-  voucher_type, enabled, auto_apply, created_at)` /
-  **`classification_history`** `(narration_key, ledger_guid, ledger_name,
-  use_count, …)` — parked.
 - **`ca_stocks`** `(security PK, exchange, symbol, company_name, isin,
   resolved_at, confirmed, last_ex_date, refetch_from, last_fetched_at,
   last_error)` — per-security API identity + fetch cursor (`company_name` is
@@ -1605,21 +1597,19 @@ Done — voucher generation & push (the **Push to Tally** screen, **Alt+P**):
 - Contra / fund transfer **auto-detection** at import (signature lookup +
   auto-merge/link at save) works; manual conversion adds the rest.
 
-### Parked — present but inert (kept to finish later)
+### Pending — auto-classifier for bank entries
 
-- **Classification rules engine & history suggestion source** (`rules/` +
-  `classify/`, the `list_rules`/`save_rule`/`delete_rule` commands, the
-  `rules` + `classification_history` tables) are **scaffolded but a verified
-  no-op**, and the **Rules screen / Alt+R is hidden** (commented out in
-  `app.tsx`). Why it is inert: `save_rule`/`delete_rule` are unimplemented
-  (`NotImplemented`) and `list_rules` returns empty, so **nothing can write a
-  rule** — the `rules` table is always empty, so the `load_rules` →
-  `first_match` lookups in `save_import` and the expense preview return nothing
-  (no auto-apply, no suggestions, `metadata.suggested` is `[]`). The only cost
-  is an empty-table `SELECT` per import/expense.
-- **To revive it later**: implement persistence in the three stub commands,
-  uncomment the Rules screen in `app.tsx` (import + MENU entry + render), and
-  optionally wire the `classification_history` source. The consuming plumbing
-  (`save_import`/expense lookups, models, IPC wrappers, frontend types) is
-  already in place and merely waiting for a non-empty table — no re-wiring
-  needed.
+The old narration **rules engine** (`rules/`, `classify/`, the Rules screen,
+the `rules` / `classification_history` tables) was **removed** — the
+**assignment learner** (`learn/`, see *Auto-classify*) replaces it. Wiring it
+into the bank side is **pending implementation**:
+
+- a `daybook` domain adapter (narration tokens / counterparty, direction,
+  account, expense-report category/tags as extra context) feeding
+  `learn::knn::classify`, with verdicts in `learn_assignments` (domain
+  `daybook`) and learning via `db::learn::record`;
+- suggestions + review in the Day Book's open-side counterpart cell (chips,
+  accept / override), and a counterpart suggestion on the expense preview's
+  matched rows;
+- classification of newly imported statement entries (import itself still
+  leaves the open side NULL — `save_import` assigns nothing).

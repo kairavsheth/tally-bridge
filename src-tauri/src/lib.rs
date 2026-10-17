@@ -8,8 +8,6 @@
 //!   trades/      broker contract-note / trade-report parsing + matching
 //!   corporate_actions/  market-data corporate actions (BharatStock API) → trade groups
 //!   learn/       human-in-the-loop kNN assignment learner (pure, reusable)
-//!   classify/    suggestion engine (rules + history)
-//!   rules/       narration matching rule engine (pure, no I/O)
 //!   vouchers/    voucher XML generation from classified transactions
 //!   tally/       HTTP client + XML envelopes for Tally's local XML API
 //!   auth/        passkey login and DB key derivation
@@ -21,7 +19,6 @@
 //!   error        single error type for all commands
 
 mod auth;
-mod classify;
 mod commands;
 mod corporate_actions;
 mod csv_import;
@@ -33,7 +30,6 @@ mod ingest;
 mod intercompany;
 mod learn;
 mod models;
-mod rules;
 mod state;
 mod tally;
 mod trades;
@@ -94,9 +90,6 @@ pub fn run() {
             commands::transactions::bulk_apply_narration_template,
             commands::transactions::get_setting,
             commands::transactions::set_setting,
-            commands::rules::list_rules,
-            commands::rules::save_rule,
-            commands::rules::delete_rule,
             commands::intercompany::list_intercompany_links,
             commands::intercompany::save_intercompany_link,
             commands::intercompany::delete_intercompany_link,

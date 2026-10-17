@@ -270,7 +270,6 @@ export interface LedgerEntryRow {
   entryType: string;
   /** Original detection, preserved even if the tag was cleared. */
   transferDetection: TransferDetection | null;
-  suggestions: string[];
   /** Enrichment from a matched expense report, if any. */
   expense: ExpenseEnrichment | null;
   /**
@@ -469,8 +468,6 @@ export interface ExpenseRow {
   matchedEntryId: number | null;
   matchedOn: string[];
   matchedNarration: string | null;
-  suggestedLedgerGuid: string | null;
-  suggestedLedgerName: string | null;
 }
 
 export interface ExpenseImportOverrides {
@@ -748,7 +745,7 @@ export interface TradeGroupRow {
   charges: TradeCharge[];
 }
 
-// --- Auth / rules / vouchers ----------------------------------------------
+// --- Auth / vouchers ----------------------------------------------
 
 export interface AuthStatus {
   initialized: boolean;
@@ -780,17 +777,6 @@ export interface SetupResult {
   status: AuthStatus;
   /** Shown exactly once; write it down. */
   recoveryCode: string;
-}
-
-export interface ClassificationRule {
-  id: number;
-  pattern: string;
-  matchKind: "contains" | "exact" | "regex";
-  ledgerGuid: string | null;
-  ledgerName: string;
-  voucherType: string | null;
-  enabled: boolean;
-  autoApply: boolean;
 }
 
 export interface VoucherResult {

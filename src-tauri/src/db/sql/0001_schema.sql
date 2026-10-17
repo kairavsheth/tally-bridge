@@ -207,29 +207,6 @@ CREATE TABLE voucher_log (
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
--- Parked rules engine (inert; see CLAUDE.md *Current status*).
-CREATE TABLE rules (
-    id INTEGER PRIMARY KEY,
-    pattern TEXT NOT NULL,
-    match_kind TEXT NOT NULL DEFAULT 'contains', -- contains | exact | regex
-    ledger_guid TEXT,
-    ledger_name TEXT NOT NULL,                   -- display label
-    voucher_type TEXT,
-    enabled INTEGER NOT NULL DEFAULT 1,
-    auto_apply INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
-CREATE TABLE classification_history (
-    id INTEGER PRIMARY KEY,
-    narration_key TEXT NOT NULL,
-    ledger_guid TEXT NOT NULL,
-    ledger_name TEXT NOT NULL,                   -- display label
-    use_count INTEGER NOT NULL DEFAULT 1,
-    last_used_at TEXT NOT NULL DEFAULT (datetime('now')),
-    UNIQUE (narration_key, ledger_guid)
-);
-
 -- --- Trades ------------------------------------------------------------------
 
 CREATE TABLE trade_imports (

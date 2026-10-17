@@ -17,10 +17,6 @@ import { TradeImportView } from "./features/trades/TradeImportView";
 import { TradeClassifyView } from "./features/trades/TradeClassifyView";
 import { CorporateActionsView } from "./features/corporateActions/CorporateActionsView";
 import { ClassifyView } from "./features/classify/ClassifyView";
-// PARKED: the Classification Rules screen is hidden until the rules engine is
-// finished (rule persistence is unimplemented, so it would be a no-op). Keep
-// this import, the MENU entry and the render below ready to uncomment together.
-// import { RulesView } from "./features/rules/RulesView";
 import { VouchersView } from "./features/vouchers/VouchersView";
 import { TradeVouchersView } from "./features/vouchers/TradeVouchersView";
 import { SettingsView } from "./features/settings/SettingsView";
@@ -32,7 +28,6 @@ type Screen =
   | "tradeClassify"
   | "corporateActions"
   | "classify"
-  | "rules"
   | "vouchers"
   | "tradeVouchers"
   | "settings";
@@ -58,7 +53,6 @@ const MENU: MenuGroup[] = [
       { id: "import", label: "Import Statement", access: "s" },
       { id: "expense", label: "Import Expense", access: "e" },
       { id: "classify", label: "Day Book", access: "d" },
-      // PARKED (see import above): { id: "rules", label: "Classification Rules", access: "r" },
       { id: "vouchers", label: "Push to Tally", access: "p" },
     ],
   },
@@ -266,7 +260,6 @@ export function App() {
             <TradeClassifyView key={tradeClassifyOpen?.n ?? 0} initialItems={tradeClassifyOpen?.items} />
           )}
           {screen === "classify" && <ClassifyView />}
-          {/* PARKED (see import above): {screen === "rules" && <RulesView />} */}
           {screen === "vouchers" && <VouchersView />}
           {screen === "tradeVouchers" && <TradeVouchersView />}
           {screen === "settings" && <SettingsView />}

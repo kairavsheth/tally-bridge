@@ -95,7 +95,6 @@ mod tests {
             tally_voucher_id: None,
             entry_type: "normal".into(),
             transfer_detection: None,
-            suggestions: vec![],
             expense: None,
             statement_narration: None,
             company: "Acme".into(),

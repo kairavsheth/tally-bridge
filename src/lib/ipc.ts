@@ -23,7 +23,6 @@ import type {
   CaStockMapping,
   BalanceReeval,
   SetupResult,
-  ClassificationRule,
   CompanyList,
   ConfirmExpenseArgs,
   ConfirmImportArgs,
@@ -463,22 +462,6 @@ export function bulkCrossPost(
   externalLedgerName: string
 ): Promise<number> {
   return invoke("bulk_cross_post", { entryIds, linkId, externalLedgerGuid, externalLedgerName });
-}
-
-// --- Rules -----------------------------------------------------------------
-
-export function listRules(): Promise<ClassificationRule[]> {
-  return invoke("list_rules");
-}
-
-export function saveRule(
-  rule: Omit<ClassificationRule, "id"> & { id?: number }
-): Promise<ClassificationRule> {
-  return invoke("save_rule", { rule });
-}
-
-export function deleteRule(id: number): Promise<void> {
-  return invoke("delete_rule", { id });
 }
 
 // --- Intercompany account linking -------------------------------------------

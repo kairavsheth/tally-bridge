@@ -566,8 +566,6 @@ pub struct LedgerEntryRow {
     /// The original contra/fund-transfer detection, preserved in metadata even
     /// if the user cleared the tag — always shown in the Day Book.
     pub transfer_detection: Option<TransferDetection>,
-    /// Suggested counterpart ledgers (from rules/history), from metadata.
-    pub suggestions: Vec<String>,
     /// Enrichment applied from a matched expense report, if any (from metadata).
     pub expense: Option<ExpenseEnrichment>,
     /// The original statement narration (parser particulars), preserved on
@@ -810,9 +808,6 @@ pub struct ExpenseRow {
     pub matched_on: Vec<String>,
     /// The matched entry's current narration, for display.
     pub matched_narration: Option<String>,
-    /// Counterpart ledger suggested from the category (via rules), if any.
-    pub suggested_ledger_guid: Option<String>,
-    pub suggested_ledger_name: Option<String>,
 }
 
 /// User-supplied overrides for a re-run of the expense preview.
@@ -1439,52 +1434,6 @@ pub struct SetupResult {
     pub status: AuthStatus,
     /// Shown exactly once; never persisted in the clear.
     pub recovery_code: String,
-}
-
-// --- Classification rules --------------------------------------------------
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClassificationRule {
-    pub id: i64,
-    pub pattern: String,
-    pub match_kind: MatchKind,
-    /// Counterpart ledger to apply, by GUID (name cached for display).
-    pub ledger_guid: Option<String>,
-    pub ledger_name: String,
-    pub voucher_type: Option<String>,
-    pub enabled: bool,
-    pub auto_apply: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum MatchKind {
-    Contains,
-    Exact,
-    Regex,
-}
-
-/// Same as [`ClassificationRule`] but with an optional id, for create/update.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClassificationRuleInput {
-    pub id: Option<i64>,
-    pub pattern: String,
-    pub match_kind: MatchKind,
-    pub ledger_guid: Option<String>,
-    pub ledger_name: String,
-    pub voucher_type: Option<String>,
-    pub enabled: bool,
-    pub auto_apply: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum SuggestionSource {
-    Rule,
-    History,
-    Manual,
 }
 
 // --- Intercompany account linking -------------------------------------

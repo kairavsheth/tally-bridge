@@ -278,8 +278,6 @@ const DISPLAY_NAMES: &[(&str, &str, &str, &str)] = &[
     ("ledger_entries", "credit_ledger_guid", "credit_ledger_name", "tally_ledgers"),
     ("intercompany_links", "ledger_a_guid", "ledger_a_name", "tally_ledgers"),
     ("intercompany_links", "ledger_b_guid", "ledger_b_name", "tally_ledgers"),
-    ("rules", "ledger_guid", "ledger_name", "tally_ledgers"),
-    ("classification_history", "ledger_guid", "ledger_name", "tally_ledgers"),
     ("trade_groups", "broker_ledger_guid", "broker_ledger_name", "tally_ledgers"),
     ("trade_groups", "shares_ledger_guid", "shares_ledger_name", "tally_ledgers"),
     ("trade_groups", "etf_ledger_guid", "etf_ledger_name", "tally_ledgers"),
