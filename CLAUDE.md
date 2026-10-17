@@ -920,15 +920,25 @@ typeahead over the same daily NSE/BSE listing index the fetch uses
 (`search_ipo_securities` → `ListingIndex::search`: exact ticker / BSE code /
 ISIN, then ticker prefix, name prefix, name-word prefixes, substring; NSE+BSE
 of one ISIN merged into a `ListedSecurity`) — a just-listed company appears
-once it's in `EQUITY_L` or has traded on BSE. Then **one row per company ·
+once it's in `EQUITY_L` or has traded on BSE. **FPOs** and **OFSs** are
+entered here too, exactly like an IPO (no separate kind — the per-company
+stock-item choice below covers the difference), so the duplicate check is per
+ISIN · company · demat · **date** (a later offer of the same security books on
+its own date). Then **one row per company ·
 demat**: godown, allotment date (not future), shares, price, **paid-from
 ledger** (unfiltered, like a rights issue's; suggestions = earlier IPO, then
-rights, ledgers). `ipo_draft` shows which stock item each company books to:
-found by its **ticker** (`ca_stock_items` nse/bse) else the **same name**;
-otherwise `create_ipo` **creates it in that company** in Tally (house-style
-name, editable; `stock_items::default_stock_group`; both tickers) after
-re-reading the company's items live. `db::ipo::validate` runs before Tally is
-touched (each company · demat once; no live IPO group of that ISIN there — delete
+rights, ledgers). The **stock item is chosen once per company** (required,
+any offer kind — `CreateIpoArgs.stock_choices`, `db::ipo::resolve_stock_item`):
+an existing item, or **create new**. `ipo_draft` pre-selects the item the
+company already has for the share — by its **ticker** (`ca_stock_items`
+nse/bse) else the **same name**, re-reading the company's items live when the
+cache has no match — (a pre-IPO off-market holding), else "create new" (a new
+listing, a first FPO / OFS investment); the user can change either.
+`create_ipo` settles every company's choice before touching Tally (a gone
+GUID, or a new name an existing item has, is refused), then creates the new
+items (house-style name, editable; `stock_items::default_stock_group`; both
+tickers). `db::ipo::validate` runs before Tally is
+touched (each company · demat once; no live IPO group of that ISIN there on that date — delete
 it to re-enter; the routine Shares/ETF ledger set). Each allotment = one trade
 group, `source_kind = 'ipo'`, broker `ipo`, one `corporateAction` line labelled
 `IPO` (`trades::is_ipo_line`), under one `trade_imports` row `ipo:{ISIN}:{n}`.

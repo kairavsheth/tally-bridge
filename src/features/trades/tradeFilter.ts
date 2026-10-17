@@ -69,7 +69,7 @@ const SMART_TERMS: SmartTerm[] = [
   { label: "demerger", field: "kind", value: "demerger", keywords: ["demerger", "demerge", "de-merge"] },
   { label: "split / consolidation", field: "kind", value: "split", keywords: ["split", "consolidation", "subdivision"] },
   { label: "rights issue", field: "kind", value: "rightIssue", keywords: ["rights", "right issue", "rights issue"] },
-  { label: "IPO allotment", field: "kind", value: "ipo", keywords: ["ipo", "allotment", "ipo allotment"] },
+  { label: "IPO / FPO / OFS allotment", field: "kind", value: "ipo", keywords: ["ipo", "fpo", "ofs", "offer for sale", "allotment", "ipo allotment"] },
   { label: "merger", field: "kind", value: "merger", keywords: ["merger", "amalgamation", "merged"] },
   { label: "buyback", field: "kind", value: "buyback", keywords: ["buyback", "buy back", "tender"] },
   { label: "corporate action", field: "kind", value: "corporateAction", keywords: ["corporate action", "corporate", "ca"] },
@@ -77,7 +77,7 @@ const SMART_TERMS: SmartTerm[] = [
   // Source.
   { label: "contract note", field: "source", value: "contractNote", keywords: ["contract note", "contract", "contractnote", "note"] },
   { label: "report", field: "source", value: "report", keywords: ["report", "transaction report"] },
-  { label: "IPO allotments", field: "source", value: "ipo", keywords: ["ipo allotments", "ipo"] },
+  { label: "IPO / FPO / OFS allotments", field: "source", value: "ipo", keywords: ["ipo allotments", "ipo", "fpo", "ofs"] },
   { label: "corporate actions screen", field: "source", value: "corporateAction", keywords: ["corporate actions screen", "fetched", "api"] },
   // Periods (Indian financial year = 1 Apr – 31 Mar).
   { label: "this financial year", field: "period", value: "thisFY", keywords: ["this financial year", "this fy", "current fy", "cfy", "this year"] },

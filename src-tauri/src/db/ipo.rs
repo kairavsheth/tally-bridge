@@ -18,6 +18,7 @@ use crate::models::{CaSuggestion, IpoAllotmentInput, IpoAllotmentRow, TallyMaste
 
 pub const IPO_BROKER: &str = "ipo";
 
+
 /// The ticker an IPO's lines carry (NSE's, else BSE's).
 pub fn symbol_of(sec: &ListedSecurity) -> Result<String> {
     sec.nse
@@ -63,6 +64,50 @@ pub fn find_stock_item(
         .into_iter()
         .find(|i| !n.is_empty() && norm(&i.name) == n)
         .map(|i| (i, "same name".to_string())))
+}
+
+/// Where a company's allotment books: an existing stock item, or one to create.
+#[derive(Debug, Clone)]
+pub enum StockTarget {
+    Existing(TallyMasterRef),
+    Create,
+}
+
+/// Settle a company's stock item from the user's choice (`Some(guid)` = that
+/// existing item, `None` = create a new one named `new_name`) — a new listing
+/// or a first FPO / OFS investment creates one, a pre-IPO off-market holding
+/// uses the existing one. Refuses a GUID the company doesn't have and a
+/// new name an existing item already carries.
+pub fn resolve_stock_item(
+    conn: &Connection,
+    company: &str,
+    sec: &ListedSecurity,
+    choice: Option<&str>,
+    new_name: &str,
+) -> Result<StockTarget> {
+    let label = cache::company_label(conn, company);
+    let items = cache::read_stock_items(conn, company)?.0;
+    match choice.map(str::trim).filter(|g| !g.is_empty()) {
+        Some(guid) => items.into_iter().find(|i| i.guid == guid).map(StockTarget::Existing).ok_or_else(|| {
+            Error::InvalidInput(format!("{label}: the chosen stock item isn't in Tally any more — refresh and choose again"))
+        }),
+        None => {
+            let n = norm(new_name);
+            if n.is_empty() {
+                return Err(Error::InvalidInput(format!(
+                    "{label}: enter the name of the new {} stock item",
+                    symbol_of(sec).unwrap_or_default()
+                )));
+            }
+            if let Some(i) = items.iter().find(|i| norm(&i.name) == n) {
+                return Err(Error::InvalidInput(format!(
+                    "{label}: a stock item named \"{}\" already exists — choose it instead of creating one",
+                    i.name
+                )));
+            }
+            Ok(StockTarget::Create)
+        }
+    }
 }
 
 /// Paid-from ledger suggestions for a company: the ledgers its earlier IPOs
@@ -130,7 +175,9 @@ fn rupees(rate: i64) -> String {
 
 /// Check an IPO's allotments before anything is written (or created in
 /// Tally): every field present and sane, each company · demat once, nothing
-/// already booked for it, and the company's routine Shares / ETF ledger set.
+/// already booked for it on that date (an FPO / OFS of the same security —
+/// or a second OFS round — books here too, on another date), and the
+/// company's routine Shares / ETF ledger set.
 pub fn validate(conn: &Connection, sec: &ListedSecurity, rows: &[IpoAllotmentInput], today: NaiveDate) -> Result<()> {
     symbol_of(sec)?;
     if !crate::corporate_actions::isin::is_valid(&sec.isin) {
@@ -173,14 +220,14 @@ pub fn validate(conn: &Connection, sec: &ListedSecurity, rows: &[IpoAllotmentInp
             .query_row(
                 "SELECT g.id FROM trade_groups g JOIN trade_lines l ON l.group_id = g.id
                  WHERE g.source_kind = 'ipo' AND g.deleted = 0 AND g.company = ?1 AND g.godown_guid = ?2
-                   AND upper(l.isin) = upper(?3) LIMIT 1",
-                params![a.company, a.godown_guid, sec.isin],
+                   AND upper(l.isin) = upper(?3) AND g.trade_date = ?4 LIMIT 1",
+                params![a.company, a.godown_guid, sec.isin, a.allotment_date],
                 |r| r.get(0),
             )
             .optional()?;
         if let Some(id) = dup {
             return Err(Error::InvalidInput(format!(
-                "{label} · {godown}: this IPO is already booked (trade group #{id}) — delete that one first to re-enter it"
+                "{label} · {godown}: an allotment of this security on that date is already booked (trade group #{id}) — delete that one first to re-enter it"
             )));
         }
     }
@@ -390,4 +437,35 @@ mod tests {
         assert_eq!(rupees(720_000), "72.00");
         assert_eq!(rupees(1_234_567), "123.46");
     }
+
+    #[test]
+    fn the_stock_item_is_the_users_choice_existing_or_new() {
+        let conn = open_in_memory().unwrap();
+        seed(&conn);
+        let r = |choice: Option<&str>, name: &str| resolve_stock_item(&conn, "A", &sec(), choice, name);
+        assert!(matches!(r(Some("si-rel"), "").unwrap(), StockTarget::Existing(i) if i.guid == "si-rel"));
+        assert!(r(Some("si-gone"), "").unwrap_err().to_string().contains("isn't in Tally"));
+        // A first FPO investment creates a new item; an existing name is refused.
+        assert!(matches!(r(None, "Reliance Industries Ltd.").unwrap(), StockTarget::Create));
+        assert!(r(None, "reliance  INDS").unwrap_err().to_string().contains("already exists"));
+        assert!(r(None, " ").is_err());
+    }
+
+    #[test]
+    fn a_later_offer_of_the_same_security_books_on_another_date() {
+        // An FPO / OFS of a security already allotted (or a second OFS round)
+        // books here too: the same company · demat may recur on another date.
+        let mut conn = open_in_memory().unwrap();
+        seed(&conn);
+        set_setting(&conn, crate::trades::classify::ROUTINE_SETTING_KEY, r#"{"A":{"sharesLedger":{"id":"g-sh","name":"Shares"}}}"#)
+            .unwrap();
+        let today: NaiveDate = "2026-10-17".parse().unwrap();
+        let items = vec![("si-rel".to_string(), "Reliance Inds".to_string())];
+        assert_eq!(create(&mut conn, &sec(), &[row(5)], &items, today).unwrap(), 1);
+        let mut later = row(5);
+        later.allotment_date = "2026-10-15".parse().unwrap();
+        assert_eq!(create(&mut conn, &sec(), &[later], &items, today).unwrap(), 1);
+        assert_eq!(allotments(&conn, None).unwrap().len(), 2);
+    }
+
 }

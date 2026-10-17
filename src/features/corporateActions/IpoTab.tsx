@@ -7,12 +7,14 @@ import {
   fetchCompanies,
   fetchGodowns,
   fetchLedgers,
+  fetchStockItems,
   ipoDraft,
   listIpoAllotments,
   searchIpoSecurities,
 } from "../../lib/ipc";
 import type { IpoAllotmentRow, IpoDraft, ListedSecurity, TallyCompany } from "../../lib/types";
 import { companyName } from "../../lib/companies";
+import { filterByRoles, ROLE } from "../../lib/groupRoles";
 import { formatRate, formatRupees } from "../trades/format";
 import { fmtDate, parseCount, parseRupees, rateInput } from "./caFormat";
 
@@ -40,16 +42,23 @@ const blankRow = (from?: Draft): Draft => ({
   ledgerGuid: "",
 });
 
+/** The stock-item choice meaning "create a new stock item". */
+const NEW_ITEM = "__new__";
+
 const secLabel = (s: ListedSecurity) =>
   [s.nse && `NSE:${s.nse}`, s.bse && `BSE:${s.bse}${s.bseCode ? ` (${s.bseCode})` : ""}`].filter(Boolean).join(" · ");
 
 /**
- * Corporate Actions → IPO allotments. Pick the security from NSE's / BSE's
- * own lists, then enter each company's allotment (demat, date, shares, price,
- * the ledger it was paid from). Booking creates the stock item in every
- * allotted company that doesn't have it (by ticker, else name) and one
- * voucher per allotment — Shares/ETF Dr into a "{date} IPO" batch, the
- * paid-from ledger Cr, like a rights issue — pushed from Push Trades to Tally.
+ * Corporate Actions → IPO allotments (an FPO / OFS books the same way). Pick
+ * the security from NSE's / BSE's own lists, then enter each company's
+ * allotment (demat, date, shares, price, the ledger it was paid from). Each
+ * company books to a stock item chosen once per company: an existing one
+ * (pre-selected when Tally already has the share — by ticker, else name; a
+ * pre-IPO off-market holding), or a new one created in Tally (pre-selected
+ * when it has none — a new listing, a first FPO / OFS investment). One voucher
+ * per allotment — Shares/ETF Dr into a "{date} IPO" batch,
+ * the paid-from ledger Cr, like a rights issue — pushed from Push Trades to
+ * Tally.
  */
 export function IpoTab({ onBooked }: { onBooked: (msg: string) => void }) {
   const dialogs = useDialogs();
@@ -60,6 +69,10 @@ export function IpoTab({ onBooked }: { onBooked: (msg: string) => void }) {
   const [companies, setCompanies] = useState<TallyCompany[]>([]);
   const [godowns, setGodowns] = useState<Record<string, ComboOption[]>>({});
   const [ledgers, setLedgers] = useState<Record<string, ComboOption[]>>({});
+  const [stockItems, setStockItems] = useState<Record<string, ComboOption[]>>({});
+  /** Per company: the stock item the user picked (GUID or NEW_ITEM); absent =
+   *  the pre-selection from the draft. */
+  const [choices, setChoices] = useState<Record<string, string>>({});
   const [booked, setBooked] = useState<IpoAllotmentRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -80,6 +93,18 @@ export function IpoTab({ onBooked }: { onBooked: (msg: string) => void }) {
     fetchLedgers(company, false, refresh)
       .then((l) =>
         setLedgers((m) => ({ ...m, [company]: l.ledgers.map((x) => ({ value: x.guid, label: x.name, hint: x.parent })) }))
+      )
+      .catch(() => {});
+    fetchStockItems(company, refresh)
+      .then((l) =>
+        setStockItems((m) => ({
+          ...m,
+          [company]: filterByRoles(l.items, [ROLE.shares, ROLE.etf], l.activeRoles).map((x) => ({
+            value: x.guid,
+            label: x.name,
+            hint: x.parent,
+          })),
+        }))
       )
       .catch(() => {});
   };
@@ -105,17 +130,37 @@ export function IpoTab({ onBooked }: { onBooked: (msg: string) => void }) {
   const chooseSecurity = (s: ListedSecurity | null) => {
     setSecurity(s);
     setItemName(""); // re-derived from the new security's draft
+    setChoices({}); // re-preselected from the new security's draft
     setError(null);
   };
 
   const plan = (company: string) => draft?.plans.find((p) => p.company === company);
-  const toCreate = [...new Set(rows.map((r) => r.company).filter((c) => c && plan(c) && !plan(c)!.existing))];
+  /** A company's stock-item choice: the user's, else the item Tally already
+   *  has for the share, else "create new" ("" until the draft has loaded). */
+  const choiceOf = (company: string) => {
+    if (choices[company]) return choices[company];
+    const p = plan(company);
+    return p ? (p.existing?.guid ?? NEW_ITEM) : "";
+  };
+  const allotted = [...new Set(rows.map((r) => r.company).filter(Boolean))];
+  const toCreate = allotted.filter((c) => choiceOf(c) === NEW_ITEM);
+  const itemOptions = (company: string): ComboOption[] => {
+    const list = stockItems[company] ?? [];
+    const found = plan(company)?.existing;
+    const extra = found && !list.some((o) => o.value === found.guid) ? [{ value: found.guid, label: found.name }] : [];
+    return [
+      { value: NEW_ITEM, label: `＋ Create new stock item “${itemName.trim() || draft?.stockItemName || ""}”` },
+      ...extra,
+      ...list,
+    ];
+  };
 
   const parsed = rows.map((r) => ({ r, qty: parseCount(r.qty), rate: parseRupees(r.price) }));
   const total = parsed.reduce((s, p) => s + (p.qty && p.rate ? Math.round((p.qty * p.rate) / 100) : 0), 0);
   const complete =
     !!security &&
-    itemName.trim() !== "" &&
+    (toCreate.length === 0 || itemName.trim() !== "") &&
+    allotted.every((c) => choiceOf(c) !== "") &&
     parsed.length > 0 &&
     parsed.every((p) => p.r.company && p.r.godownGuid && p.r.date && p.qty && p.rate && p.r.ledgerGuid);
 
@@ -136,6 +181,10 @@ export function IpoTab({ onBooked }: { onBooked: (msg: string) => void }) {
       const res = await createIpo({
         security,
         stockItemName: itemName.trim(),
+        stockChoices: allotted.map((c) => ({
+          company: c,
+          stockItemGuid: choiceOf(c) === NEW_ITEM ? null : choiceOf(c),
+        })),
         allotments: parsed.map((p) => ({
           company: p.r.company,
           godownGuid: p.r.godownGuid,
@@ -149,6 +198,7 @@ export function IpoTab({ onBooked }: { onBooked: (msg: string) => void }) {
       onBooked(`IPO booked: ${res.groups} voucher${res.groups === 1 ? "" : "s"} to push.${items}`);
       setSecurity(null);
       setItemName("");
+      setChoices({});
       setRows([blankRow()]);
       reloadBooked();
     } catch (e) {
@@ -179,10 +229,12 @@ export function IpoTab({ onBooked }: { onBooked: (msg: string) => void }) {
   return (
     <div class="ca-ipo">
       <p class="placeholder small">
-        Pick the security from NSE's and BSE's lists (a newly listed company appears once it's in NSE's list or
-        has traded on BSE), then enter each company's allotment. The stock item is created in every company that
-        doesn't have it yet (with its NSE / BSE tickers). Each allotment books Shares / ETF Dr into a “date IPO”
-        batch against the ledger it was paid from — pushed from Push Trades to Tally.
+        Pick the security from NSE's and BSE's lists (a newly listed company appears
+        once it's in NSE's list or has traded on BSE), then enter each company's allotment (an FPO or OFS is entered the same way). Each company books to
+        one stock item: the one Tally already has for the share (by ticker, else name) is pre-selected — e.g. a
+        pre-IPO off-market holding — else “create new” (created in Tally with its NSE / BSE tickers); either can
+        be changed. Each allotment books Shares / ETF Dr into a “date IPO” batch against the ledger
+        it was paid from — pushed from Push Trades to Tally.
       </p>
       {error && <p class="error">{error}</p>}
 
@@ -191,9 +243,9 @@ export function IpoTab({ onBooked }: { onBooked: (msg: string) => void }) {
           <span>Security</span>
           <SecuritySearch value={security} onChange={chooseSecurity} />
         </div>
-        {security && (
+        {security && toCreate.length > 0 && (
           <label class="ca-field">
-            <span>Stock item name (where it's created)</span>
+            <span>New stock item name</span>
             <input
               class="ca-input ipo-item-name"
               type="text"
@@ -212,7 +264,9 @@ export function IpoTab({ onBooked }: { onBooked: (msg: string) => void }) {
       {draft && draft.existing.length > 0 && (
         <p class="warn-text small">
           Already booked for this ISIN:{" "}
-          {draft.existing.map((b) => `${companyName(b.company)} · ${b.godown ?? ""} (${b.qty})`).join("; ")}
+          {draft.existing
+            .map((b) => `${fmtDate(b.allotmentDate)} · ${companyName(b.company)} · ${b.godown ?? ""} (${b.qty})`)
+            .join("; ")}
         </p>
       )}
 
@@ -317,12 +371,20 @@ export function IpoTab({ onBooked }: { onBooked: (msg: string) => void }) {
                     <td class="small">
                       {!p ? (
                         <span class="muted">—</span>
-                      ) : p.existing ? (
-                        <span title={p.reason ?? ""}>{p.existing.name}</span>
                       ) : (
-                        <span class="pill pill-new" title="Created in Tally when the IPO is booked">
-                          ＋ create “{itemName.trim() || draft?.stockItemName}”
-                        </span>
+                        <Combobox
+                          options={itemOptions(r.company)}
+                          value={choiceOf(r.company)}
+                          placeholder="Stock item"
+                          onRefresh={() => loadMasters(r.company, true)}
+                          onChange={(v) => setChoices((m) => ({ ...m, [r.company]: v }))}
+                        />
+                      )}
+                      {p?.existing && choiceOf(r.company) === p.existing.guid && (
+                        <div class="muted small">already in Tally — {p.reason}</div>
+                      )}
+                      {p && choiceOf(r.company) === NEW_ITEM && (
+                        <div class="muted small">created in Tally on booking</div>
                       )}
                     </td>
                     <td class="num">{qty && rate ? `₹${formatRupees(Math.round((qty * rate) / 100))}` : "—"}</td>

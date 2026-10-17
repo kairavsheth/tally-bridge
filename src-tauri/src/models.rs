@@ -2095,15 +2095,30 @@ pub struct IpoAllotmentInput {
     pub ledger_guid: String,
 }
 
-/// Book an IPO: the security (from NSE's / BSE's lists) and every company's
-/// allotment. The stock item is found in each company (by ticker, else name)
-/// or created there as `stock_item_name`.
+/// Book an IPO (or an FPO / OFS — booked the same way): the security (from
+/// NSE's / BSE's lists) and every company's allotment. Each company books to
+/// the stock item of the user's per-company choice (`stock_choices`): an
+/// existing item, or a new one created there as `stock_item_name`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateIpoArgs {
     pub security: crate::corporate_actions::listings::ListedSecurity,
     pub stock_item_name: String,
     pub allotments: Vec<IpoAllotmentInput>,
+    /// Every allotted company's stock-item decision (required per company).
+    #[serde(default)]
+    pub stock_choices: Vec<IpoStockChoice>,
+}
+
+/// One company's stock item for an offer: an existing item (pre-IPO
+/// off-market holding, earlier investment …) or `None` = create a new one
+/// named `CreateIpoArgs.stock_item_name`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpoStockChoice {
+    /// Company GUID.
+    pub company: String,
+    pub stock_item_guid: Option<String>,
 }
 
 /// Which stock item an IPO books to in one company: an existing one, or the

@@ -1475,12 +1475,16 @@ export interface IpoAllotmentInput {
 
 export interface CreateIpoArgs {
   security: ListedSecurity;
-  /** Name for the stock item where a company doesn't have one yet. */
+  /** Name for the stock item where a company doesn't have one yet (IPO only). */
   stockItemName: string;
   allotments: IpoAllotmentInput[];
+  /** Every allotted company's stock item: an existing GUID, or null = create
+   *  a new one named `stockItemName`. Required per company. */
+  stockChoices: { company: string; stockItemGuid: string | null }[];
 }
 
-/** The stock item an IPO books to in one company (null = will be created). */
+/** The stock item a company already has for the security in Tally (by
+ *  ticker, else name) — pre-selected on the form; null ⇒ "create new". */
 export interface IpoStockPlan {
   company: string;
   existing: TallyMasterRef | null;
