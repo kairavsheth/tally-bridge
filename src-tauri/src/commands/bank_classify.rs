@@ -500,8 +500,16 @@ fn item_for(conn: &Connection, cache: &mut Cache, l: &Loaded) -> Result<(BankRev
             }
         }
         if def.master == Master::Type {
-            if let Some(a) = &s.assigned_id {
-                s.assigned_name = Some(dc::type_label(a).into());
+            if let Some(a) = s.assigned_id.clone() {
+                let mut name = dc::type_label(&a).to_string();
+                // A proposed change names where it goes ("Cross-posting →
+                // Company B"), decided exactly as the change panel will.
+                if s.state.as_deref() == Some("conflict") && !read_only(l) {
+                    if let Some(target) = proposed_target(conn, cache, l, &a)? {
+                        name = format!("{name} → {target}");
+                    }
+                }
+                s.assigned_name = Some(name);
             }
         }
         all_opts.push(SlotOptions { slot: def.slot.into(), options: opts });
@@ -509,6 +517,27 @@ fn item_for(conn: &Connection, cache: &mut Cache, l: &Loaded) -> Result<(BankRev
     }
     let classified = !verdicts.is_empty();
     Ok((dc::entry_status(&l.facts, &mut slots, classified), all_opts))
+}
+
+/// The company a proposed type change would go to: a cross-posting's
+/// company, or a fund transfer's (its single opposite entry's) company.
+fn proposed_target(conn: &Connection, cache: &mut Cache, l: &Loaded, target: &str) -> Result<Option<String>> {
+    let company = match target {
+        "crossPosting" => type_options(conn, cache, l.row.id, target, None, None)?
+            .slots
+            .into_iter()
+            .find(|s| s.slot == "crossPostCompany")
+            .and_then(|s| s.assigned_id),
+        "fundTransfer" => {
+            let opps = store::transfer_candidates(conn, l.row.id, "fundTransfer").unwrap_or_default();
+            match opps.as_slice() {
+                [only] => Some(only.company.clone()),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    company.map(|c| cache.company_name(conn, &c)).transpose()
 }
 
 fn entry_review(conn: &Connection, cache: &mut Cache, id: i64) -> Result<BankEntryReview> {
@@ -1399,6 +1428,8 @@ mod tests {
         let r = review(&conn, ids[2]);
         let t = slot(&r, "type");
         assert_eq!((t.state.as_deref(), t.assigned_id.as_deref()), (Some("conflict"), Some("crossPosting")));
+        // The proposal names the company it would cross-post to.
+        assert_eq!(t.assigned_name.as_deref(), Some("Cross-posting → Company B"));
         assert!(!t.hidden);
         // And the head it would use is learned too.
         let opts = type_options(&conn, &mut cache, ids[2], "crossPosting", None, None).unwrap();

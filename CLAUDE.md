@@ -1744,7 +1744,9 @@ import assign nothing — the expense import will become pure matching).
   field in `classify::query`.
 - **Type**: decided from history only (`type_config`: name weight 0, score ≥
   1.5 — two consistent decisions — and 75 % share), and only ever
-  **proposed** (`conflict` verdict = "Change to X?"). While it agrees it is a
+  **proposed** (`conflict` verdict = "Change to X?", naming where it goes —
+  "Cross-posting → Company B" from the same decision the change panel makes,
+  "Fund transfer → Company B" when there's a single opposite; `proposed_target`). While it agrees it is a
   hidden, *implicit* row confirmed with the entry's last accepted row
   (`confirm_implicit_type`); when it's the only thing left it shows. A change
   goes through `bank_type_options(entry, type, company?, opposite?)` (the new

@@ -897,6 +897,8 @@ function TypeRow({
 }) {
   const current = (slot.currentId ?? "normal") as BankEntryType;
   const proposed = slot.state === "conflict" ? (slot.assignedId as BankEntryType | null) : null;
+  // "Cross-posting → Company B": the backend names where a change goes.
+  const proposedLabel = proposed ? slot.assignedName ?? TYPE_LABEL[proposed] : "";
   return (
     <div class="slot-row type-row" data-slot={slot.slot} tabIndex={focused ? 0 : -1} onFocusCapture={onFocus}>
       <div class="slot-label">Transaction type</div>
@@ -904,7 +906,7 @@ function TypeRow({
         <span class="slot-current">{TYPE_LABEL[current]}</span>
         {proposed ? (
           <span class="badge badge-conflict" title={slot.reason ?? ""}>
-            classifier suggests {TYPE_LABEL[proposed]} · {Math.round(slot.confidence * 100)}%
+            classifier suggests {proposedLabel} · {Math.round(slot.confidence * 100)}%
           </span>
         ) : (
           <span class="badge badge-auto">confirm</span>
@@ -926,7 +928,7 @@ function TypeRow({
               title={`${slot.reason ?? ""} (2)`}
             >
               <span class="chip-key">2</span>
-              <span class="chip-name">Change to {TYPE_LABEL[proposed]}</span>
+              <span class="chip-name">Change to {proposedLabel}</span>
             </button>
           )}
           {feasible
