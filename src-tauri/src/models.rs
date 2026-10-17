@@ -1309,6 +1309,10 @@ pub struct ReviewSlot {
     /// The group roles the slot's options are drawn from (empty = all).
     #[serde(default)]
     pub roles: Vec<String>,
+    /// Not shown as its own row (a bank entry's type while it agrees with the
+    /// entry — confirmed together with the entry's last row).
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 /// A trade group's status in the auto-classify + review system — the single
@@ -1338,6 +1342,22 @@ pub struct TradeReviewItems {
     pub items: Vec<TradeReviewItem>,
     /// Decisions the learner has absorbed so far (sum of uses).
     pub learned_decisions: i64,
+}
+
+/// A bank entry's status in the Classify Bank review — `daybook::classify::
+/// entry_status`. Only `reviewed` entries push to Tally.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BankReviewItem {
+    pub entry_id: i64,
+    /// unclassified | potential | toAssign | toReview | reviewed | pushed | deleted
+    pub status: String,
+    /// The entry's current type (normal | contra | cashContra | fundTransfer |
+    /// crossPosting).
+    pub entry_type: String,
+    pub to_review: usize,
+    pub to_assign: usize,
+    pub slots: Vec<ReviewSlot>,
 }
 
 /// A human decision on one slot. `label_id` = the chosen master's Tally GUID

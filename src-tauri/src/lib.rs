@@ -22,6 +22,7 @@ mod auth;
 mod commands;
 mod corporate_actions;
 mod csv_import;
+mod daybook;
 mod db;
 mod error;
 mod expense;

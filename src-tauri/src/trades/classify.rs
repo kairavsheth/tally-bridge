@@ -595,6 +595,7 @@ mod tests {
             suggestions: vec![],
             reason: None,
             roles: vec![],
+            hidden: false,
         }
     }
 

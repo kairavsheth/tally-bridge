@@ -380,6 +380,7 @@ fn review_item(conn: &Connection, g: &TradeGroupRow, masters: &mut Masters) -> R
             suggestions: v.map(|v| v.suggestions.clone()).unwrap_or_default(),
             reason: v.and_then(|v| v.reason.clone()),
             roles: spec.roles.iter().map(|r| r.to_string()).collect(),
+            hidden: false,
         });
     }
     Ok(trades::classify::group_status(g, &out, !verdicts.is_empty()))
