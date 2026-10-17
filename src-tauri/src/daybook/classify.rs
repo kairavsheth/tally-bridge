@@ -248,11 +248,6 @@ pub fn slots(facts: &EntryFacts) -> Vec<SlotDef> {
     slots_for(facts, &facts.kind)
 }
 
-/// Whether a type change to `target` needs a value for `slot`.
-pub fn is_learned_field(field: &str) -> bool {
-    field != "opposite"
-}
-
 // --- Review status -----------------------------------------------------------
 
 /// Whether a slot still wants a human decision (mirrors `slotPending` in
@@ -288,7 +283,7 @@ pub fn entry_status(facts: &EntryFacts, slots: &mut [ReviewSlot], classified: bo
         "potential"
     } else if to_assign > 0 {
         "toAssign"
-    } else if to_review > 0 || slots.iter().any(|s| slot_pending(s)) {
+    } else if to_review > 0 || slots.iter().any(slot_pending) {
         "toReview"
     } else {
         "reviewed"
@@ -401,7 +396,6 @@ pub struct Context {
     pub direction: String,
     pub amount: i64,
     pub date: chrono::NaiveDate,
-    pub particulars: String,
     pub parsed: Parsed,
     /// Raw statement columns (header, value).
     pub raw: Vec<(String, String)>,
@@ -513,6 +507,28 @@ pub fn query(field: &str, ctx: &Context, under: &Under) -> Query {
     }
     if let Some(h) = ctx.holder() {
         bag.text("holder", h, w_holder);
+    }
+    if let Some(parent) = &ctx.account_parent {
+        bag.cat("accp", parent, w_acck * 0.5);
+    }
+    // Columns we don't understand still say something, faintly: the bank's
+    // own transaction code / remarks, the tracker's payee / mode / notes.
+    let known = |h: &str| {
+        let h = h.to_lowercase();
+        ["date", "balance", "amount", "debit", "credit", "withdrawal", "deposit", "narration", "particular", "description", "ref", "chq", "cheque"]
+            .iter()
+            .any(|k| h.contains(k))
+    };
+    for (h, v) in ctx.raw.iter().filter(|(h, _)| !known(h)) {
+        bag.text(&format!("raw.{}", clean::compact(h)), v, w_rest * 0.3);
+    }
+    if let Some(e) = &ctx.expense {
+        for (h, v) in e.columns.iter().filter(|(h, _)| !known(h)) {
+            let hk = clean::compact(h);
+            if !matches!(hk.as_str(), "category" | "tags" | "tag" | "comment" | "account") {
+                bag.text(&format!("exp.{hk}"), v, w_rest * 0.3);
+            }
+        }
     }
     bag.cat("amt", &ctx.amount_bucket(), w_small);
     if ctx.round_amount() {
@@ -731,7 +747,6 @@ mod tests {
             direction: "dr".into(),
             amount: 1_250_000,
             date: chrono::NaiveDate::from_ymd_opt(2026, 5, 3).unwrap(),
-            particulars: particulars.into(),
             parsed: narration::parse(particulars),
             expense: category.map(|c| ExpenseContext { category: Some(c.into()), ..Default::default() }),
             ..Default::default()

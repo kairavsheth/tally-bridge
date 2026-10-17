@@ -1360,6 +1360,62 @@ pub struct BankReviewItem {
     pub slots: Vec<ReviewSlot>,
 }
 
+/// The options a slot can take on the Classify Bank screen (ledgers of the
+/// right company / kind, linked pairs, companies, opposite entries,
+/// narration templates rendered for the entry).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotOptions {
+    pub slot: String,
+    pub options: Vec<crate::learn::Candidate>,
+}
+
+/// One page of the Classify Bank list: the entries (Day Book rows) with their
+/// review items, filtered by review status as well as the Day Book query.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BankReviewPage {
+    pub rows: Vec<LedgerEntryRow>,
+    pub items: Vec<BankReviewItem>,
+    /// Entries matching the query + status filter (ignoring offset/limit).
+    pub total: i64,
+    pub offset: i64,
+    /// Per-status counts over the query (before the status filter).
+    pub counts: Vec<StatusCount>,
+    /// Decisions the learner has absorbed so far (bank domain).
+    pub learned_decisions: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusCount {
+    pub status: String,
+    pub count: i64,
+}
+
+/// Everything the Classify Bank entry panel shows for one entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BankEntryReview {
+    pub entry: LedgerEntryRow,
+    pub item: BankReviewItem,
+    pub options: Vec<SlotOptions>,
+    /// The linked fund-transfer partner / cross-posting mirror.
+    pub partner: Option<LedgerEntryRow>,
+    /// The types this entry may be changed to (its own included).
+    pub feasible_types: Vec<String>,
+}
+
+/// The slots a type change would need, pre-decided by the classifier.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BankTypeOptions {
+    pub entry_id: i64,
+    pub target_type: String,
+    pub slots: Vec<ReviewSlot>,
+    pub options: Vec<SlotOptions>,
+}
+
 /// A human decision on one slot. `label_id` = the chosen master's Tally GUID
 /// (for name-keyed masters without a GUID, the name); `None` clears the slot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1719,6 +1775,10 @@ pub struct PushAccountStatus {
     pub already_pushed: i64,
     /// Ready and not yet pushed — the count this run would create.
     pub to_push: i64,
+    /// Complete entries still awaiting review on Classify Bank (not pushable
+    /// until every row is reviewed); not counted in `ready` / `to_push`.
+    #[serde(default)]
+    pub to_review: i64,
 }
 
 /// The whole-book push-to-Tally status: per-account readiness plus aggregates
@@ -1735,6 +1795,10 @@ pub struct PushSummary {
     pub total_blocked: i64,
     pub total_incomplete: i64,
     pub total_potential: i64,
+    /// Complete entries (incl. cross-posting mirrors) awaiting review on
+    /// Classify Bank — part of `total_blocked`.
+    #[serde(default)]
+    pub total_to_review: i64,
     /// Ready, unpushed cross-posting mirror entries (loan -> external head)
     /// in scope. They push as Journal vouchers and are included in
     /// `total_to_push`; surfaced separately for the summary.
@@ -1756,6 +1820,9 @@ pub struct PushCompanyStatus {
     pub to_push: i64,
     pub incomplete: i64,
     pub potential: i64,
+    /// Entries awaiting review on Classify Bank.
+    #[serde(default)]
+    pub to_review: i64,
     /// Nothing blocks this company and it has at least one entry to push.
     pub ready_to_push: bool,
 }

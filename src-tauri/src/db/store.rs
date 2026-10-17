@@ -2788,7 +2788,7 @@ pub fn bulk_set_narration(conn: &mut Connection, ids: &[i64], narration: &str) -
 /// A row's @mention fields (case-insensitive keys): statement headers -> raw
 /// values, expense columns, plus built-ins (`date`, `amount`, `narration` =
 /// the original statement narration).
-fn narration_fields_for_entry(
+pub(crate) fn narration_fields_for_entry(
     conn: &Connection,
     entry_id: i64,
 ) -> Result<std::collections::HashMap<String, String>> {
@@ -3056,6 +3056,9 @@ pub fn push_summary(conn: &Connection, cutoff: Option<chrono::NaiveDate>) -> Res
     let mut out = Vec::with_capacity(accounts.len());
     let mut warnings = Vec::new();
     let (mut total_to_push, mut total_incomplete, mut total_potential) = (0i64, 0i64, 0i64);
+    // Complete but not yet reviewed on Classify Bank: held back.
+    let unreviewed = unreviewed_in_scope(conn, cutoff)?;
+    let total_to_review = unreviewed.len() as i64;
 
     for (guid, company) in accounts {
         let (name, tally_closing) = conn
@@ -3128,6 +3131,8 @@ pub fn push_summary(conn: &Connection, cutoff: Option<chrono::NaiveDate>) -> Res
             ));
         }
 
+        let to_review = unreviewed.iter().filter(|u| u.2.as_deref() == Some(guid.as_str())).count() as i64;
+        let ready = ready - to_review;
         total_to_push += ready;
         total_incomplete += incomplete;
         total_potential += potential;
@@ -3150,6 +3155,7 @@ pub fn push_summary(conn: &Connection, cutoff: Option<chrono::NaiveDate>) -> Res
             potential,
             already_pushed,
             to_push: ready,
+            to_review,
         });
     }
 
@@ -3165,6 +3171,8 @@ pub fn push_summary(conn: &Connection, cutoff: Option<chrono::NaiveDate>) -> Res
         [&cut],
         |r| r.get(0),
     )?;
+    let mirrors_to_review = unreviewed.iter().filter(|u| u.2.is_none()).count() as i64;
+    let cross_posting_journals = cross_posting_journals - mirrors_to_review;
     total_to_push += cross_posting_journals;
     // A mirror whose external head was cleared can't push — and must block the
     // push, or the source would land in one company while the other company's
@@ -3199,19 +3207,28 @@ pub fn push_summary(conn: &Connection, cutoff: Option<chrono::NaiveDate>) -> Res
                 .replace('P', POTENTIAL_PREDICATE),
         )?;
         let rows = st.query_map([&cut], |r| {
+            let company: String = r.get(0)?;
             let (to_push, incomplete, potential): (i64, i64, i64) = (r.get(1)?, r.get(2)?, r.get(3)?);
+            let to_review = unreviewed.iter().filter(|u| u.1 == company).count() as i64;
+            let to_push = to_push - to_review;
             Ok(PushCompanyStatus {
-                company: r.get(0)?,
+                company,
                 to_push,
                 incomplete,
                 potential,
-                ready_to_push: incomplete + potential == 0 && to_push > 0,
+                to_review,
+                ready_to_push: incomplete + potential + to_review == 0 && to_push > 0,
             })
         })?;
         rows.collect::<std::result::Result<_, _>>()?
     };
 
-    let total_blocked = total_incomplete + total_potential;
+    if total_to_review > 0 {
+        warnings.push(format!(
+            "{total_to_review} entr(y/ies) still to review on Classify Bank (Alt+B) — only reviewed entries push"
+        ));
+    }
+    let total_blocked = total_incomplete + total_potential + total_to_review;
     Ok(PushSummary {
         cutoff,
         accounts: out,
@@ -3220,10 +3237,35 @@ pub fn push_summary(conn: &Connection, cutoff: Option<chrono::NaiveDate>) -> Res
         total_blocked,
         total_incomplete,
         total_potential,
+        total_to_review,
         cross_posting_journals,
         ready_to_push: total_blocked == 0 && total_to_push > 0,
         warnings,
     })
+}
+
+/// In-scope entries (active, unpushed, valid, not a potential transfer, on/
+/// before the cutoff — cross-posting mirrors included) that are **not fully
+/// reviewed** on Classify Bank: `(id, company, bank ledger GUID; None for a
+/// mirror)`. The review half of the push gate (`db::daybook::unreviewed`).
+pub fn unreviewed_in_scope(
+    conn: &Connection,
+    cutoff: Option<chrono::NaiveDate>,
+) -> Result<Vec<(i64, String, Option<String>)>> {
+    let cut = cutoff_param(cutoff);
+    let mut stmt = conn.prepare(
+        "SELECT e.id, s.company, CASE WHEN e.is_mirror = 1 THEN NULL ELSE s.bank_ledger_guid END
+         FROM ledger_entries e JOIN statements s ON s.id = e.statement_id
+         WHERE e.deleted = 0 AND e.tally_voucher_id IS NULL AND e.status = 'valid'
+           AND e.contra_status <> 'potential' AND e.fund_transfer_status <> 'potential'
+           AND (?1 = '' OR e.entry_date <= ?1)",
+    )?;
+    let rows: Vec<(i64, String, Option<String>)> = stmt
+        .query_map([&cut], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
+    let pending = crate::db::daybook::unreviewed(conn, &ids)?;
+    Ok(rows.into_iter().filter(|r| pending.contains(&r.0)).collect())
 }
 
 /// Coverage span + interior gaps for one bank account's imported statements.
@@ -3267,7 +3309,7 @@ fn account_coverage(
 
 /// Active, in-scope entries blocking a push (open side unset — cross-posting
 /// mirrors included — or still a potential transfer), as `(incomplete,
-/// potential)`. Defense-in-depth for the command, which refuses a push while
+/// potential)`; the review half is `unreviewed_in_scope`. Defense-in-depth for the command, which refuses a push while
 /// either is non-zero. `company` scopes it to one company's books (a mirror
 /// belongs to the cross-posted company); `None` = every company.
 pub fn push_blockers(
@@ -3315,7 +3357,13 @@ pub fn entries_to_push(
     let raws = stmt
         .query_map(params![cut, company.unwrap_or("")], read_raw_entry)?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    raws.into_iter().map(|raw| hydrate_entry(conn, raw)).collect()
+    // Only fully reviewed entries push (defense-in-depth for the gate).
+    let ids: Vec<i64> = raws.iter().map(|r| r.base.id).collect();
+    let pending = crate::db::daybook::unreviewed(conn, &ids)?;
+    raws.into_iter()
+        .filter(|r| !pending.contains(&r.base.id))
+        .map(|raw| hydrate_entry(conn, raw))
+        .collect()
 }
 
 /// Acknowledge a created voucher: stamp the entry so it is read-only and never
@@ -3350,12 +3398,12 @@ fn now() -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::models::{ConfirmRow, StatementBalances};
     use chrono::NaiveDate;
 
-    fn row(amount: i64, particulars: &str, dedupe: &str) -> ConfirmRow {
+    pub(crate) fn row(amount: i64, particulars: &str, dedupe: &str) -> ConfirmRow {
         ConfirmRow {
             txn_date: NaiveDate::from_ymd_opt(2026, 5, 1).unwrap(),
             particulars: particulars.into(),
@@ -3394,7 +3442,7 @@ mod tests {
         bank_args("bank-guid-1", "HDFC Bank A/c", "hash-1", rows)
     }
 
-    fn bank_args(guid: &str, name: &str, hash: &str, rows: Vec<ConfirmRow>) -> ConfirmImportArgs {
+    pub(crate) fn bank_args(guid: &str, name: &str, hash: &str, rows: Vec<ConfirmRow>) -> ConfirmImportArgs {
         ConfirmImportArgs {
             company: "Demo Co".into(),
             bank_ledger_guid: guid.into(),
@@ -3580,6 +3628,15 @@ mod tests {
         // Classify both open sides -> they become valid and ready to push.
         set_counterpart(&conn, id_of(&conn, "SALARY"), "exp-1", "Salary Income").unwrap();
         set_counterpart(&conn, id_of(&conn, "RENT"), "exp-2", "Rent").unwrap();
+
+        // Complete but not reviewed on Classify Bank -> still held back.
+        let s = push_summary(&conn, None).unwrap();
+        assert_eq!((s.accounts[0].ready, s.accounts[0].to_review, s.total_to_review), (0, 2, 2));
+        assert!(!s.ready_to_push);
+        assert_eq!(unreviewed_in_scope(&conn, None).unwrap().len(), 2);
+        assert!(entries_to_push(&conn, None, None).unwrap().is_empty());
+        crate::db::daybook::review_all(&conn, id_of(&conn, "SALARY")).unwrap();
+        crate::db::daybook::review_all(&conn, id_of(&conn, "RENT")).unwrap();
 
         let s = push_summary(&conn, None).unwrap();
         let a = &s.accounts[0];
@@ -4097,7 +4154,7 @@ mod tests {
         assert_eq!(det.kind, "contra");
     }
 
-    fn id_of(conn: &Connection, narration: &str) -> i64 {
+    pub(crate) fn id_of(conn: &Connection, narration: &str) -> i64 {
         conn.query_row(
             "SELECT id FROM ledger_entries WHERE json_extract(metadata,'$.statementNarration') = ?1 AND is_mirror = 0",
             [narration],
@@ -4461,13 +4518,22 @@ mod tests {
         let summary = push_summary(&conn, None).unwrap();
         assert!(!summary.ready_to_push);
         assert!(summary.warnings.iter().any(|w| w.contains("cross-posting mirror")));
-        // The gate is per company: the mirror blocks Company B only, so the
-        // paying company A can still push its side.
+        // Completeness is per company: the mirror's missing head is Company
+        // B's incomplete entry, not A's.
         assert_eq!(push_blockers(&conn, None, Some("Company B")).unwrap(), (1, 0));
         let a_co = summary.companies.iter().find(|c| c.company != "Company B").unwrap();
         assert_eq!(push_blockers(&conn, None, Some(&a_co.company)).unwrap(), (0, 0));
-        assert!(a_co.ready_to_push);
-        assert!(!summary.companies.iter().find(|c| c.company == "Company B").unwrap().ready_to_push);
+        // But the head is a row of the *source's* review on Classify Bank, so
+        // the paying side waits too until the head is set and reviewed.
+        crate::db::daybook::review_all(&conn, a).unwrap();
+        let summary = push_summary(&conn, None).unwrap();
+        let a_co = summary.companies.iter().find(|c| c.company != "Company B").unwrap();
+        assert!(!a_co.ready_to_push);
+        assert_eq!(a_co.to_review, 1);
+        set_counterpart(&conn, mid, "exp-b", "Office Expenses").unwrap();
+        crate::db::daybook::review_all(&conn, a).unwrap();
+        let summary = push_summary(&conn, None).unwrap();
+        assert!(summary.companies.iter().all(|c| c.ready_to_push), "{:?}", summary.companies);
     }
 
     #[test]

@@ -100,6 +100,15 @@ pub async fn push_vouchers(
                  entr(y/ies) up to {cutoff} must be completed first"
             )));
         }
+        let to_review = store::unreviewed_in_scope(conn, Some(cutoff))?
+            .into_iter()
+            .filter(|u| company.map_or(true, |c| c == u.1))
+            .count();
+        if to_review > 0 {
+            return Err(Error::InvalidInput(format!(
+                "cannot push: {to_review} entr(y/ies) up to {cutoff} are still to review on Classify Bank"
+            )));
+        }
 
         let entries = store::entries_to_push(conn, Some(cutoff), company)?;
         let mut pending = Vec::with_capacity(entries.len());

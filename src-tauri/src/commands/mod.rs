@@ -4,6 +4,7 @@
 //! modules, map to `crate::error::Error`. Business logic does not live here.
 
 pub mod auth;
+pub mod bank_classify;
 pub mod corporate_actions;
 pub mod expense;
 pub mod group_roles;

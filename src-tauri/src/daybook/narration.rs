@@ -153,12 +153,10 @@ pub fn parse(particulars: &str) -> Parsed {
             })
             .collect();
         let letters: usize = words.iter().map(|w| w.chars().filter(|c| c.is_alphabetic()).count()).sum();
-        if letters >= 3 {
-            if out.counterparty.is_none() {
-                let name = title_case(&words.join(" "));
-                used.extend(clean::keywords(&name));
-                out.counterparty = Some(name);
-            }
+        if letters >= 3 && out.counterparty.is_none() {
+            let name = title_case(&words.join(" "));
+            used.extend(clean::keywords(&name));
+            out.counterparty = Some(name);
         }
     }
     // Remarks: every other keyword.
@@ -252,6 +250,7 @@ pub fn template_id(t: &[NarrationSegment]) -> String {
 pub const STATEMENT_TEMPLATE: &str = "stmt";
 
 /// Human form of a template: literal text with `@field` placeholders.
+#[cfg(test)]
 pub fn template_text(t: &[NarrationSegment]) -> String {
     if t.is_empty() {
         return "(statement narration)".into();
@@ -367,7 +366,7 @@ fn find_word(hay: &str, needle: &str) -> Option<usize> {
         let i = from + off;
         let before = hay[..i].chars().next_back();
         let after = hay[i + needle.len()..].chars().next();
-        let boundary = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+        let boundary = |c: Option<char>| c.map_or(true, |c| !c.is_alphanumeric());
         if boundary(before) && boundary(after) {
             return Some(i);
         }
