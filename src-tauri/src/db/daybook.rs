@@ -114,7 +114,7 @@ fn account_kind(is_bank: bool, is_od: bool, link_group: Option<&str>) -> &'stati
 
 /// Every cached ledger: `guid → (company, name, account kind)` (for checking
 /// seed records against the app's own masters).
-pub fn known_ledgers(conn: &Connection) -> Result<std::collections::BTreeMap<String, (String, String, String)>> {
+pub fn known_ledgers(conn: &Connection) -> Result<crate::daybook::seed::KnownLedgers> {
     let mut stmt = conn.prepare("SELECT guid, company, name, is_bank, is_od, link_group FROM tally_ledgers")?;
     let rows = stmt.query_map([], |r| {
         let lg: Option<String> = r.get(5)?;

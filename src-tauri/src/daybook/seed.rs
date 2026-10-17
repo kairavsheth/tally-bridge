@@ -88,8 +88,11 @@ pub fn parse(text: &str) -> Result<SeedFile, String> {
 /// Masters a record may refer to: `guid → (company, name)` for ledgers, and
 /// company names. The caller builds it from the app's own cache (never from
 /// the file — the file's lists only label what it refers to).
+/// `guid → (company, name, account kind)`.
+pub type KnownLedgers = BTreeMap<String, (String, String, String)>;
+
 pub struct Known<'a> {
-    pub ledgers: &'a BTreeMap<String, (String, String, String)>,
+    pub ledgers: &'a KnownLedgers,
     pub companies: &'a BTreeMap<String, String>,
 }
 
@@ -171,7 +174,7 @@ pub fn examples(r: &SeedRecord, known: &Known) -> Result<Vec<SeedExample>, Strin
 mod tests {
     use super::*;
 
-    fn known() -> (BTreeMap<String, (String, String, String)>, BTreeMap<String, String>) {
+    fn known() -> (KnownLedgers, BTreeMap<String, String>) {
         let mut l = BTreeMap::new();
         for (g, c, n, k) in [
             ("bank-a", "A", "A Bank", "bank"),
