@@ -125,6 +125,12 @@ pub async fn import_expense_report(
     // Build match inputs; only rows that are valid (date + amount) and bound to
     // a ledger can match, so invalid/unbound rows never consume a candidate.
     let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+    // The report's sign is only meaningful when it spells the direction out (a
+    // debit/credit split, a Dr/Cr indicator, a Cr marker); an unsigned amount
+    // column is read as an outflow by convention, which says nothing.
+    let directed = (cols.debit.is_some() && cols.credit.is_some())
+        || cols.drcr.is_some()
+        || parsed.iter().any(|r| r.amount.is_some_and(|a| a > 0));
     let inputs: Vec<matching::RowInput> = parsed
         .iter()
         .map(|r| {
@@ -134,6 +140,7 @@ pub async fn import_expense_report(
                 ledger_guid: if valid { guid } else { None },
                 date: r.txn_date.unwrap_or(epoch),
                 amount_abs: r.amount.map(i64::abs).unwrap_or(0),
+                deposit: if directed { r.amount.map(|a| a > 0) } else { None },
                 particulars: r.particulars.clone(),
             }
         })

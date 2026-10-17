@@ -11,6 +11,7 @@ that a careful user may catch · **S3** friction, or a rare edge case.
 ## S1 — silent integrity risks
 
 ### 1. Expected opening double-counts pushed entries [Verified]
+- **Status (2026-10-17):** **Fixed** — `net_pending` excludes pushed entries (regression test).
 - **Where:** `src-tauri/src/db/store.rs:73` (`net_pending`), used by
   `commands/import.rs:343-348`.
 - **What:** `net_pending` sums every active entry for the bank ledger. It
@@ -24,6 +25,7 @@ that a careful user may catch · **S3** friction, or a rare edge case.
   test that covers push then import.
 
 ### 2. Pushed vouchers carry blank narration [Verified]
+- **Status (2026-10-17):** **Fixed** — `vouchers::push_narration`: the user's narration, else the preserved statement narration (mirrors carry their source's). Reference in `BANKALLOCATIONS` not done (`04` §3).
 - **Where:** `db/store.rs:927` stores `narration = ""`.
   `vouchers/mod.rs:57` and `tally/xml.rs:764` push it unchanged.
 - **Scenario:** In Tally, every unedited voucher has an empty narration and no
@@ -36,6 +38,7 @@ that a careful user may catch · **S3** friction, or a rare edge case.
   the reference in `BANKALLOCATIONS` (`04` §3).
 
 ### 3. Backend doesn't lock pushed bank entries [Verified]
+- **Status (2026-10-17):** **Fixed** — `ensure_not_pushed` in every `store.rs` mutator (entry + partner); bulk actions skip pushed rows; expense enrichment only records `metadata.expense` on pushed entries; pushed entries are never transfer-matching candidates (import auto-merge could supersede a pushed voucher). No "Amend in Tally" flow yet.
 - **Where:** `set_counterpart` (`store.rs:1849`), `clear_counterpart`
   (`:1862`), `set_narration` (`:1893`), `soft_delete` (`:1906`),
   `apply_expense_enrichment` (`:2801`), and the convert/merge/unmerge
@@ -50,6 +53,7 @@ that a careful user may catch · **S3** friction, or a rare edge case.
   (ALTER) and logs it.
 
 ### 4. No read-back or reconciliation from Tally [Verified]
+- **Status (2026-10-17):** **Open** — needs a voucher export verified against a live Tally (Tally exports its own REMOTEID, not ours, so read-back must key on MASTERID). Partly mitigated: the next statement import's as-of opening check (#11) now surfaces a pushed bank voucher deleted/edited in Tally.
 - **Where:** No command exports vouchers from Tally. `tally_voucher_id` holds
   our own REMOTEID (`commands/vouchers.rs:108`), not Tally's MASTERID/GUID.
 - **Scenario:** Someone deletes or edits a pushed voucher in Tally, or the
@@ -60,6 +64,7 @@ that a careful user may catch · **S3** friction, or a rare edge case.
   panel on the Push screen. Store Tally's returned `LASTVCHID`/MASTERID.
 
 ### 5. Trade FIFO ignores the sell date against Tally lots [Verified]
+- **Status (2026-10-17):** **Resolved by the 2026-10-17 trade-push rework** — snapshot as of the earliest pending date + full replay of every group from there, with re-booking.
 - **Where:** `commands/trade_vouchers.rs:92,136` fetch holdings as of
   **today**. `trades/holdings.rs:309-324` seeds every Tally lot into the pool
   without checking `acquired <= sell_date`.
@@ -76,6 +81,7 @@ that a careful user may catch · **S3** friction, or a rare edge case.
   earlier CG vouchers may need re-computation").
 
 ### 6. Push treats non-error responses as success [Likely]
+- **Status (2026-10-17):** **Fixed** — `parse_voucher_response` requires `CREATED + ALTERED ≥ 1`, no `EXCEPTIONS`, and recognisable counters.
 - **Where:** `tally/xml.rs:616-652` only checks `<ERRORS>` and `<LINEERROR>`.
 - **Scenario:** Tally answers with `CREATED 0 / ALTERED 0 / EXCEPTIONS 1` or
   `IGNORED 1`. Another HTTP service on :9000 returns a plain body. In both
@@ -84,6 +90,7 @@ that a careful user may catch · **S3** friction, or a rare edge case.
   voucher import. Treat a response with no recognised counters as failure.
 
 ### 7. Reference-keyed dedupe ignores amount, date and direction [Verified]
+- **Status (2026-10-17):** **Fixed** — reference keys include the signed amount (`{bank}|R|{ref}|{amount}`). Existing stored keys keep the old shape (pre-release test data).
 - **Where:** `ingest/dedupe.rs:29-35`. With a usable reference the key is
   `{bank}|R|{reference}` only. Six characters counts as "usable", so cheque
   numbers qualify.
@@ -96,6 +103,7 @@ that a careful user may catch · **S3** friction, or a rare edge case.
   Treat same-reference/different-amount as "related", not "duplicate".
 
 ### 8. A wrong-ledger import can't be undone [Verified]
+- **Status (2026-10-17):** **Fixed** — Day Book ⋮ → *Void whole statement…* (`void_statement`, migration `0002`).
 - **Where:** `statements.file_hash UNIQUE` plus `find_statement_by_hash`
   (`store.rs:23`), which ignores whether the statement's entries were deleted.
   No `delete_statement` command exists (see the IPC list in `src/lib/ipc.ts`).
@@ -108,6 +116,7 @@ that a careful user may catch · **S3** friction, or a rare edge case.
   statements from the hash check and coverage. Refuse if any entry is pushed.
 
 ### 9. Incomplete cross-posting mirrors are neither blocked nor pushed [Verified]
+- **Status (2026-10-17):** **Fixed** — incomplete mirrors count as blockers (in the cross-posted company) and are warned in the summary.
 - **Where:** `push_blockers` filters `e.is_mirror = 0` (`store.rs:3089`).
   `entries_to_push` requires `status = 'valid'` (`store.rs:3111`). The push
   summary only counts **valid** mirrors (`store.rs:3016-3023`).
@@ -121,11 +130,13 @@ that a careful user may catch · **S3** friction, or a rare edge case.
 ## S2 — wrong results a careful user may catch
 
 ### 10. Push gate is global across companies [Verified]
+- **Status (2026-10-17):** **Fixed** — per-company readiness + push (`push_vouchers(cutoff, company)`).
 `push_blockers` (`store.rs:3082`) and `push_vouchers` have no company scope.
 One unresolved transfer anywhere blocks every company's push.
 **Fix:** A per-company gate and push (the trade push already does this).
 
 ### 11. Opening check uses Tally's current closing, not as-of-date [Verified/Design]
+- **Status (2026-10-17):** **Fixed** (as-of request verified live on the Dummy company 2026-10-17, balance-sheet ledgers) — expected opening anchored on Tally's balance as of the day before the statement's first date + pending entries before it + leading duplicate rows; falls back to the current balance with a warning.
 `ledgers_request` (`tally/xml.rs:60`) fetches `CLOSINGBALANCE` without
 `SVTODATE`. The cached value is up to 24h stale. Importing a gap-filling
 earlier statement, or any Tally voucher dated after the statement, gives a
@@ -134,6 +145,7 @@ false severe mismatch.
 time (a small live call), and exclude pushed entries dated after that.
 
 ### 12. Coverage gaps come from transaction dates [Verified]
+- **Status (2026-10-17):** **Fixed** — `csv_import::period` parses the declared period; editable on the preview; saved as coverage (widened to the kept rows).
 `save_import` sets `from_date`/`to_date` from the min/max **kept** row
 (`store.rs:794-795`). Coverage (`store.rs:3041`) flags any >1-day hole. A
 statement for 1–30 Apr whose first transaction is on the 3rd shows a gap.
@@ -142,6 +154,7 @@ from … to …"), fall back to transaction dates, and let the user edit the
 period on preview.
 
 ### 13. Split/demerger ignores lots bought in the same push [Verified/Design]
+- **Status (2026-10-17):** **Resolved by the rework** — corporate actions consume every lot the replay holds, earlier pushed or pending buys included.
 `take_opening_lots` (`holdings.rs:587`) only takes `from_tally` lots, by
 design, to match the renderer. Economically, shares bought **before the
 record date** and pushed in the same batch must also be split or demerged.
@@ -152,6 +165,7 @@ the same item and godown exists ("push the buy first, then the CA"), or
 include those lots in both renderer and pool.
 
 ### 14. Expense matching: exact date, no direction [Verified]
+- **Status (2026-10-17):** **Fixed** — ±3-day window (nearest wins), direction when the report spells it out, already-enriched entries excluded.
 `expense/matching.rs:63-79` buckets by `(account, date, amount_abs)`. Card
 posting lag makes rows "unmatched", and refunds can match debits.
 **Fix:** A ±N-day window (default 3, nearest date wins) plus the expected
@@ -159,6 +173,7 @@ direction (expense = withdrawal). Also exclude entries already enriched by
 another report.
 
 ### 15. Ledger names are pushed from a stored snapshot [Verified]
+- **Status (2026-10-17):** **Resolved earlier** — every write re-fetches names live by GUID (`live_masters`).
 `render_tally_message` uses `debit_ledger_name`/`credit_ledger_name` stored at
 classification time (`vouchers/mod.rs:42-43`). A ledger renamed in Tally
 since then makes the push fail ("ledger does not exist"). The same applies to
@@ -167,6 +182,7 @@ trade groups.
 first), and block with a clear message if the GUID has vanished.
 
 ### 16. Group classification reads only the immediate parent [Verified]
+- **Status (2026-10-17):** **Resolved earlier** — configurable group roles with ancestor lineage (`group_roles`).
 `is_bank_group`/`is_cash_group`/`is_od_group` (`tally/xml.rs:517-542`) look
 at `PARENT` only. Ledgers under user sub-groups aren't recognised. Substring
 matching also misfires: any parent containing "bank" (e.g. a custom "Bank
@@ -176,6 +192,7 @@ ledger's **primary group chain**, and classify by Tally's reserved primary
 groups (Bank Accounts, Bank OD A/c, Cash-in-Hand).
 
 ### 17. Timeout retry and auto-launch [Verified]
+- **Status (2026-10-17):** **Fixed** — retry/launch only on a failed connection to a local endpoint with an installed TallyPrime/ERP 9 found; timeouts are reported, never re-sent. Exe path is detected, not a setting.
 `post_xml` (`tally/client.rs:76-85`) treats a **timeout** as "unreachable",
 spawns Tally and **re-sends the voucher**. A slow Tally that did create the
 voucher gets a second create. REMOTEID should make it an alter, but that's
@@ -186,6 +203,7 @@ writes on timeout; re-query by REMOTEID instead. Make the exe path a setting,
 with TallyPrime detection.
 
 ### 18. `SVCURRENTCOMPANY` must be loaded [Likely]
+- **Status (2026-10-17):** **Resolved earlier** — every write resolves the company live and refuses one that isn't open in Tally.
 If the target company isn't open in Tally, behaviour varies by version: an
 error, or an import into the *active* company. The push doesn't verify the
 company is loaded before posting.

@@ -99,7 +99,13 @@ CREATE TABLE statements (
     credit_count INTEGER,
     overridden INTEGER NOT NULL DEFAULT 0, -- imported despite a severe balance mismatch
     override_comment TEXT,
-    raw_headers TEXT                     -- JSON array of the parsed column headers
+    raw_headers TEXT,                    -- JSON array of the parsed column headers
+    -- Voided (the undo for a wrong-account / wrong-file import): the row is
+    -- kept for audit, its entries soft-deleted, its file hash released
+    -- (renamed {hash}~voided~{id}) and it drops out of coverage.
+    voided INTEGER NOT NULL DEFAULT 0,
+    voided_comment TEXT,
+    voided_at TEXT
 );
 
 CREATE TABLE ledger_entries (

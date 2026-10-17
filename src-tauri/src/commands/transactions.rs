@@ -93,6 +93,18 @@ pub async fn delete_entry(
     with_db(&state, |conn| store::soft_delete(conn, entry_id, &comment))
 }
 
+/// Void an imported statement (wrong account / wrong file): soft-deletes all
+/// its entries with the reason and releases the file for re-import. Returns
+/// how many entries were voided.
+#[tauri::command]
+pub async fn void_statement(
+    state: State<'_, AppState>,
+    statement_id: i64,
+    comment: String,
+) -> Result<usize> {
+    with_db(&state, |conn| store::void_statement(conn, statement_id, &comment))
+}
+
 /// Suggest the matching contra counterpart for an entry, if any (same date
 /// and amount in another of our accounts, opposite side).
 #[tauri::command]

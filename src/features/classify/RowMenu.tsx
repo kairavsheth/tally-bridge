@@ -12,12 +12,14 @@ export function RowMenu({
   onConvert,
   onDelete,
   onRestore,
+  onVoidStatement,
 }: {
   entry: LedgerEntryRow;
   disabled?: boolean;
   onConvert: (mode: ConversionMode) => void;
   onDelete: () => void;
   onRestore: () => void;
+  onVoidStatement: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -68,6 +70,11 @@ export function RowMenu({
     // fundTransfer / crossPosting — the linked pair is edited inline in the row.
     items.push({ label: "Convert to regular", run: () => onConvert("regular") });
     items.push({ label: "Delete…", run: onDelete, danger: true });
+  }
+  // Undo a whole import (e.g. saved against the wrong account). A generated
+  // cross-posting mirror has no statement of its own.
+  if (!entry.isMirror) {
+    items.push({ label: "Void whole statement…", run: onVoidStatement, danger: true });
   }
 
   return (

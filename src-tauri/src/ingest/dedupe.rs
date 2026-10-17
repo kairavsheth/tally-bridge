@@ -1,7 +1,10 @@
 //! Idempotency keys for transactions.
 //!
-//! A transaction's identity within an account is its unique reference number
-//! when the statement carries a usable one; otherwise it is the tuple
+//! A transaction's identity within an account is its reference number plus its
+//! signed amount (so the direction too) when the statement carries a usable
+//! reference — a charge, GST-on-charge or reversal line often repeats the
+//! parent's UTR with a different amount or direction and is *not* a duplicate;
+//! otherwise it is the tuple
 //! (date, particulars, amount) plus an occurrence index `n` distinguishing
 //! the n-th identical such tuple in the file. Keys are scoped by the bank
 //! ledger GUID so the same identity in two different accounts never collides,
@@ -29,7 +32,7 @@ pub fn compute(bank_guid: &str, txns: &[ParsedTransaction]) -> Vec<Key> {
         match t.reference.as_deref().and_then(usable_reference) {
             Some(reference) => {
                 keys.push(Key {
-                    dedupe_key: format!("{bank_guid}|R|{reference}"),
+                    dedupe_key: format!("{bank_guid}|R|{reference}|{}", t.amount),
                     occurrence_index: 0,
                     reference: Some(reference),
                 });
@@ -110,8 +113,22 @@ mod tests {
     fn reference_based_key_is_stable_and_ignores_occurrence() {
         let txns = vec![txn("2026-05-01", "X", -100, Some("UTR12345678"))];
         let k = compute("g1", &txns);
-        assert_eq!(k[0].dedupe_key, "g1|R|UTR12345678");
+        assert_eq!(k[0].dedupe_key, "g1|R|UTR12345678|-100");
         assert_eq!(k[0].occurrence_index, 0);
+    }
+
+    #[test]
+    fn same_reference_with_other_amount_or_direction_is_distinct() {
+        let txns = vec![
+            txn("2026-05-01", "IMPS P2A ACME", -500_000, Some("UTR12345678")),
+            txn("2026-05-01", "IMPS CHARGES", -500, Some("UTR12345678")),
+            txn("2026-05-03", "IMPS REVERSAL", 500_000, Some("UTR12345678")),
+        ];
+        let k = compute("g1", &txns);
+        assert_ne!(k[0].dedupe_key, k[1].dedupe_key);
+        assert_ne!(k[0].dedupe_key, k[2].dedupe_key);
+        // The same transaction in an overlapping export still collides.
+        assert_eq!(compute("g1", &txns[..1])[0].dedupe_key, k[0].dedupe_key);
     }
 
     #[test]

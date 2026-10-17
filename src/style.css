@@ -2962,6 +2962,18 @@ button.txn-ref {
   opacity: 0.4;
   cursor: default;
 }
+.bal-period input {
+  font: inherit;
+  font-size: 12px;
+  padding: 0 2px;
+}
+.push-btn-sm {
+  padding: 4px 12px;
+  font-size: 13px;
+}
+.push-companies {
+  margin-bottom: 12px;
+}
 .push-hint {
   color: #5a6577;
   font-size: 13px;

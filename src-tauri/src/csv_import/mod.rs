@@ -25,6 +25,7 @@ pub mod columns;
 pub mod delimiter;
 pub mod entity;
 pub mod fixed_width;
+pub mod period;
 pub mod table;
 
 use crate::error::{Error, Result};
@@ -180,6 +181,7 @@ pub fn parse(content: &str) -> Result<ParsedStatement> {
 
     // Extract the entity from the raw metadata lines (see `extract_table`).
     let entity = entity::extract(&meta_lines);
+    let period = period::extract(&meta_lines);
     if entity.is_none() {
         warnings.push(
             "could not find an account/card/folio number in the statement metadata".into(),
@@ -234,6 +236,8 @@ pub fn parse(content: &str) -> Result<ParsedStatement> {
 
     Ok(ParsedStatement {
         entity,
+        period_from: period.map(|p| p.0),
+        period_to: period.map(|p| p.1),
         delimiter,
         headers,
         transactions,

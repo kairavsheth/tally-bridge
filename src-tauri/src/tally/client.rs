@@ -5,14 +5,23 @@ use std::time::{Duration, Instant};
 use crate::error::{Error, Result};
 use crate::models::{TallyCompany, TallyLedger, TallyMasterRef};
 
-/// True when the error means nothing answered the endpoint (connection
-/// refused / DNS / connect timeout) — i.e. Tally isn't running — as opposed
-/// to Tally being up but rejecting the request.
+/// True when the connection itself failed (refused / DNS / connect timeout) —
+/// Tally isn't running and the request **never left**, so re-sending it is
+/// safe. A timeout *after* the request was sent is not this: a slow Tally may
+/// have imported the voucher, so it must never be re-sent blindly.
 fn is_unreachable(err: &Error) -> bool {
     match err {
-        Error::Http(e) => e.is_connect() || e.is_timeout(),
+        Error::Http(e) => e.is_connect(),
         _ => false,
     }
+}
+
+/// Whether an endpoint points at this machine — the only case where launching
+/// the local Tally can bring it up.
+fn is_local_endpoint(endpoint: &str) -> bool {
+    let host = endpoint.trim_start_matches("http://").trim_start_matches("https://");
+    let host = host.split([':', '/']).next().unwrap_or("");
+    matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1")
 }
 
 pub struct TallyClient {
@@ -60,8 +69,14 @@ impl TallyClient {
         format!("http://{host}:{port}")
     }
 
-    /// Installed Tally executable to launch when the API is unreachable.
-    const TALLY_EXE: &'static str = r"C:\Program Files\Tally\Tally.ERP9\tally.exe";
+    /// Where an installed Tally executable is looked for (TallyPrime first,
+    /// then ERP 9) when the API is unreachable on a local endpoint.
+    const TALLY_EXES: &'static [&'static str] = &[
+        r"C:\Program Files\TallyPrime\tally.exe",
+        r"C:\Program Files (x86)\TallyPrime\tally.exe",
+        r"C:\Program Files\Tally\Tally.ERP9\tally.exe",
+        r"C:\Tally.ERP9\tally.exe",
+    ];
 
     /// How long to wait for Tally to come up after launching it.
     const LAUNCH_WAIT: Duration = Duration::from_secs(5);
@@ -87,15 +102,22 @@ impl TallyClient {
 
     /// POST a raw XML envelope to Tally and return the response body.
     ///
-    /// If the API is unreachable (Tally not running), launch the installed
-    /// Tally executable, wait for it to come up, and retry the request once.
+    /// If nothing answers a **local** endpoint (Tally not running — the
+    /// request never left), launch the installed Tally, wait for it to come
+    /// up, and retry the request once. A timeout after sending is reported,
+    /// never retried: a write may have landed, and a re-push is the safe
+    /// recovery (stable REMOTEIDs make it an ALTER, not a duplicate).
     pub async fn post_xml(&self, body: String) -> Result<String> {
         match self.send_xml(&body).await {
-            Err(e) if is_unreachable(&e) => {
-                Self::launch_tally();
+            Err(e) if is_unreachable(&e) && is_local_endpoint(&self.endpoint()) && Self::launch_tally() => {
                 tokio::time::sleep(Self::LAUNCH_WAIT).await;
                 self.send_xml(&body).await
             }
+            Err(Error::Http(e)) if e.is_timeout() => Err(Error::Tally(
+                "Tally didn't answer in time. A write may still have gone through — check Tally, or \
+                 simply push again (re-pushing alters the same voucher, it never duplicates)."
+                    .into(),
+            )),
             other => other,
         }
     }
@@ -116,11 +138,13 @@ impl TallyClient {
         Ok(resp.text().await?)
     }
 
-    /// Spawn the installed Tally executable. Best-effort: failures (already
-    /// running, missing install, non-Windows host) are ignored — the retry
-    /// will surface a real error if Tally still isn't answering.
-    fn launch_tally() {
-        let _ = std::process::Command::new(Self::TALLY_EXE).spawn();
+    /// Spawn the installed Tally executable, if one is found. Returns whether
+    /// it was launched (no install found = nothing to wait for or retry).
+    fn launch_tally() -> bool {
+        let Some(exe) = Self::TALLY_EXES.iter().find(|p| std::path::Path::new(p).exists()) else {
+            return false;
+        };
+        std::process::Command::new(exe).spawn().is_ok()
     }
 
     /// True if something Tally-shaped answers on the configured endpoint.
@@ -240,6 +264,22 @@ impl TallyClient {
     pub async fn fetch_ledgers(&self, company_guid: &str) -> Result<Vec<TallyLedger>> {
         let company = self.company_name_for_read(company_guid).await?;
         self.fetch_ledgers_named(&company).await
+    }
+
+    /// One ledger's closing balance at the close of `as_of` (Tally's sign:
+    /// negative = debit). `None` when Tally has no such ledger / balance.
+    pub async fn ledger_closing_as_of(
+        &self,
+        company_guid: &str,
+        ledger_guid: &str,
+        as_of: chrono::NaiveDate,
+    ) -> Result<Option<i64>> {
+        let company = self.company_name_for_read(company_guid).await?;
+        let response = self.post_xml(super::xml::ledgers_request_as_of(&company, as_of)).await?;
+        Ok(super::xml::parse_ledgers(&response)?
+            .into_iter()
+            .find(|l| l.guid == ledger_guid)
+            .and_then(|l| l.closing_balance))
     }
 
     /// Stock items of a company (trade import: per-trade stock item picker).
@@ -435,6 +475,58 @@ impl LiveMasters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Live check of `ledger_closing_as_of` against a running Tally, when
+    /// TALLY_LIVE_TRUTH names a JSON of hand-computed balances (opening + every
+    /// voucher line dated on/before the day, per ledger) and TALLY_LIVE_COMPANY
+    /// the company GUID. Every calendar day across the ledger's activity (and a
+    /// few either side) must match to the paisa. Balance-sheet ledgers only
+    /// (`TALLY_LIVE_LEDGER`, default a Bank-OD card ledger of the Dummy company):
+    /// an income/expense ledger reports just the day's movement.
+    #[tokio::test]
+    async fn live_ledger_closing_as_of() {
+        let (Ok(truth), Ok(company)) = (std::env::var("TALLY_LIVE_TRUTH"), std::env::var("TALLY_LIVE_COMPANY")) else {
+            return;
+        };
+        let ledger = std::env::var("TALLY_LIVE_LEDGER").unwrap_or_else(|_| "CC - Rupay Card (4250)".into());
+        let truth: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(truth).unwrap()).unwrap();
+        let t = &truth[&ledger];
+        let guid = t["guid"].as_str().unwrap();
+        let paise = |s: &str| crate::tally::xml::parse_amount(s).unwrap();
+        let opening = paise(t["opening"].as_str().unwrap());
+        let by_day: Vec<(chrono::NaiveDate, i64)> = t["by_day"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(d, v)| (chrono::NaiveDate::parse_from_str(d, "%Y%m%d").unwrap(), paise(v.as_str().unwrap())))
+            .collect();
+        let first = by_day.iter().map(|x| x.0).min().unwrap();
+        let last = by_day.iter().map(|x| x.0).max().unwrap();
+        let client = TallyClient::new(TallyClient::DEFAULT_ENDPOINT);
+        let (mut day, end) = (first - chrono::Duration::days(3), last + chrono::Duration::days(5));
+        let (mut checked, mut bad) = (0, Vec::new());
+        while day <= end {
+            // Expected = balance after the latest activity day on/before `day`.
+            let expected = by_day.iter().filter(|x| x.0 <= day).max_by_key(|x| x.0).map_or(opening, |x| x.1);
+            let got = client.ledger_closing_as_of(&company, guid, day).await.unwrap();
+            checked += 1;
+            if got != Some(expected) {
+                bad.push(format!("{day}: Tally {got:?}, expected {expected}"));
+            }
+            day = day.succ_opt().unwrap();
+        }
+        println!("{ledger}: checked {checked} days ({first} .. {last} ± margin), {} mismatches", bad.len());
+        assert!(bad.is_empty(), "{}", bad.join("
+"));
+    }
+
+    #[test]
+    fn only_local_endpoints_auto_launch() {
+        assert!(is_local_endpoint("http://localhost:9000"));
+        assert!(is_local_endpoint("http://127.0.0.1:9000"));
+        assert!(!is_local_endpoint("http://192.168.1.20:9000"));
+        assert!(!is_local_endpoint("http://tally-server:9000"));
+    }
 
     #[test]
     fn build_endpoint_applies_defaults_and_strips_scheme() {

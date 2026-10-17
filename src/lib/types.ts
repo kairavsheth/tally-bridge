@@ -175,6 +175,9 @@ export interface ImportPreview {
   bankLedgerGuid: string;
   bankLedgerName: string;
   entity: string | null;
+  /** Statement period declared in the file, if found (editable on the preview). */
+  periodFrom: string | null;
+  periodTo: string | null;
   delimiter: string;
   headers: string[];
   balances: StatementBalances;
@@ -217,6 +220,9 @@ export interface ConfirmImportArgs {
   overrideComment: string | null;
   /** Parsed statement column headers, persisted for the expanded row / @mentions. */
   headers: string[];
+  /** Statement period (saved as coverage, widened to the kept rows). */
+  periodFrom: string | null;
+  periodTo: string | null;
   rows: ConfirmRow[];
 }
 
@@ -823,8 +829,20 @@ export interface PushSummary {
   totalPotential: number;
   /** Ready cross-posting mirror entries that push as Journal vouchers. */
   crossPostingJournals: number;
+  /** Readiness per company — each company's books push on their own. */
+  companies: PushCompanyStatus[];
   readyToPush: boolean;
   warnings: string[];
+}
+
+/** One company's push readiness up to the cutoff (mirrors included). */
+export interface PushCompanyStatus {
+  /** Company GUID. */
+  company: string;
+  toPush: number;
+  incomplete: number;
+  potential: number;
+  readyToPush: boolean;
 }
 
 // --- Push Trades to Tally --------------------------------------------------

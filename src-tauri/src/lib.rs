@@ -63,6 +63,7 @@ pub fn run() {
             commands::transactions::set_entry_counterpart,
             commands::transactions::set_entry_narration,
             commands::transactions::delete_entry,
+            commands::transactions::void_statement,
             commands::transactions::suggest_contra_partner,
             commands::transactions::merge_contra,
             commands::transactions::unmerge_contra,

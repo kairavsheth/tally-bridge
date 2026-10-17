@@ -59,6 +59,34 @@ pub fn companies_request() -> String {
 /// number, opening/closing balances) plus the LINKEDCOMPANY/LINKEDLEDGER
 /// UDFs used for intercompany account linking.
 pub fn ledgers_request(company: &str) -> String {
+    ledgers_request_for(company, None)
+}
+
+/// [`ledgers_request`] for the one-day period `as_of`: a **balance-sheet**
+/// ledger's (bank / OD / cash) `CLOSINGBALANCE` is then its balance at the
+/// close of that day — every voucher dated on/before it, carried across
+/// financial years (the statement-import opening check anchors on the day
+/// before a statement's first transaction). **Verified against a live Tally
+/// (ERP 9, Dummy company) on 2026-10-17**: a Bank-OD ledger matched opening +
+/// voucher lines to the paisa on all 89 days probed (before, during and after
+/// its activity, into the next FY; a date before the books begin gives
+/// `0.00`). An **income/expense** ledger's `CLOSINGBALANCE` over this period is
+/// only that day's movement — never use this for P&L ledgers. Not checked: a
+/// ledger with a non-zero opening balance asked about a date before the books
+/// begin.
+pub fn ledgers_request_as_of(company: &str, as_of: chrono::NaiveDate) -> String {
+    ledgers_request_for(company, Some(as_of))
+}
+
+fn ledgers_request_for(company: &str, as_of: Option<chrono::NaiveDate>) -> String {
+    let period = as_of
+        .map(|d| {
+            let d = d.format("%Y%m%d");
+            format!(
+                "\n        <SVFROMDATE TYPE=\"Date\">{d}</SVFROMDATE>\n        <SVTODATE TYPE=\"Date\">{d}</SVTODATE>"
+            )
+        })
+        .unwrap_or_default();
     format!(
         r#"<ENVELOPE>
   <HEADER>
@@ -71,7 +99,7 @@ pub fn ledgers_request(company: &str) -> String {
     <DESC>
       <STATICVARIABLES>
         <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-        <SVCURRENTCOMPANY>{company}</SVCURRENTCOMPANY>
+        <SVCURRENTCOMPANY>{company}</SVCURRENTCOMPANY>{period}
       </STATICVARIABLES>
       <TDL>
         <TDLMESSAGE>
@@ -852,7 +880,7 @@ pub fn parse_import_response(xml: &str) -> Result<()> {
 
 /// Tally amounts are decimal strings; a leading `-` is a debit balance.
 /// Returns signed integer paise.
-fn parse_amount(s: &str) -> Option<i64> {
+pub(crate) fn parse_amount(s: &str) -> Option<i64> {
     let t: String = s.chars().filter(|c| !c.is_whitespace() && *c != ',').collect();
     if t.is_empty() {
         return None;
@@ -973,10 +1001,82 @@ pub fn voucher_message(
     )
 }
 
-/// Parse a Tally voucher-import response — same shape as any `Import Data`
-/// reply (an `<ERRORS>` count and per-message `<LINEERROR>`).
+/// The counters of an `Import Data` reply (`<IMPORTRESULT>`).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ImportCounts {
+    created: i64,
+    altered: i64,
+    ignored: i64,
+    exceptions: i64,
+    /// Whether any counter tag was present at all.
+    recognised: bool,
+}
+
+fn import_counts(xml: &str) -> Result<ImportCounts> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut field: Option<String> = None;
+    let mut c = ImportCounts::default();
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Err(e) => return Err(Error::Tally(format!("malformed import response: {e}"))),
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(e)) => field = Some(local_name(e.name().as_ref())),
+            Ok(Event::Text(t)) => {
+                if let Some(f) = field.as_deref() {
+                    let n = t.unescape().unwrap_or_default().trim().parse::<i64>().unwrap_or(0);
+                    let known = match f {
+                        "CREATED" => Some(&mut c.created),
+                        "ALTERED" => Some(&mut c.altered),
+                        "IGNORED" => Some(&mut c.ignored),
+                        "EXCEPTIONS" => Some(&mut c.exceptions),
+                        "ERRORS" | "DELETED" | "COMBINED" | "CANCELLED" => None,
+                        _ => {
+                            buf.clear();
+                            continue;
+                        }
+                    };
+                    if let Some(slot) = known {
+                        *slot = n;
+                    }
+                    c.recognised = true;
+                }
+            }
+            Ok(Event::End(_)) => field = None,
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(c)
+}
+
+/// Parse a Tally voucher-import response (one voucher per envelope). Stricter
+/// than [`parse_import_response`]: besides `<ERRORS>` / `<LINEERROR>`, the
+/// voucher must actually have been **created or altered** with no exception —
+/// Tally can answer `CREATED 0 / ALTERED 0` with `IGNORED 1` or `EXCEPTIONS 1`
+/// and no error, and a reply without any import counters (another service on
+/// the port, an HTML error page) is not a success either. A false success would
+/// stamp the entry pushed while Tally has nothing.
 pub fn parse_voucher_response(xml: &str) -> Result<()> {
-    parse_import_response(xml)
+    parse_import_response(xml)?;
+    let c = import_counts(xml)?;
+    if !c.recognised {
+        return Err(Error::Tally("unrecognised response from Tally (no import result)".into()));
+    }
+    if c.exceptions > 0 {
+        return Err(Error::Tally(format!(
+            "Tally reported {} exception(s) importing the voucher",
+            c.exceptions
+        )));
+    }
+    if c.created + c.altered < 1 {
+        return Err(Error::Tally(format!(
+            "Tally did not create the voucher (created {}, altered {}, ignored {})",
+            c.created, c.altered, c.ignored
+        )));
+    }
+    Ok(())
 }
 
 /// Wrap voucher `<TALLYMESSAGE>` blocks in an import envelope.
@@ -1282,6 +1382,35 @@ mod tests {
         let date = chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
         let xml = voucher_message("R-1", "Payment", date, "", "A & B Ltd", "Cash", 100);
         assert!(xml.contains("A &amp; B Ltd"));
+    }
+
+    #[test]
+    fn ledgers_request_as_of_sets_the_period() {
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 4, 30).unwrap();
+        let xml = ledgers_request_as_of("Acme", d);
+        assert!(xml.contains("<SVFROMDATE TYPE=\"Date\">20260430</SVFROMDATE>"));
+        assert!(xml.contains("<SVTODATE TYPE=\"Date\">20260430</SVTODATE>"));
+        assert!(xml.contains("<NATIVEMETHOD>CLOSINGBALANCE</NATIVEMETHOD>"));
+        assert!(!ledgers_request("Acme").contains("SVTODATE"));
+    }
+
+    #[test]
+    fn voucher_response_requires_a_created_or_altered_voucher() {
+        let created = r#"<ENVELOPE><BODY><DATA><IMPORTRESULT>
+            <CREATED>1</CREATED><ALTERED>0</ALTERED><DELETED>0</DELETED><LASTVCHID>42</LASTVCHID>
+            <LASTMID>0</LASTMID><COMBINED>0</COMBINED><IGNORED>0</IGNORED><ERRORS>0</ERRORS>
+            <CANCELLED>0</CANCELLED><EXCEPTIONS>0</EXCEPTIONS>
+        </IMPORTRESULT></DATA></BODY></ENVELOPE>"#;
+        assert!(parse_voucher_response(created).is_ok());
+        let altered = created.replace("<CREATED>1</CREATED><ALTERED>0</ALTERED>", "<CREATED>0</CREATED><ALTERED>1</ALTERED>");
+        assert!(parse_voucher_response(&altered).is_ok());
+
+        let ignored = created.replace("<CREATED>1</CREATED>", "<CREATED>0</CREATED>").replace("<IGNORED>0</IGNORED>", "<IGNORED>1</IGNORED>");
+        assert!(parse_voucher_response(&ignored).unwrap_err().to_string().contains("ignored 1"));
+        let exception = created.replace("<EXCEPTIONS>0</EXCEPTIONS>", "<EXCEPTIONS>1</EXCEPTIONS>");
+        assert!(parse_voucher_response(&exception).is_err());
+        assert!(parse_voucher_response("<html><body>OK</body></html>").is_err());
+        assert!(parse_voucher_response("").is_err());
     }
 
     #[test]

@@ -64,7 +64,7 @@ Strict layering in the Rust backend (`src-tauri/src/lib.rs` documents it):
 | `intercompany` | **Intercompany linked accounts** (pure): `reciprocal_links` finds Family-Loan / Add-on-Card ledger pairs whose `LINKEDCOMPANY`/`LINKEDLEDGER` UDFs point at each other across **every** company combination; `compare_balances` checks the two closing balances are equal and opposite (Tally sign ⇒ `a + b = 0`), net of the app's unpushed entries (`db::intercompany::pending_net`) → `matched` / `pendingPush` / `mismatch` / `unknown`. See *Intercompany accounts*. |
 | `group_roles` | **Which Tally groups play which role** (pure; replaces the old hard-coded group-name checks). `ROLES`: ledger roles bank / bankOd / cash / familyLoan / addonCard / broker / investment / capital / capitalGains / dividend / tradeExpense, stock roles shares / etf. Config = setting `masters.groupRoles` `{role: [group names]}` (names, not GUIDs — shared across companies). A master plays a role when its parent group **or any ancestor** (`GroupTree.lineage`) is configured; an **unset** role uses its built-in guess (`guess_bank` etc. — banking roles only) or filters nothing. `ledger_flags` → `is_bank`/`is_od`/`is_cash`/`link_group`; `filter_by_roles` (falls back to everything when nothing matches). See *Group roles*. |
 | `auth/` | Key management: master DB key wrapped (XChaCha20-Poly1305) under authenticator-derived KEKs (HKDF-SHA256) in `vault.json`. Authenticators implement `SecretSource` (FIDO2 hmac-secret semantics): `windows_passkey.rs` (native WebAuthn dialog), `fido2.rs` (raw CTAP2/USB-HID, Linux/macOS), `recovery.rs` (one-time recovery code), INSECURE dev secret when `TALLY_BRIDGE_INSECURE_DEV_AUTH=1`. |
-| `db/` | Encrypted connection (`mod.rs`), migrations (one flattened baseline `db/sql/0001_schema.sql`; forward-only from the first release — **never edit a shipped one**), `cache.rs` (Tally masters cache + TTL, keyed by GUID; `refresh_display_names` re-labels every stored reference after a fetch), `store.rs` (statement/entry persistence, dedupe, contra merge/fund-transfer link + `transfer_signatures` lookup, `entry_ref` references, soft-delete). |
+| `db/` | Encrypted connection (`mod.rs`), migrations (one flattened baseline `db/sql/0001_schema.sql`; forward-only from the first release), `cache.rs` (Tally masters cache + TTL, keyed by GUID; `refresh_display_names` re-labels every stored reference after a fetch), `store.rs` (statement/entry persistence, dedupe, contra merge/fund-transfer link + `transfer_signatures` lookup, `entry_ref` references, soft-delete). |
 | `models.rs` | Serde types crossing IPC, all `#[serde(rename_all = "camelCase")]`. **Must stay in sync with `src/lib/types.ts`.** |
 | `error.rs` | Single `Error` enum; every command returns `Result<T, Error>` (serialized as its display string). |
 
@@ -214,14 +214,34 @@ mirrors this on the backend).
 - **Continuity opening** = the balance *just before the first kept row*:
   that row's running balance, else `statement opening + Σ(leading skipped
   amounts)`. This is compared against `expected_opening` (always enforced).
-  `expected_opening` = `-tally_closing_balance + net_pending` — Tally stores
-  a bank asset as a negative (debit) balance, so it's **negated** into the
-  statement's sign convention; `net_pending` is the net of our active
-  not-yet-pushed entries for the account. A **"↻ Re-evaluate from Tally"**
-  affordance on the preview's balance band (`reevaluate_balance` command →
-  `BalanceReeval`) re-fetches the account's balance from Tally and recomputes
+  `expected_opening` is **anchored on the statement's first date `D`**
+  (`commands::import::OpeningAnchor`): `-(Tally balance as of D−1) +
+  net_pending(before D) + Σ(the file's leading rows that duplicate an
+  already-imported entry)` — Tally stores a bank asset as a negative (debit)
+  balance, so it's **negated** into the statement's sign convention;
+  `net_pending` is the net of our active **not-yet-pushed** entries for the
+  account (pushed ones are already inside Tally's balance — counting them
+  again made every month after a push a false mismatch); the leading-duplicate
+  term keeps an overlapping export reconciling. The as-of balance is a live
+  `ledgers_request_as_of` (`SVFROMDATE`=`SVTODATE`=`D−1`; **verified live
+  2026-10-17** on the Dummy company — a Bank-OD ledger matched opening + voucher
+  lines on all 89 days probed; valid for balance-sheet ledgers only, an
+  income/expense ledger reports just the day's movement; env-gated test
+  `tally::client::tests::live_ledger_closing_as_of`), fetched at preview and
+  again at confirm; so a
+  gap-filling earlier statement, or a voucher entered in Tally after the
+  statement, no longer reads as a mismatch. When Tally can't answer, it falls
+  back to `-cached current closing + every pending entry` with a warning. A
+  **"↻ Re-evaluate from Tally"** affordance on the preview's balance band
+  (`reevaluate_balance` command → `BalanceReeval`) re-fetches and recomputes
   `expected_opening` in place (keeping the user's row decisions) — for when a
   historic entry was fixed in Tally and the mismatch is now stale.
+- **Statement period**: `csv_import::period` reads the declared period from
+  the metadata ("Statement Period : 01/04/2026 to 30/04/2026", "Statement From
+  … To …"); it is editable on the preview's balance band and saved as the
+  statement's `from_date`/`to_date` (widened to the kept rows' dates; without
+  one, just the kept rows' dates) — so coverage gaps reflect the statement
+  period, not when the first/last transaction happened to fall.
 - **Declared closing / totals / running chain** describe the statement as
   printed, so they are only enforced when **nothing is skipped**.
 - **Severe** (needs override-with-comment) = opening-continuity mismatch, or
@@ -256,10 +276,16 @@ enrichment of existing entries.
   this wider set is specific to the expense module — statement import is
   unaffected.
 - **Match** (`expense::matching`): greedy, one-to-one against active statement
-  `ledger_entries` whose locked bank side == the bound ledger, on
-  **date + account + amount** (`amount.abs()`); particulars only break ties /
-  are reported. A statement entry is claimed by at most one expense row. Row
-  status: `matched | unmatched | unbound | invalid` (missing date/amount).
+  `ledger_entries` whose locked bank side == the bound ledger, on **account +
+  amount** (`amount.abs()`) with the dates within **±3 days**
+  (`DATE_WINDOW_DAYS`, card posting lag — the nearest date wins), and the
+  **direction** when the report spells it out (debit/credit split, Dr/Cr
+  indicator, a Cr marker — an unsigned amount column says nothing, so either
+  side matches); particulars (vs the narration, else the preserved statement
+  narration) only break ties / are reported. Entries another report already
+  enriched are not candidates. A statement entry is claimed by at most one
+  expense row. Row status: `matched | unmatched | unbound | invalid` (missing
+  date/amount).
 - **Counterpart**: the user may pick a counterpart ledger per matched row; no
   suggestion is offered yet (the auto-classifier — the assignment learner with
   category/tags as context — is **pending implementation**; see *Current
@@ -1139,7 +1165,9 @@ own parent groups are offered too, so the picker works regardless).
 - **Bank side is locked** (`debit_locked`/`credit_locked`) — the side
   representing the imported account can't be edited. A merged contra locks
   **both** sides (narration stays editable).
-- **Idempotency** (`dedupe_key`): usable transaction reference if present,
+- **Idempotency** (`dedupe_key`): a usable transaction reference **plus the
+  signed amount** (`{bank_guid}|R|{reference}|{amount}` — a charge, GST or
+  reversal line often repeats the parent's UTR and is *not* a duplicate),
   else `{bank_guid}|H|{date}|{whitespace-stripped lowercase particulars}|
   {amount}|{occurrence_index}`. **Whitespace-insensitive** so wrapped/spacing
   differences across exports still dedupe. A partial unique index
@@ -1219,7 +1247,28 @@ own parent groups are offered too, so the picker works regardless).
   `toReview` until a human accepts it (see *Auto-classify*). Bank-side
   (Day Book) classification is manual until the learner is wired there.
 - Statement imports dedupe whole files on SHA-256 (`statements.file_hash`).
-- Every Tally push is logged in `voucher_log` (request + response XML).
+  A wrong import (wrong account / wrong file) is undone with **Void whole
+  statement…** (Day Book ⋮ → `void_statement`, reason required): every entry
+  is soft-deleted with the reason after its links are undone (a merged contra
+  unmerged — the other side revives as a potential —, a fund-transfer link
+  unlinked, a cross-posting mirror dropped), the statement is marked `voided`
+  and its hash renamed `{hash}~voided~{id}` so the file can be re-imported,
+  and it drops out of coverage. Refused if any entry (or a linked partner) is
+  pushed.
+- **Pushed entries are read-only in the backend**, not just the UI: every
+  `store.rs` mutator calls `ensure_not_pushed` (the entry *and* its
+  contra / transfer / cross-posting partner); bulk delete / narration skip
+  pushed rows; an expense report only records `metadata.expense` on a pushed
+  entry. A pushed entry is never a transfer-matching candidate (an import
+  auto-merge would otherwise supersede a voucher already in Tally).
+- Every Tally push is logged in `voucher_log` (request + response XML). A
+  voucher response counts as success only with `CREATED + ALTERED ≥ 1`, no
+  `EXCEPTIONS` and recognisable import counters (`parse_voucher_response`) —
+  `IGNORED 1` or a non-Tally reply is a failure, never stamped pushed.
+- **Tally client retries**: only a failed *connection* to a **local** endpoint
+  (the request never left) launches an installed Tally (TallyPrime, else ERP 9,
+  if found) and retries once; a timeout after sending is reported, never
+  re-sent (re-pushing is the safe recovery — the stable REMOTEID ALTERs).
 
 ## Data schema
 
@@ -1254,7 +1303,10 @@ label refreshed by `db::cache::refresh_display_names` and never a key.
 - **`statements`** `(id PK, file_name, file_hash UNIQUE, company,
   bank_ledger_guid, entity, entity_verified, imported_at, from_date, to_date,
   opening_balance, closing_balance, total_debits, total_credits, debit_count,
-  credit_count, overridden, override_comment, raw_headers)` — one per import.
+  credit_count, overridden, override_comment, raw_headers, voided,
+  voided_comment, voided_at)` — one per import; `from_date`/`to_date` = the
+  declared period widened to the kept rows; a voided statement keeps its row
+  (hash renamed `{hash}~voided~{id}`).
   `raw_headers` is the JSON array of parsed column headers, zipped with each
   entry's `metadata.raw` for the expanded row and @mention fields.
 - **`ledger_entries`** `(id PK, statement_id→statements, entry_date,
@@ -1557,15 +1609,20 @@ Done — voucher generation & push (the **Push to Tally** screen, **Alt+P**):
   are Journals. The double entry is already in the row; `tally::xml::
   voucher_message` applies Tally's debit-negative / credit-positive sign
   convention. Each voucher carries a stable `REMOTEID = "TALLYBRIDGE-{id}"` so a
-  re-push ALTERs rather than duplicates.
+  re-push ALTERs rather than duplicates. Its narration is the user's, else the
+  preserved statement narration (`vouchers::push_narration` — a voucher never
+  reaches Tally blank; a cross-posting mirror carries its source's original).
 - **`push_summary(cutoff?)`** (`commands::vouchers`) drives the home/summary
   page: per bank account it reports statement coverage (interior gaps + short
   coverage vs. the cutoff), the closing balance per imported statements vs. the
-  Tally book balance (for manual matching), and entry readiness counts. The
-  Push button is **hard-gated** on `ready_to_push` (every active, unpushed,
-  in-scope entry up to the cutoff is valid — no incomplete or *potential*
-  transfers).
-- **`push_vouchers(cutoff)`** posts **one voucher per envelope**, in
+  Tally book balance (for manual matching), and entry readiness counts, plus
+  **per-company** readiness (`companies: PushCompanyStatus[]`). Push is
+  **hard-gated per company**: a company pushes on its own (`push_vouchers(cutoff,
+  company)`) once its in-scope entries are all valid — no incomplete (a
+  cross-posting **mirror** whose head was cleared counts, in the cross-posted
+  company) or *potential* transfers — so one company's unresolved entries
+  never hold back another's; "all companies" needs the global `ready_to_push`.
+- **`push_vouchers(cutoff, company?)`** posts **one voucher per envelope**, in
   **chronological order** (`entries_to_push` = active, unpushed, valid,
   on/before cutoff, ordered by date), and writes the per-entry acknowledgment
   (`tally_voucher_id` + a `voucher_log` row) **immediately after each success**

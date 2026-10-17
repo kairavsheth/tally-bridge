@@ -16,13 +16,117 @@ use crate::ingest::contra::KnownAccount;
 use crate::models::{
     BulkAvailability, ConfirmExpenseArgs, ConfirmImportArgs, DateGap,
     EntryFilterContext, EntryPage, EntryQuery, ExpenseApplyResult, ExpenseValues, FilterClause,
-    ImportSaveResult, LedgerEntryRow, LedgerLite, PushAccountStatus, PushSummary,
+    ImportSaveResult, LedgerEntryRow, LedgerLite, PushAccountStatus, PushCompanyStatus, PushSummary,
 };
 
 pub fn find_statement_by_hash(conn: &Connection, file_hash: &str) -> Result<Option<i64>> {
     Ok(conn
         .query_row("SELECT id FROM statements WHERE file_hash = ?1", [file_hash], |r| r.get(0))
         .optional()?)
+}
+
+/// Void an imported statement — the undo for an import saved against the wrong
+/// account (or a wrong file). Every entry of the statement is soft-deleted with
+/// the reason; links to other statements are undone first (a merged contra is
+/// unmerged so the other side revives as a potential, a fund-transfer link is
+/// unlinked, a cross-posting's mirror dropped), and waiting signatures go. The
+/// statement row is kept for audit but marked voided, its file hash released
+/// (renamed `{hash}~voided~{id}`) so the same file can be re-imported, and it
+/// no longer counts toward coverage. Refused when any of its entries — or a
+/// linked partner — is already pushed to Tally.
+pub fn void_statement(conn: &mut Connection, statement_id: i64, comment: &str) -> Result<usize> {
+    let comment = comment.trim();
+    if comment.is_empty() {
+        return Err(Error::InvalidInput("a reason is required to void a statement".into()));
+    }
+    let row: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT file_hash, voided FROM statements WHERE id = ?1",
+            [statement_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((hash, voided)) = row else {
+        return Err(Error::InvalidInput("statement not found".into()));
+    };
+    if voided != 0 {
+        return Err(Error::InvalidInput("this statement is already voided".into()));
+    }
+    if hash.starts_with("__generated__:") {
+        return Err(Error::InvalidInput("generated cross-postings are not a statement".into()));
+    }
+    // Every entry, including superseded ones (merged into a contra survivor
+    // that lives in another statement and carries this account's ledger).
+    let ids: Vec<i64> = {
+        let mut st = conn.prepare(
+            "SELECT id FROM ledger_entries
+             WHERE statement_id = ?1 AND (deleted = 0 OR contra_status = 'superseded')
+             ORDER BY id",
+        )?;
+        let ids = st.query_map([statement_id], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        ids
+    };
+    for &id in &ids {
+        ensure_not_pushed(conn, id)?;
+    }
+
+    let tx = conn.transaction()?;
+    for &id in &ids {
+        let (contra, contra_partner, ft, cp, is_mirror): (String, Option<i64>, String, String, bool) = tx.query_row(
+            "SELECT contra_status, contra_partner_id, fund_transfer_status, cross_post_status, is_mirror
+             FROM ledger_entries WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+        match contra.as_str() {
+            "merged" => unmerge_contra_tx(&tx, id)?,
+            "superseded" => {
+                if let Some(survivor) = contra_partner {
+                    unmerge_contra_tx(&tx, survivor)?;
+                }
+            }
+            _ => {}
+        }
+        if ft == "linked" {
+            tx.execute(
+                "UPDATE ledger_entries SET fund_transfer_status = 'potential', fund_transfer_partner_id = NULL
+                 WHERE id = (SELECT fund_transfer_partner_id FROM ledger_entries WHERE id = ?1)",
+                [id],
+            )?;
+        }
+        if cp == "posted" && !is_mirror {
+            undo_cross_posting_tx(&tx, id)?;
+        }
+        delete_signatures_for_entry(&tx, id)?;
+    }
+    let reason = format!("Statement voided: {comment}");
+    let n = tx.execute(
+        "UPDATE ledger_entries
+         SET deleted_comment = CASE WHEN deleted = 1 THEN deleted_comment ELSE ?2 END,
+             deleted_at = CASE WHEN deleted = 1 THEN deleted_at ELSE ?3 END,
+             deleted = 1,
+             contra_status = CASE WHEN contra_status IN ('merged', 'superseded', 'potential')
+                                  THEN 'none' ELSE contra_status END,
+             contra_partner_id = NULL,
+             fund_transfer_status = 'none', fund_transfer_partner_id = NULL
+         WHERE statement_id = ?1",
+        params![statement_id, reason, now()],
+    )?;
+    // The other side of a merge we just undid (revived in its own statement)
+    // must not keep pointing at an entry that is now voided.
+    tx.execute(
+        "UPDATE ledger_entries SET contra_partner_id = NULL
+         WHERE contra_partner_id IN (SELECT id FROM ledger_entries WHERE statement_id = ?1)",
+        [statement_id],
+    )?;
+    tx.execute(
+        "UPDATE statements
+         SET voided = 1, voided_comment = ?2, voided_at = ?3, file_hash = file_hash || '~voided~' || id
+         WHERE id = ?1",
+        params![statement_id, comment, now()],
+    )?;
+    tx.commit()?;
+    Ok(n)
 }
 
 /// Active (non-deleted) dedupe keys already stored for an account, mapped to
@@ -44,18 +148,26 @@ pub fn active_dedupe_keys(conn: &Connection, bank_guid: &str) -> Result<HashMap<
 
 /// Net of pending (active, not-yet-pushed) entries for an account, in signed
 /// paise (deposit positive). Added to the Tally book balance this gives the
-/// opening we expect the next statement to declare.
-pub fn net_pending(conn: &Connection, bank_guid: &str) -> Result<i64> {
+/// opening we expect the next statement to declare. Pushed entries are already
+/// inside Tally's balance, so they must not be counted again. `before` limits
+/// it to entries dated before that day (pairs with a Tally balance as of the
+/// day before); `None` = every pending entry (pairs with the current balance).
+pub fn net_pending(conn: &Connection, bank_guid: &str, before: Option<chrono::NaiveDate>) -> Result<i64> {
+    let before = before.map(|d| d.to_string()).unwrap_or_default();
     let credits: i64 = conn.query_row(
         "SELECT COALESCE(SUM(amount), 0) FROM ledger_entries
-         WHERE deleted = 0 AND debit_locked = 1 AND debit_ledger_guid = ?1",
-        [bank_guid],
+         WHERE deleted = 0 AND tally_voucher_id IS NULL
+           AND debit_locked = 1 AND debit_ledger_guid = ?1
+           AND (?2 = '' OR entry_date < ?2)",
+        params![bank_guid, before],
         |r| r.get(0),
     )?;
     let debits: i64 = conn.query_row(
         "SELECT COALESCE(SUM(amount), 0) FROM ledger_entries
-         WHERE deleted = 0 AND credit_locked = 1 AND credit_ledger_guid = ?1",
-        [bank_guid],
+         WHERE deleted = 0 AND tally_voucher_id IS NULL
+           AND credit_locked = 1 AND credit_ledger_guid = ?1
+           AND (?2 = '' OR entry_date < ?2)",
+        params![bank_guid, before],
         |r| r.get(0),
     )?;
     Ok(credits - debits)
@@ -167,12 +279,14 @@ pub fn find_contra_partner(
          WHERE deleted = 0 AND credit_locked = 1 AND credit_ledger_guid = ?1
            AND entry_date = ?2 AND amount = ?3
            AND contra_status NOT IN ('merged', 'superseded')
+           AND tally_voucher_id IS NULL
          ORDER BY id LIMIT 1"
     } else {
         "SELECT id, debit_ledger_name FROM ledger_entries
          WHERE deleted = 0 AND debit_locked = 1 AND debit_ledger_guid = ?1
            AND entry_date = ?2 AND amount = ?3
            AND contra_status NOT IN ('merged', 'superseded')
+           AND tally_voucher_id IS NULL
          ORDER BY id LIMIT 1"
     };
     let found = conn
@@ -199,6 +313,7 @@ fn contra_partner_candidates(
            AND entry_date = ?2 AND amount = ?3
            AND contra_status NOT IN ('merged', 'superseded')
            AND fund_transfer_status <> 'linked' AND cross_post_status = 'none'
+           AND tally_voucher_id IS NULL
          ORDER BY id"
     } else {
         "SELECT id FROM ledger_entries
@@ -206,6 +321,7 @@ fn contra_partner_candidates(
            AND entry_date = ?2 AND amount = ?3
            AND contra_status NOT IN ('merged', 'superseded')
            AND fund_transfer_status <> 'linked' AND cross_post_status = 'none'
+           AND tally_voucher_id IS NULL
          ORDER BY id"
     };
     let mut stmt = conn.prepare(sql)?;
@@ -601,7 +717,7 @@ fn entry_is_linkable(conn: &Connection, entry_id: i64) -> Result<bool> {
     Ok(conn
         .query_row(
             "SELECT 1 FROM ledger_entries
-             WHERE id = ?1 AND deleted = 0
+             WHERE id = ?1 AND deleted = 0 AND tally_voucher_id IS NULL
                AND contra_status NOT IN ('merged', 'superseded')
                AND fund_transfer_status <> 'linked'",
             [entry_id],
@@ -609,6 +725,35 @@ fn entry_is_linkable(conn: &Connection, entry_id: i64) -> Result<bool> {
         )
         .optional()?
         .is_some())
+}
+
+/// Refuse to change an entry that is already a voucher in Tally — or whose
+/// transfer / cross-posting partner is (the two share a narration and a linked
+/// pair, so editing one edits the other). The app's copy must never drift from
+/// what was pushed; the UI hides these actions, this is the backend's own check.
+fn ensure_not_pushed(conn: &Connection, entry_id: i64) -> Result<()> {
+    let pushed: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM ledger_entries
+             WHERE tally_voucher_id IS NOT NULL
+               AND id IN (SELECT ?1
+                          UNION SELECT contra_partner_id FROM ledger_entries WHERE id = ?1
+                          UNION SELECT fund_transfer_partner_id FROM ledger_entries WHERE id = ?1
+                          UNION SELECT cross_post_partner_id FROM ledger_entries WHERE id = ?1)
+             LIMIT 1",
+            [entry_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match pushed {
+        None => Ok(()),
+        Some(id) if id == entry_id => Err(Error::InvalidInput(
+            "this entry is already pushed to Tally and can no longer be changed".into(),
+        )),
+        Some(_) => Err(Error::InvalidInput(
+            "the linked entry is already pushed to Tally, so this one can no longer be changed".into(),
+        )),
+    }
 }
 
 /// Cross-reference two fund-transfer entries (they live in different companies
@@ -630,6 +775,8 @@ fn link_fund_transfer_tx(conn: &Connection, a_id: i64, b_id: i64) -> Result<()> 
 /// Confirm a fund transfer between two entries (manual counterpart of the
 /// import-time auto-link): cross-reference both and consume their signatures.
 pub fn link_fund_transfer(conn: &mut Connection, a_id: i64, b_id: i64) -> Result<()> {
+    ensure_not_pushed(conn, a_id)?;
+    ensure_not_pushed(conn, b_id)?;
     if a_id == b_id {
         return Err(Error::InvalidInput("cannot link an entry with itself".into()));
     }
@@ -644,6 +791,7 @@ pub fn link_fund_transfer(conn: &mut Connection, a_id: i64, b_id: i64) -> Result
 /// Reverse a fund-transfer link (the "unmerge" of a fund transfer): both
 /// entries fall back to potential, cross-references cleared.
 pub fn unlink_fund_transfer(conn: &Connection, entry_id: i64) -> Result<()> {
+    ensure_not_pushed(conn, entry_id)?;
     let partner: Option<i64> = conn
         .query_row(
             "SELECT fund_transfer_partner_id FROM ledger_entries
@@ -669,6 +817,7 @@ pub fn unlink_fund_transfer(conn: &Connection, entry_id: i64) -> Result<()> {
 /// (merged contras are split, links undone first), but the original detection
 /// stays in metadata and any waiting signature is dropped.
 pub fn clear_transfer_tag(conn: &mut Connection, entry_id: i64) -> Result<()> {
+    ensure_not_pushed(conn, entry_id)?;
     let (contra_status, ft_status, cp_status): (String, String, String) = conn.query_row(
         "SELECT contra_status, fund_transfer_status, cross_post_status
          FROM ledger_entries WHERE id = ?1",
@@ -756,8 +905,11 @@ pub fn save_import(
     }
 
     let kept: Vec<_> = args.rows.iter().filter(|r| !r.skip).collect();
-    let from_date = kept.iter().map(|r| r.txn_date).min();
-    let to_date = kept.iter().map(|r| r.txn_date).max();
+    // Coverage = the declared statement period, widened to the kept rows (a
+    // period for 1–30 Apr whose first transaction is on the 3rd still covers
+    // the 1st); without a period, just the kept rows' dates.
+    let from_date = kept.iter().map(|r| r.txn_date).chain(args.period_from).min();
+    let to_date = kept.iter().map(|r| r.txn_date).chain(args.period_to).max();
 
     let tx = conn.transaction()?;
     let b = &args.balances;
@@ -1791,6 +1943,7 @@ pub fn set_counterpart(
     ledger_guid: &str,
     ledger_name: &str,
 ) -> Result<()> {
+    ensure_not_pushed(conn, entry_id)?;
     ensure_open_settable(&entry_facts(conn, entry_id)?)?;
     set_open_side(conn, entry_id, Some((ledger_guid, ledger_name)))
 }
@@ -1799,6 +1952,7 @@ pub fn set_counterpart(
 /// `set_counterpart`), so a classified ledger can be un-set — not only edited.
 /// Same guards as `set_counterpart`.
 pub fn clear_counterpart(conn: &Connection, entry_id: i64) -> Result<()> {
+    ensure_not_pushed(conn, entry_id)?;
     ensure_open_settable(&entry_facts(conn, entry_id)?)?;
     set_open_side(conn, entry_id, None)
 }
@@ -1830,6 +1984,7 @@ fn ensure_open_settable(f: &EntryFacts) -> Result<()> {
 /// transfer or cross-posting the two entries share one narration, so the
 /// partner is updated too.
 pub fn set_narration(conn: &Connection, entry_id: i64, narration: &str) -> Result<()> {
+    ensure_not_pushed(conn, entry_id)?;
     conn.execute(
         "UPDATE ledger_entries
          SET narration = ?2
@@ -1843,6 +1998,7 @@ pub fn set_narration(conn: &Connection, entry_id: i64, narration: &str) -> Resul
 
 /// Soft-delete an entry. A comment is mandatory for the audit trail.
 pub fn soft_delete(conn: &Connection, entry_id: i64, comment: &str) -> Result<()> {
+    ensure_not_pushed(conn, entry_id)?;
     if comment.trim().is_empty() {
         return Err(Error::InvalidInput("a comment is required to delete an entry".into()));
     }
@@ -1921,6 +2077,8 @@ pub fn bulk_restore(conn: &mut Connection, ids: &[i64]) -> Result<usize> {
 /// contra: the survivor carries both real ledgers, both locked; the other is
 /// marked superseded (soft-deleted, pointing at the survivor).
 pub fn merge_contra(conn: &mut Connection, survivor_id: i64, other_id: i64, comment: &str) -> Result<()> {
+    ensure_not_pushed(conn, survivor_id)?;
+    ensure_not_pushed(conn, other_id)?;
     if survivor_id == other_id {
         return Err(Error::InvalidInput("cannot merge an entry with itself".into()));
     }
@@ -1990,6 +2148,7 @@ fn merge_contra_tx(conn: &Connection, survivor_id: i64, other_id: i64, comment: 
 /// are several. The bank side stays locked. There is no opposite statement entry
 /// and no partner.
 pub fn confirm_cash_contra(conn: &Connection, entry_id: i64) -> Result<()> {
+    ensure_not_pushed(conn, entry_id)?;
     let f = entry_facts(conn, entry_id)?;
     if f.deleted {
         return Err(Error::InvalidInput("entry is deleted".into()));
@@ -2007,6 +2166,7 @@ pub fn confirm_cash_contra(conn: &Connection, entry_id: i64) -> Result<()> {
 /// `potential` stage — the entry goes straight to a `cash` contra, and the cash
 /// ledger is then chosen inline (auto-selected if the company has just one).
 pub fn convert_to_cash_contra(conn: &Connection, entry_id: i64) -> Result<()> {
+    ensure_not_pushed(conn, entry_id)?;
     let f = entry_facts(conn, entry_id)?;
     ensure_convertible(&f)?;
     apply_cash_contra_tag(conn, entry_id, &f.company)
@@ -2052,7 +2212,15 @@ fn apply_cash_contra_tag(conn: &Connection, entry_id: i64, company: &str) -> Res
 /// Reverse a contra merge: revive the superseded partner and reopen the
 /// survivor's formerly-locked counterpart side.
 pub fn unmerge_contra(conn: &mut Connection, survivor_id: i64) -> Result<()> {
+    ensure_not_pushed(conn, survivor_id)?;
     let tx = conn.transaction()?;
+    unmerge_contra_tx(&tx, survivor_id)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The unmerge itself, runnable inside an existing transaction.
+fn unmerge_contra_tx(tx: &Connection, survivor_id: i64) -> Result<()> {
     let partner: Option<i64> = tx.query_row(
         "SELECT contra_partner_id FROM ledger_entries WHERE id = ?1 AND contra_status = 'merged'",
         [survivor_id],
@@ -2091,7 +2259,6 @@ pub fn unmerge_contra(conn: &mut Connection, survivor_id: i64) -> Result<()> {
          WHERE id = ?1",
         params![partner_id, survivor_id],
     )?;
-    tx.commit()?;
     Ok(())
 }
 
@@ -2176,6 +2343,7 @@ pub fn transfer_candidates(
         "SELECT e.id
          FROM ledger_entries e JOIN statements s ON s.id = e.statement_id
          WHERE e.deleted = 0 AND e.id <> ?1 AND e.entry_date = ?2 AND e.amount = ?3
+           AND e.tally_voucher_id IS NULL
            AND e.{opp_locked} = 1 AND e.is_mirror = 0
            AND e.contra_status = 'none' AND e.fund_transfer_status = 'none'
            AND e.cross_post_status = 'none'
@@ -2337,6 +2505,8 @@ fn apply_transfer_pair(conn: &Connection, entry_id: i64, partner_id: i64, link_i
 
 /// Convert a normal entry to a **contra** with the chosen same-company opposite.
 pub fn convert_to_contra(conn: &mut Connection, entry_id: i64, partner_id: i64, comment: &str) -> Result<()> {
+    ensure_not_pushed(conn, entry_id)?;
+    ensure_not_pushed(conn, partner_id)?;
     let f = entry_facts(conn, entry_id)?;
     ensure_convertible(&f)?;
     validate_opposite(conn, &f, partner_id, true)?;
@@ -2347,6 +2517,8 @@ pub fn convert_to_contra(conn: &mut Connection, entry_id: i64, partner_id: i64, 
 /// Convert a normal entry to a **fund transfer** with the chosen other-company
 /// opposite, setting each side's open ledger from the linked pair.
 pub fn convert_to_transfer(conn: &mut Connection, entry_id: i64, partner_id: i64, link_id: i64) -> Result<()> {
+    ensure_not_pushed(conn, entry_id)?;
+    ensure_not_pushed(conn, partner_id)?;
     let f = entry_facts(conn, entry_id)?;
     ensure_convertible(&f)?;
     let p = validate_opposite(conn, &f, partner_id, false)?;
@@ -2366,6 +2538,7 @@ pub fn convert_to_transfer(conn: &mut Connection, entry_id: i64, partner_id: i64
 /// (the "change the linked-side ledger on one entry, it changes on the other"
 /// rule). `link_id` must touch the relevant companies.
 pub fn set_transfer_pair(conn: &mut Connection, entry_id: i64, link_id: i64) -> Result<()> {
+    ensure_not_pushed(conn, entry_id)?;
     let f = entry_facts(conn, entry_id)?;
     let partner: Option<i64> = conn.query_row(
         "SELECT COALESCE(fund_transfer_partner_id, cross_post_partner_id)
@@ -2449,6 +2622,7 @@ pub fn convert_to_cross_posting(
     ext_guid: &str,
     ext_name: &str,
 ) -> Result<()> {
+    ensure_not_pushed(conn, entry_id)?;
     let f = entry_facts(conn, entry_id)?;
     ensure_convertible(&f)?;
     let (own, other) = link_half_for(conn, link_id, &f.company)?;
@@ -2486,7 +2660,12 @@ pub fn convert_to_cross_posting(
               amount, narration, status, dedupe_key, is_mirror, mirror_source_id,
               cross_post_status, cross_post_partner_id, metadata)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7, ?8, 'valid', ?9, 1, ?10,
-                 'posted', ?10, '{}')",
+                 'posted', ?10,
+                 -- carry the source's original statement narration (the
+                 -- push falls back to it when the narration is blank)
+                 json_object('statementNarration',
+                     (SELECT json_extract(metadata, '$.statementNarration')
+                      FROM ledger_entries WHERE id = ?10)))",
         params![
             stmt_id,
             f.date,
@@ -2528,9 +2707,16 @@ fn ledger_is_external(conn: &Connection, guid: &str, company: &str) -> Result<bo
 /// Undo a cross-posting: reopen the source entry's pair side and delete the
 /// generated mirror.
 fn undo_cross_posting(conn: &mut Connection, entry_id: i64) -> Result<()> {
-    let (source_id, mirror_id) = cross_post_pair(conn, entry_id)?;
     let tx = conn.transaction()?;
-    set_open_side(&tx, source_id, None)?;
+    undo_cross_posting_tx(&tx, entry_id)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The cross-posting undo itself, runnable inside an existing transaction.
+fn undo_cross_posting_tx(tx: &Connection, entry_id: i64) -> Result<()> {
+    let (source_id, mirror_id) = cross_post_pair(tx, entry_id)?;
+    set_open_side(tx, source_id, None)?;
     tx.execute(
         "UPDATE ledger_entries SET cross_post_status = 'none', cross_post_partner_id = NULL,
              status = 'incomplete'
@@ -2538,8 +2724,7 @@ fn undo_cross_posting(conn: &mut Connection, entry_id: i64) -> Result<()> {
         [source_id],
     )?;
     tx.execute("DELETE FROM ledger_entries WHERE id = ?1 AND is_mirror = 1", [mirror_id])?;
-    delete_signatures_for_entry(&tx, source_id)?;
-    tx.commit()?;
+    delete_signatures_for_entry(tx, source_id)?;
     Ok(())
 }
 
@@ -2556,7 +2741,7 @@ pub fn bulk_soft_delete(conn: &mut Connection, ids: &[i64], comment: &str) -> Re
     for &id in ids {
         let done = tx.execute(
             "UPDATE ledger_entries SET deleted = 1, deleted_comment = ?2, deleted_at = ?3
-             WHERE id = ?1 AND deleted = 0",
+             WHERE id = ?1 AND deleted = 0 AND tally_voucher_id IS NULL",
             params![id, comment, now()],
         )?;
         if done > 0 {
@@ -2584,13 +2769,20 @@ pub fn bulk_set_counterpart(conn: &mut Connection, ids: &[i64], guid: &str, name
 }
 
 /// Apply one narration to many entries (transfer/cross-posting partners follow).
+/// Entries already pushed to Tally (or linked to one) are skipped; returns how
+/// many were applied.
 pub fn bulk_set_narration(conn: &mut Connection, ids: &[i64], narration: &str) -> Result<usize> {
     let tx = conn.transaction()?;
+    let mut n = 0;
     for &id in ids {
+        if ensure_not_pushed(&tx, id).is_err() {
+            continue;
+        }
         set_narration(&tx, id, narration)?;
+        n += 1;
     }
     tx.commit()?;
-    Ok(ids.len())
+    Ok(n)
 }
 
 /// A row's @mention fields (case-insensitive keys): statement headers -> raw
@@ -2642,7 +2834,11 @@ pub fn bulk_apply_narration_template(
     segments: &[crate::models::NarrationSegment],
 ) -> Result<usize> {
     let tx = conn.transaction()?;
+    let mut n = 0;
     for &id in ids {
+        if ensure_not_pushed(&tx, id).is_err() {
+            continue;
+        }
         let fields = narration_fields_for_entry(&tx, id)?;
         let mut out = String::new();
         for seg in segments {
@@ -2653,9 +2849,10 @@ pub fn bulk_apply_narration_template(
             }
         }
         set_narration(&tx, id, &out)?;
+        n += 1;
     }
     tx.commit()?;
-    Ok(ids.len())
+    Ok(n)
 }
 
 /// Revert many entries to normal transactions (clear contra/transfer/cross-post).
@@ -2688,16 +2885,22 @@ pub fn bulk_cross_post(
 
 /// Active statement entries whose locked bank side is one of `ledger_guids` —
 /// the candidates an expense row can match (by account + date + amount).
+/// Entries another expense report already enriched are left out, and the
+/// narration offered for the particulars tie-break falls back to the preserved
+/// statement narration (the editable one defaults to blank).
 pub fn active_entries_for_match(conn: &Connection, ledger_guids: &[String]) -> Result<Vec<Candidate>> {
     if ledger_guids.is_empty() {
         return Ok(Vec::new());
     }
     let wanted: std::collections::HashSet<&str> = ledger_guids.iter().map(String::as_str).collect();
     let mut stmt = conn.prepare(
-        "SELECT id, entry_date, amount, narration,
-                CASE WHEN debit_locked = 1 THEN debit_ledger_guid ELSE credit_ledger_guid END
+        "SELECT id, entry_date, amount,
+                COALESCE(NULLIF(narration, ''), json_extract(metadata, '$.statementNarration'), ''),
+                CASE WHEN debit_locked = 1 THEN debit_ledger_guid ELSE credit_ledger_guid END,
+                debit_locked
          FROM ledger_entries
-         WHERE deleted = 0 AND (debit_locked = 1 OR credit_locked = 1)",
+         WHERE deleted = 0 AND (debit_locked = 1 OR credit_locked = 1)
+           AND json_extract(metadata, '$.expense') IS NULL",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -2706,17 +2909,18 @@ pub fn active_entries_for_match(conn: &Connection, ledger_guids: &[String]) -> R
             r.get::<_, i64>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, Option<String>>(4)?,
+            r.get::<_, bool>(5)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, date_s, amount, narration, guid) = row?;
+        let (id, date_s, amount, narration, guid, deposit) = row?;
         let Some(guid) = guid else { continue };
         if !wanted.contains(guid.as_str()) {
             continue;
         }
         let Ok(date) = chrono::NaiveDate::parse_from_str(&date_s, "%Y-%m-%d") else { continue };
-        out.push(Candidate { id, ledger_guid: guid, date, amount, narration });
+        out.push(Candidate { id, ledger_guid: guid, date, amount, deposit, narration });
     }
     Ok(out)
 }
@@ -2765,16 +2969,20 @@ pub fn apply_expense_enrichment(
             continue;
         }
 
-        // Comment -> narration, when the user kept one.
-        if let Some(narration) = row.narration.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            tx.execute(
-                "UPDATE ledger_entries SET narration = ?2 WHERE id = ?1",
-                params![row.matched_entry_id, narration],
-            )?;
+        // An entry already pushed to Tally (or linked to one) keeps its
+        // narration and ledgers — only the expense facts are recorded below.
+        let editable = ensure_not_pushed(&tx, row.matched_entry_id).is_ok();
+
+        // Comment -> narration, when the user kept one (a transfer /
+        // cross-posting partner follows, as with any narration edit).
+        if let Some(narration) =
+            row.narration.as_deref().map(str::trim).filter(|s| editable && !s.is_empty())
+        {
+            set_narration(&tx, row.matched_entry_id, narration)?;
         }
 
         // Classify the open side from the chosen counterpart, if any and editable.
-        if let Some(guid) = row.counterpart_ledger_guid.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(guid) = row.counterpart_ledger_guid.as_deref().filter(|s| editable && !s.is_empty()) {
             let name = row.counterpart_ledger_name.clone().unwrap_or_default();
             if set_counterpart(&tx, row.matched_entry_id, guid, &name).is_ok() {
                 classified += 1;
@@ -2838,7 +3046,7 @@ pub fn push_summary(conn: &Connection, cutoff: Option<chrono::NaiveDate>) -> Res
     // Distinct real bank accounts (exclude synthetic cross-posting statements).
     let mut stmt = conn.prepare(
         "SELECT DISTINCT s.bank_ledger_guid, s.company FROM statements s
-         WHERE s.file_hash NOT LIKE '__generated__:%'
+         WHERE s.file_hash NOT LIKE '__generated__:%' AND s.voided = 0
          ORDER BY s.company",
     )?;
     let accounts: Vec<(String, String)> = stmt
@@ -2958,11 +3166,56 @@ pub fn push_summary(conn: &Connection, cutoff: Option<chrono::NaiveDate>) -> Res
         |r| r.get(0),
     )?;
     total_to_push += cross_posting_journals;
+    // A mirror whose external head was cleared can't push — and must block the
+    // push, or the source would land in one company while the other company's
+    // books silently miss the expense.
+    let incomplete_mirrors: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM ledger_entries e
+         WHERE e.deleted = 0 AND e.is_mirror = 1 AND e.tally_voucher_id IS NULL
+           AND e.status <> 'valid'
+           AND (?1 = '' OR e.entry_date <= ?1)",
+        [&cut],
+        |r| r.get(0),
+    )?;
+    if incomplete_mirrors > 0 {
+        warnings.push(format!(
+            "{incomplete_mirrors} cross-posting mirror entr(y/ies) have no external head — set it in the Day Book before pushing"
+        ));
+        total_incomplete += incomplete_mirrors;
+    }
+
+    // Per-company readiness: each company's books push on their own, so one
+    // company's unresolved entries never hold back another's.
+    let companies: Vec<PushCompanyStatus> = {
+        let mut st = conn.prepare(
+            &"SELECT s.company,
+                    COALESCE(SUM(CASE WHEN NOT P AND e.status = 'valid' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN NOT P AND e.status <> 'valid' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN P THEN 1 ELSE 0 END), 0)
+             FROM ledger_entries e JOIN statements s ON s.id = e.statement_id
+             WHERE e.deleted = 0 AND e.tally_voucher_id IS NULL
+               AND (?1 = '' OR e.entry_date <= ?1)
+             group by s.company order by s.company" // lowercase: 'P' is the placeholder
+                .replace('P', POTENTIAL_PREDICATE),
+        )?;
+        let rows = st.query_map([&cut], |r| {
+            let (to_push, incomplete, potential): (i64, i64, i64) = (r.get(1)?, r.get(2)?, r.get(3)?);
+            Ok(PushCompanyStatus {
+                company: r.get(0)?,
+                to_push,
+                incomplete,
+                potential,
+                ready_to_push: incomplete + potential == 0 && to_push > 0,
+            })
+        })?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
 
     let total_blocked = total_incomplete + total_potential;
     Ok(PushSummary {
         cutoff,
         accounts: out,
+        companies,
         total_to_push,
         total_blocked,
         total_incomplete,
@@ -2980,7 +3233,7 @@ fn account_coverage(
 ) -> Result<(Option<chrono::NaiveDate>, Option<chrono::NaiveDate>, Vec<DateGap>)> {
     let mut stmt = conn.prepare(
         "SELECT from_date, to_date FROM statements
-         WHERE bank_ledger_guid = ?1 AND file_hash NOT LIKE '__generated__:%'
+         WHERE bank_ledger_guid = ?1 AND file_hash NOT LIKE '__generated__:%' AND voided = 0
            AND from_date IS NOT NULL AND to_date IS NOT NULL
          ORDER BY from_date",
     )?;
@@ -3012,21 +3265,28 @@ fn account_coverage(
     Ok((from, to, gaps))
 }
 
-/// Active, in-scope entries blocking a push (open side unset, or still a
-/// potential transfer), as `(incomplete, potential)`. Defense-in-depth for the
-/// command, which refuses a push while either is non-zero.
-pub fn push_blockers(conn: &Connection, cutoff: Option<chrono::NaiveDate>) -> Result<(i64, i64)> {
+/// Active, in-scope entries blocking a push (open side unset — cross-posting
+/// mirrors included — or still a potential transfer), as `(incomplete,
+/// potential)`. Defense-in-depth for the command, which refuses a push while
+/// either is non-zero. `company` scopes it to one company's books (a mirror
+/// belongs to the cross-posted company); `None` = every company.
+pub fn push_blockers(
+    conn: &Connection,
+    cutoff: Option<chrono::NaiveDate>,
+    company: Option<&str>,
+) -> Result<(i64, i64)> {
     let cut = cutoff_param(cutoff);
     conn.query_row(
         "SELECT
             COALESCE(SUM(CASE WHEN NOT P AND e.status <> 'valid' THEN 1 ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN P THEN 1 ELSE 0 END), 0)
-         FROM ledger_entries e
-         WHERE e.deleted = 0 AND e.is_mirror = 0 AND e.tally_voucher_id IS NULL
-           AND (?1 = '' OR e.entry_date <= ?1)"
+         FROM ledger_entries e JOIN statements s ON s.id = e.statement_id
+         WHERE e.deleted = 0 AND e.tally_voucher_id IS NULL
+           AND (?1 = '' OR e.entry_date <= ?1)
+           AND (?2 = '' OR s.company = ?2)"
             .replace('P', POTENTIAL_PREDICATE)
             .as_str(),
-        [&cut],
+        params![cut, company.unwrap_or("")],
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
     )
     .map_err(Into::into)
@@ -3039,6 +3299,7 @@ pub fn push_blockers(conn: &Connection, cutoff: Option<chrono::NaiveDate>) -> Re
 pub fn entries_to_push(
     conn: &Connection,
     cutoff: Option<chrono::NaiveDate>,
+    company: Option<&str>,
 ) -> Result<Vec<LedgerEntryRow>> {
     let cut = cutoff_param(cutoff);
     let sql = format!(
@@ -3047,11 +3308,12 @@ pub fn entries_to_push(
            AND e.status = 'valid'
            AND e.contra_status <> 'potential' AND e.fund_transfer_status <> 'potential'
            AND (?1 = '' OR e.entry_date <= ?1)
+           AND (?2 = '' OR (SELECT company FROM statements WHERE id = e.statement_id) = ?2)
          ORDER BY e.entry_date ASC, e.id ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
     let raws = stmt
-        .query_map([&cut], read_raw_entry)?
+        .query_map(params![cut, company.unwrap_or("")], read_raw_entry)?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     raws.into_iter().map(|raw| hydrate_entry(conn, raw)).collect()
 }
@@ -3145,6 +3407,8 @@ mod tests {
             override_balance: false,
             override_comment: None,
             headers: Vec::new(),
+            period_from: None,
+            period_to: None,
             rows,
         }
     }
@@ -3204,6 +3468,40 @@ mod tests {
     /// A row carrying a transfer decision.
     fn row_t(amount: i64, particulars: &str, dedupe: &str, t: crate::models::ConfirmTransfer) -> ConfirmRow {
         ConfirmRow { transfer: Some(t), ..row(amount, particulars, dedupe) }
+    }
+
+    #[test]
+    fn declared_period_sets_coverage() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        let d = |m, day| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
+        let mut apr = args(vec![row(100, "X", "k1")]); // row dated 2026-05-01
+        apr.period_from = Some(d(4, 1));
+        apr.period_to = Some(d(4, 30));
+        save_import(&mut conn, &apr, &[]).unwrap();
+        // Widened to the kept row (outside the declared period).
+        let (from, to, gaps) = account_coverage(&conn, "bank-guid-1").unwrap();
+        assert_eq!((from, to), (Some(d(4, 1)), Some(d(5, 1))));
+        assert!(gaps.is_empty());
+    }
+
+    #[test]
+    fn net_pending_excludes_pushed_entries() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        save_import(&mut conn, &args(vec![row(50_000, "DEP", "k1"), row(-20_000, "WD", "k2")]), &[])
+            .unwrap();
+        assert_eq!(net_pending(&conn, "bank-guid-1", None).unwrap(), 30_000);
+        // Once pushed, the deposit is inside Tally's balance — not pending.
+        conn.execute(
+            "UPDATE ledger_entries SET tally_voucher_id = 'TALLYBRIDGE-1'
+             WHERE json_extract(metadata,'$.statementNarration') = 'DEP'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(net_pending(&conn, "bank-guid-1", None).unwrap(), -20_000);
+        // Dated before a day: the 2026-05-01 entry is not before itself.
+        let may1 = NaiveDate::from_ymd_opt(2026, 5, 1).unwrap();
+        assert_eq!(net_pending(&conn, "bank-guid-1", Some(may1)).unwrap(), 0);
+        assert_eq!(net_pending(&conn, "bank-guid-1", may1.succ_opt()).unwrap(), -20_000);
     }
 
     #[test]
@@ -3276,8 +3574,8 @@ mod tests {
         assert_eq!(a.ready, 0);
         assert_eq!(s.total_blocked, 2);
         assert!(!s.ready_to_push);
-        assert_eq!(push_blockers(&conn, None).unwrap(), (2, 0));
-        assert!(entries_to_push(&conn, None).unwrap().is_empty());
+        assert_eq!(push_blockers(&conn, None, None).unwrap(), (2, 0));
+        assert!(entries_to_push(&conn, None, None).unwrap().is_empty());
 
         // Classify both open sides -> they become valid and ready to push.
         set_counterpart(&conn, id_of(&conn, "SALARY"), "exp-1", "Salary Income").unwrap();
@@ -3289,10 +3587,10 @@ mod tests {
         assert_eq!(a.to_push, 2);
         assert_eq!(s.total_to_push, 2);
         assert!(s.ready_to_push);
-        assert_eq!(push_blockers(&conn, None).unwrap(), (0, 0));
+        assert_eq!(push_blockers(&conn, None, None).unwrap(), (0, 0));
 
         // entries_to_push is chronological (RENT shares the date; ids tie-break).
-        let to_push = entries_to_push(&conn, None).unwrap();
+        let to_push = entries_to_push(&conn, None, None).unwrap();
         assert_eq!(to_push.len(), 2);
         assert!(to_push.windows(2).all(|w| w[0].entry_date <= w[1].entry_date));
 
@@ -3301,7 +3599,7 @@ mod tests {
         let s = push_summary(&conn, None).unwrap();
         assert_eq!(s.accounts[0].already_pushed, 1);
         assert_eq!(s.total_to_push, 1);
-        assert_eq!(entries_to_push(&conn, None).unwrap().len(), 1);
+        assert_eq!(entries_to_push(&conn, None, None).unwrap().len(), 1);
     }
 
     #[test]
@@ -3438,6 +3736,64 @@ mod tests {
         let s = suggestion.unwrap();
         assert_eq!(s.partner.ledger_name, "B Bank");
         assert_eq!(s.kind, "contra");
+    }
+
+    #[test]
+    fn void_statement_undoes_links_and_releases_the_file() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        cache_two_bank_ledgers(&conn);
+        let a_out = row(-50_000, "TRANSFER OUT", "k-a");
+        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "h-a", vec![a_out]), &[]).unwrap();
+        let b_in = row(50_000, "TRANSFER IN", "k-b");
+        save_import(&mut conn, &bank_args("bank-guid-2", "B Bank", "h-b", vec![b_in]), &[]).unwrap();
+        let id_of = |conn: &Connection, n: &str| -> i64 {
+            conn.query_row(
+                "SELECT id FROM ledger_entries WHERE json_extract(metadata,'$.statementNarration') = ?1",
+                [n],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let (a_id, b_id) = (id_of(&conn, "TRANSFER OUT"), id_of(&conn, "TRANSFER IN"));
+        merge_contra(&mut conn, a_id, b_id, "same transfer").unwrap();
+        let b_stmt: i64 =
+            conn.query_row("SELECT statement_id FROM ledger_entries WHERE id = ?1", [b_id], |r| r.get(0)).unwrap();
+
+        assert!(void_statement(&mut conn, b_stmt, " ").is_err(), "reason required");
+        assert_eq!(void_statement(&mut conn, b_stmt, "wrong account").unwrap(), 1);
+
+        // A's survivor no longer carries B's ledger and is open again.
+        let (a_contra, a_status, a_debit): (String, String, Option<String>) = conn
+            .query_row(
+                "SELECT contra_status, status, debit_ledger_guid FROM ledger_entries WHERE id = ?1",
+                [a_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((a_contra.as_str(), a_status.as_str(), a_debit), ("potential", "incomplete", None));
+        let (b_deleted, b_comment): (i64, String) = conn
+            .query_row("SELECT deleted, deleted_comment FROM ledger_entries WHERE id = ?1", [b_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(b_deleted, 1);
+        assert!(b_comment.contains("wrong account"));
+        // The same file can be imported again; the voided one drops out of coverage.
+        assert_eq!(find_statement_by_hash(&conn, "h-b").unwrap(), None);
+        assert_eq!(account_coverage(&conn, "bank-guid-2").unwrap().0, None);
+        assert!(void_statement(&mut conn, b_stmt, "again").is_err());
+    }
+
+    #[test]
+    fn void_statement_refuses_pushed_entries() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        save_import(&mut conn, &args(vec![row(100, "X", "k1")]), &[]).unwrap();
+        let (id, stmt): (i64, i64) =
+            conn.query_row("SELECT id, statement_id FROM ledger_entries", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        mark_voucher_pushed(&conn, id, "TALLYBRIDGE-1").unwrap();
+        assert!(void_statement(&mut conn, stmt, "wrong account").is_err());
+        let deleted: i64 = conn.query_row("SELECT deleted FROM ledger_entries WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(deleted, 0);
     }
 
     #[test]
@@ -4092,6 +4448,29 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_cross_posting_mirror_blocks_the_push() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        let link = seed_intercompany(&conn);
+        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "ha", vec![row(-30_000, "VENDOR PMT", "ka")]), &[]).unwrap();
+        let a = id_of(&conn, "VENDOR PMT");
+        convert_to_cross_posting(&mut conn, a, link, "exp-b", "Office Expenses").unwrap();
+        assert_eq!(push_blockers(&conn, None, None).unwrap(), (0, 0));
+        let mid = get_entry(&conn, a).unwrap().unwrap().cross_post_partner.unwrap().id;
+        clear_counterpart(&conn, mid).unwrap(); // mirror's external head gone
+        assert_eq!(push_blockers(&conn, None, None).unwrap(), (1, 0));
+        let summary = push_summary(&conn, None).unwrap();
+        assert!(!summary.ready_to_push);
+        assert!(summary.warnings.iter().any(|w| w.contains("cross-posting mirror")));
+        // The gate is per company: the mirror blocks Company B only, so the
+        // paying company A can still push its side.
+        assert_eq!(push_blockers(&conn, None, Some("Company B")).unwrap(), (1, 0));
+        let a_co = summary.companies.iter().find(|c| c.company != "Company B").unwrap();
+        assert_eq!(push_blockers(&conn, None, Some(&a_co.company)).unwrap(), (0, 0));
+        assert!(a_co.ready_to_push);
+        assert!(!summary.companies.iter().find(|c| c.company == "Company B").unwrap().ready_to_push);
+    }
+
+    #[test]
     fn cross_post_rejects_non_external_head() {
         let mut conn = crate::db::open_in_memory().unwrap();
         let link = seed_intercompany(&conn);
@@ -4615,5 +4994,44 @@ mod tests {
         assert!(!av.all_open_editable);
         assert!(!av.all_normal_non_mirror);
         assert!(av.any_posted);
+    }
+
+    #[test]
+    fn pushed_entries_are_read_only_in_the_backend() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        save_import(&mut conn, &args(vec![row(100, "X", "k1"), row(200, "Y", "k2")]), &[]).unwrap();
+        let ids: Vec<i64> = {
+            let mut st = conn.prepare("SELECT id FROM ledger_entries ORDER BY id").unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+        };
+        let (pushed, open) = (ids[0], ids[1]);
+        mark_voucher_pushed(&conn, pushed, "TALLYBRIDGE-1").unwrap();
+
+        assert!(set_counterpart(&conn, pushed, "led-x", "X").is_err());
+        assert!(clear_counterpart(&conn, pushed).is_err());
+        assert!(set_narration(&conn, pushed, "edited").is_err());
+        assert!(soft_delete(&conn, pushed, "oops").is_err());
+        assert_eq!(bulk_soft_delete(&mut conn, &[pushed, open], "bulk").unwrap(), 1);
+        assert_eq!(bulk_set_narration(&mut conn, &[pushed], "n").unwrap(), 0);
+        let (narration, deleted): (String, i64) = conn
+            .query_row("SELECT narration, deleted FROM ledger_entries WHERE id = ?1", [pushed], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((narration.as_str(), deleted), ("", 0));
+    }
+
+    #[test]
+    fn pushed_entry_is_never_auto_merged_as_a_contra_partner() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        cache_two_bank_ledgers(&conn);
+        save_import(&mut conn, &bank_args("bank-guid-2", "B Bank", "h-b", vec![row(50_000, "DEP", "kb")]), &[])
+            .unwrap();
+        let b_id: i64 = conn.query_row("SELECT id FROM ledger_entries", [], |r| r.get(0)).unwrap();
+        mark_voucher_pushed(&conn, b_id, "TALLYBRIDGE-1").unwrap();
+        assert!(contra_partner_candidates(&conn, "bank-guid-2", "2026-05-01", 50_000, false)
+            .unwrap()
+            .is_empty());
+        assert!(!entry_is_linkable(&conn, b_id).unwrap());
     }
 }

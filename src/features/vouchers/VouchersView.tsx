@@ -78,16 +78,21 @@ export function VouchersView() {
 
   const canPush = !!cutoff && !!summary?.readyToPush && !pushing;
 
-  const doPush = async () => {
+  /** Push one company's ready entries, or every company's when `company` is omitted. */
+  const doPush = async (company?: string) => {
     if (!cutoff || !summary) return;
+    const count = company
+      ? summary.companies.find((c) => c.company === company)?.toPush ?? 0
+      : summary.totalToPush;
+    const scope = company ? ` for ${companyName(company)}` : "";
     const ok = await dialogs.confirm({
       title: "Create vouchers in Tally",
       message:
-        `This will create ${summary.totalToPush} voucher(s) in Tally for every ready ` +
+        `This will create ${count} voucher(s) in Tally${scope} for every ready ` +
         `entry up to ${formatDate(cutoff)}, in date order.\n\n` +
         `This step CANNOT be undone — once created, vouchers live in Tally. ` +
         `Already-pushed entries are skipped automatically.`,
-      confirmLabel: `Create ${summary.totalToPush} voucher(s)`,
+      confirmLabel: `Create ${count} voucher(s)`,
       cancelLabel: "Cancel",
       danger: true,
     });
@@ -97,7 +102,7 @@ export function VouchersView() {
     setResults(null);
     setError(null);
     try {
-      const res = await pushVouchers(cutoff);
+      const res = await pushVouchers(cutoff, company);
       setResults(res);
       await load(cutoff); // pushed entries drop out of the summary
     } catch (e) {
@@ -223,16 +228,59 @@ export function VouchersView() {
             </tbody>
           </table>
 
+          {cutoff && summary.companies.length > 1 && (
+            <table class="push-table push-companies">
+              <thead>
+                <tr>
+                  <th>Company</th>
+                  <th class="num">To push</th>
+                  <th class="num">Blocking</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {summary.companies.map((c) => (
+                  <tr key={c.company}>
+                    <td>
+                      <span class="company-chip" style={`--hue:${companyHue(c.company)}`}>
+                        {companyName(c.company)}
+                      </span>
+                    </td>
+                    <td class="num">{c.toPush}</td>
+                    <td class="num">{c.incomplete + c.potential || ""}</td>
+                    <td class="num">
+                      <button
+                        class="push-btn push-btn-sm"
+                        disabled={!c.readyToPush || pushing}
+                        title={
+                          c.readyToPush
+                            ? undefined
+                            : c.incomplete + c.potential > 0
+                              ? "Classify this company's blocking entries first"
+                              : "Nothing to push"
+                        }
+                        onClick={() => doPush(c.company)}
+                      >
+                        Push {c.toPush}
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+
           <div class="push-actions">
-            <button class="push-btn" disabled={!canPush} onClick={doPush}>
-              {pushing ? "Pushing…" : "Create vouchers in Tally"}
+            <button class="push-btn" disabled={!canPush} onClick={() => doPush()}>
+              {pushing ? "Pushing…" : summary.companies.length > 1 ? "Create vouchers — all companies" : "Create vouchers in Tally"}
             </button>
             {!cutoff && (
               <span class="push-hint">Select a date to enable the push.</span>
             )}
             {cutoff && !summary.readyToPush && summary.totalBlocked > 0 && (
               <span class="push-hint">
-                {summary.totalBlocked} entr(y/ies) must be classified before pushing.
+                {summary.totalBlocked} entr(y/ies) must be classified before pushing
+                {summary.companies.length > 1 ? " everything — ready companies can push on their own above." : "."}
               </span>
             )}
             {cutoff && !summary.readyToPush && summary.totalBlocked === 0 && (

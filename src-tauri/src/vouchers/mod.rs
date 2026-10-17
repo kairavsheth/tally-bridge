@@ -30,6 +30,18 @@ pub fn remote_id(entry_id: i64) -> String {
     format!("TALLYBRIDGE-{entry_id}")
 }
 
+/// The narration a voucher carries: the user's narration, else the preserved
+/// original statement narration (counterparty, UTR / cheque no.) — the
+/// editable narration defaults to blank at import, and a voucher must never
+/// reach Tally without its audit trail.
+pub fn push_narration(entry: &LedgerEntryRow) -> &str {
+    let own = entry.narration.trim();
+    if !own.is_empty() {
+        return own;
+    }
+    entry.statement_narration.as_deref().map(str::trim).unwrap_or("")
+}
+
 /// Render the `<TALLYMESSAGE>` block for one classified entry. `debit_money`
 /// / `credit_money` say whether each side is a *money* ledger (cash, or a bank
 /// that is not an OD — `group_roles::is_money`, from the ledger cache); they
@@ -54,7 +66,7 @@ pub fn render_tally_message(
         &remote_id,
         vtype,
         entry.entry_date,
-        &entry.narration,
+        push_narration(entry),
         debit,
         credit,
         entry.amount,
@@ -116,6 +128,19 @@ mod tests {
         let start = msg.find(open).unwrap() + open.len();
         let end = msg[start..].find("</VOUCHERTYPENAME>").unwrap();
         msg[start..start + end].to_string()
+    }
+
+    #[test]
+    fn blank_narration_falls_back_to_statement_narration() {
+        let mut e = base_entry();
+        e.narration = "  ".into();
+        e.statement_narration = Some("NEFT-UTR123-ACME CORP".into());
+        let msg = render_tally_message(&e, true, false).unwrap().message;
+        assert!(msg.contains("<NARRATION>NEFT-UTR123-ACME CORP</NARRATION>"));
+        // The user's own narration wins when set.
+        e.narration = "Invoice 42".into();
+        let msg = render_tally_message(&e, true, false).unwrap().message;
+        assert!(msg.contains("<NARRATION>Invoice 42</NARRATION>"));
     }
 
     #[test]

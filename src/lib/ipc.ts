@@ -177,8 +177,18 @@ export function confirmImport(args: ConfirmImportArgs): Promise<ImportSaveResult
   return invoke("confirm_import", { args });
 }
 
-export function reevaluateBalance(company: string, bankLedgerGuid: string): Promise<BalanceReeval> {
-  return invoke("reevaluate_balance", { company, bankLedgerGuid });
+/**
+ * Re-evaluate the expected opening from Tally. `fromDate` = the statement's
+ * first transaction date; `leadingDuplicateNet` = net of its leading rows that
+ * are already imported (paise, statement sign).
+ */
+export function reevaluateBalance(
+  company: string,
+  bankLedgerGuid: string,
+  fromDate: string | null,
+  leadingDuplicateNet: number
+): Promise<BalanceReeval> {
+  return invoke("reevaluate_balance", { company, bankLedgerGuid, fromDate, leadingDuplicateNet });
 }
 
 export function listStatements(): Promise<StatementSummary[]> {
@@ -314,6 +324,11 @@ export function clearEntryCounterpart(entryId: number): Promise<void> {
 
 export function deleteEntry(entryId: number, comment: string): Promise<void> {
   return invoke("delete_entry", { entryId, comment });
+}
+
+/** Void a whole imported statement; returns how many entries were voided. */
+export function voidStatement(statementId: number, comment: string): Promise<number> {
+  return invoke("void_statement", { statementId, comment });
 }
 
 export function suggestContraPartner(entryId: number): Promise<ContraSuggestion | null> {
@@ -505,8 +520,9 @@ export function pushSummary(cutoff?: string | null): Promise<PushSummary> {
  * chronologically. Resumable: each created voucher is acknowledged in the DB
  * immediately, so a re-run skips what was already pushed.
  */
-export function pushVouchers(cutoff: string): Promise<VoucherResult[]> {
-  return invoke("push_vouchers", { cutoff });
+/** Push every ready entry up to `cutoff` — for one company (GUID), or all. */
+export function pushVouchers(cutoff: string, company?: string): Promise<VoucherResult[]> {
+  return invoke("push_vouchers", { cutoff, company: company ?? null });
 }
 
 // --- Push Trades to Tally --------------------------------------------------

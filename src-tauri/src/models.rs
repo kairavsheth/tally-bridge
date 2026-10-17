@@ -289,6 +289,10 @@ pub struct ParsedTransaction {
 #[serde(rename_all = "camelCase")]
 pub struct ParsedStatement {
     pub entity: Option<String>,
+    /// The statement period declared in its metadata ("Statement Period :
+    /// 01/04/2026 to 30/04/2026"), if any.
+    pub period_from: Option<NaiveDate>,
+    pub period_to: Option<NaiveDate>,
     pub delimiter: String,
     pub headers: Vec<String>,
     pub transactions: Vec<ParsedTransaction>,
@@ -419,6 +423,10 @@ pub struct ImportPreview {
     pub bank_ledger_guid: String,
     pub bank_ledger_name: String,
     pub entity: Option<String>,
+    /// The statement period declared in the file, if found (editable on the
+    /// preview; saved as the statement's coverage).
+    pub period_from: Option<NaiveDate>,
+    pub period_to: Option<NaiveDate>,
     pub delimiter: String,
     pub headers: Vec<String>,
     pub balances: StatementBalances,
@@ -495,6 +503,13 @@ pub struct ConfirmImportArgs {
     /// @mention fields. Defaulted for older callers.
     #[serde(default)]
     pub headers: Vec<String>,
+    /// The statement period (as parsed, or corrected on the preview). The saved
+    /// coverage is this range widened to the kept rows' dates; `None` = the
+    /// kept rows' dates alone.
+    #[serde(default)]
+    pub period_from: Option<NaiveDate>,
+    #[serde(default)]
+    pub period_to: Option<NaiveDate>,
     pub rows: Vec<ConfirmRow>,
 }
 
@@ -1639,9 +1654,25 @@ pub struct PushSummary {
     /// in scope. They push as Journal vouchers and are included in
     /// `total_to_push`; surfaced separately for the summary.
     pub cross_posting_journals: i64,
+    /// Readiness per company (each company's books push on their own).
+    pub companies: Vec<PushCompanyStatus>,
     /// All in-scope entries are valid and there is at least one to push.
     pub ready_to_push: bool,
     pub warnings: Vec<String>,
+}
+
+/// One company's push readiness up to the cutoff — mirrors included (a
+/// cross-posting mirror belongs to the cross-posted company).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushCompanyStatus {
+    /// Company GUID.
+    pub company: String,
+    pub to_push: i64,
+    pub incomplete: i64,
+    pub potential: i64,
+    /// Nothing blocks this company and it has at least one entry to push.
+    pub ready_to_push: bool,
 }
 
 // --- Push Trades to Tally --------------------------------------------------

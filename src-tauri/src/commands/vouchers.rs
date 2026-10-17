@@ -74,7 +74,8 @@ fn render_live(p: &Pending, live: &LiveMasters) -> Result<vouchers::RenderedVouc
 }
 
 /// Create vouchers in Tally for every ready entry on/before `cutoff`,
-/// chronologically. Refuses to start while any in-scope entry is unclassified
+/// chronologically — for one `company` (GUID), or every company when `None`.
+/// Refuses to start while any in-scope entry (of that company) is unclassified
 /// or still a potential transfer (the UI gates this too). Reports a per-entry
 /// outcome; failures are logged and skipped, not fatal, so a partial Tally
 /// outage doesn't lose the entries that did succeed.
@@ -82,7 +83,9 @@ fn render_live(p: &Pending, live: &LiveMasters) -> Result<vouchers::RenderedVouc
 pub async fn push_vouchers(
     state: State<'_, AppState>,
     cutoff: NaiveDate,
+    company: Option<String>,
 ) -> Result<Vec<VoucherResult>> {
+    let company = company.as_deref().filter(|c| !c.is_empty());
     // 1. Validate + snapshot under a brief lock; never hold it across the network.
     let pending: Vec<Pending> = {
         let guard = state.db.lock().unwrap();
@@ -90,7 +93,7 @@ pub async fn push_vouchers(
             .as_ref()
             .ok_or_else(|| Error::Auth("database is locked; unlock before pushing".into()))?;
 
-        let (incomplete, potential) = store::push_blockers(conn, Some(cutoff))?;
+        let (incomplete, potential) = store::push_blockers(conn, Some(cutoff), company)?;
         if incomplete > 0 || potential > 0 {
             return Err(Error::InvalidInput(format!(
                 "cannot push: {incomplete} unclassified and {potential} unresolved transfer \
@@ -98,7 +101,7 @@ pub async fn push_vouchers(
             )));
         }
 
-        let entries = store::entries_to_push(conn, Some(cutoff))?;
+        let entries = store::entries_to_push(conn, Some(cutoff), company)?;
         let mut pending = Vec::with_capacity(entries.len());
         for entry in entries {
             // The voucher type depends on both ledgers' group roles.

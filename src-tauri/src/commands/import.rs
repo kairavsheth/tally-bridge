@@ -1,4 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+use chrono::NaiveDate;
 
 use sha2::{Digest, Sha256};
 use tauri::State;
@@ -36,6 +38,12 @@ pub async fn import_statement(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.clone());
+    let first_date = parsed.transactions.iter().map(|t| t.txn_date).min();
+    // Live, before taking the DB lock (never held across the network).
+    let anchor = opening_anchor(&state, &company, &bank_ledger_guid, first_date).await;
+    if let Some(w) = &anchor.warning {
+        parsed.warnings.push(w.clone());
+    }
 
     // Everything below needs the DB (ledger cache + existing entries).
     let guard = state.db.lock().unwrap();
@@ -75,19 +83,23 @@ pub async fn import_statement(
         ledger.bank_account_no.as_deref(),
     );
 
+    let keys = ingest::dedupe::compute(&bank_ledger_guid, &parsed.transactions);
+    let existing = db::store::active_dedupe_keys(conn, &bank_ledger_guid)?;
+
     // Expected opening = Tally book balance (negated into the statement's sign
     // convention — debit/asset balances are negative in Tally) + net of our
-    // pending entries.
-    let expected_opening =
-        db::store::expected_opening(ledger.closing_balance, db::store::net_pending(conn, &bank_ledger_guid)?);
+    // pending entries, anchored on the statement's first date (see
+    // `OpeningAnchor`).
+    let leading = leading_duplicate_net(
+        parsed.transactions.iter().zip(keys.iter()).map(|(t, k)| (k.dedupe_key.as_str(), t.amount)),
+        &existing,
+    );
+    let (expected_opening, _) = anchor.expected(conn, &bank_ledger_guid, ledger.closing_balance, leading)?;
     // Preview seeds the check over all rows (no skips yet); the UI recomputes
     // it live as the user toggles Skip.
     let no_skips = vec![false; parsed.transactions.len()];
     let balance_check: BalanceCheck =
         ingest::balance::check(&parsed.balances, &parsed.transactions, &no_skips, expected_opening);
-
-    let keys = ingest::dedupe::compute(&bank_ledger_guid, &parsed.transactions);
-    let existing = db::store::active_dedupe_keys(conn, &bank_ledger_guid)?;
     let known = db::store::known_accounts(conn, &company, &bank_ledger_guid)?;
     // Our accounts in *other* companies — cross-company fund-transfer targets.
     let known_external = db::store::known_external_accounts(conn, &company)?;
@@ -236,6 +248,8 @@ pub async fn import_statement(
         company,
         bank_ledger_guid,
         bank_ledger_name: ledger.name,
+        period_from: parsed.period_from,
+        period_to: parsed.period_to,
         entity: parsed.entity,
         delimiter: parsed.delimiter,
         headers: parsed.headers,
@@ -260,8 +274,14 @@ pub async fn reevaluate_balance(
     state: State<'_, AppState>,
     company: String,
     bank_ledger_guid: String,
+    // The statement's first transaction date and the net of its leading rows
+    // that are already-imported duplicates (from the preview) — display only;
+    // `confirm_import` recomputes both itself.
+    from_date: Option<NaiveDate>,
+    leading_duplicate_net: Option<i64>,
 ) -> Result<BalanceReeval> {
     // Refresh from Tally first — never hold the DB lock across the await.
+    let anchor = opening_anchor(&state, &company, &bank_ledger_guid, from_date).await;
     let warning = match state.tally.fetch_ledgers(&company).await {
         Ok(fresh) => {
             let guard = state.db.lock().unwrap();
@@ -279,13 +299,13 @@ pub async fn reevaluate_balance(
         .ok_or_else(|| Error::Auth("database is locked; unlock first".into()))?;
     let ledger = db::cache::ledger_by_guid(conn, &bank_ledger_guid)?
         .ok_or_else(|| Error::InvalidInput("selected ledger is not in the cache".into()))?;
-    let net_pending = db::store::net_pending(conn, &bank_ledger_guid)?;
-    let expected_opening = db::store::expected_opening(ledger.closing_balance, net_pending);
+    let (expected_opening, net_pending) =
+        anchor.expected(conn, &bank_ledger_guid, ledger.closing_balance, leading_duplicate_net.unwrap_or(0))?;
     Ok(BalanceReeval {
         expected_opening,
-        tally_closing_balance: ledger.closing_balance,
+        tally_closing_balance: anchor.book.or(ledger.closing_balance),
         net_pending,
-        warning,
+        warning: anchor.warning.or(warning),
     })
 }
 
@@ -312,6 +332,11 @@ pub async fn confirm_import(
             ));
         }
     }
+    if let (Some(f), Some(t)) = (args.period_from, args.period_to) {
+        if f > t {
+            return Err(Error::InvalidInput("the statement period ends before it starts".into()));
+        }
+    }
     if args.override_balance
         && args.override_comment.as_deref().map(str::trim).unwrap_or("").is_empty()
     {
@@ -319,6 +344,9 @@ pub async fn confirm_import(
             "a comment is required to override the balance check".into(),
         ));
     }
+
+    let first_date = args.rows.iter().map(|r| r.txn_date).min();
+    let anchor = opening_anchor(&state, &args.company, &args.bank_ledger_guid, first_date).await;
 
     let mut guard = state.db.lock().unwrap();
     let conn = guard
@@ -342,10 +370,10 @@ pub async fn confirm_import(
     let skip: Vec<bool> = args.rows.iter().map(|r| r.skip).collect();
     let book_balance =
         db::cache::ledger_by_guid(conn, &args.bank_ledger_guid)?.and_then(|l| l.closing_balance);
-    let expected_opening = db::store::expected_opening(
-        book_balance,
-        db::store::net_pending(conn, &args.bank_ledger_guid)?,
-    );
+    let existing = db::store::active_dedupe_keys(conn, &args.bank_ledger_guid)?;
+    let leading =
+        leading_duplicate_net(args.rows.iter().map(|r| (r.dedupe_key.as_str(), r.amount)), &existing);
+    let (expected_opening, _) = anchor.expected(conn, &args.bank_ledger_guid, book_balance, leading)?;
     let check = ingest::balance::check(&args.balances, &rows, &skip, expected_opening);
     if check.severity == "severe" && !args.override_balance {
         return Err(Error::InvalidInput(format!(
@@ -383,7 +411,7 @@ pub async fn list_statements(state: State<'_, AppState>) -> Result<Vec<Statement
                 (SELECT COUNT(*) FROM ledger_entries e WHERE e.statement_id = s.id AND e.deleted = 0),
                 s.from_date, s.to_date
          FROM statements s
-         WHERE s.file_hash NOT LIKE '__generated__:%'
+         WHERE s.file_hash NOT LIKE '__generated__:%' AND s.voided = 0
          ORDER BY s.id DESC",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -401,6 +429,87 @@ pub async fn list_statements(state: State<'_, AppState>) -> Result<Vec<Statement
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
+/// What the statement-import opening check compares against. Preferably
+/// Tally's balance **as of the day before the statement's first transaction**
+/// (`book`) — so a gap-filling earlier statement, or a voucher entered in Tally
+/// after the statement's period, doesn't read as a mismatch — paired with our
+/// pending entries dated before that day. When Tally can't answer (offline),
+/// falls back to the account's current (cached) balance + every pending entry,
+/// with a warning.
+struct OpeningAnchor {
+    book: Option<i64>,
+    before: Option<NaiveDate>,
+    warning: Option<String>,
+}
+
+async fn opening_anchor(
+    state: &State<'_, AppState>,
+    company: &str,
+    bank_ledger_guid: &str,
+    first_date: Option<NaiveDate>,
+) -> OpeningAnchor {
+    let none = |warning| OpeningAnchor { book: None, before: None, warning };
+    let Some(first) = first_date else { return none(None) };
+    let Some(day_before) = first.pred_opt() else { return none(None) };
+    match state.tally.ledger_closing_as_of(company, bank_ledger_guid, day_before).await {
+        Ok(Some(book)) => OpeningAnchor { book: Some(book), before: Some(first), warning: None },
+        Ok(None) => none(Some(
+            "Tally returned no balance for this account as of the statement start; compared against its current balance".into(),
+        )),
+        Err(e) => none(Some(format!(
+            "couldn't read the account's balance as of the statement start from Tally ({e}); compared against its cached current balance"
+        ))),
+    }
+}
+
+impl OpeningAnchor {
+    /// The expected opening (statement sign) and the pending net it used.
+    /// `leading_duplicates` = the net of the statement's leading rows that are
+    /// already imported (dated on/after the anchor day, so outside the as-of
+    /// balance and the pending net, yet before the first new row).
+    fn expected(
+        &self,
+        conn: &rusqlite::Connection,
+        bank_ledger_guid: &str,
+        cached_closing: Option<i64>,
+        leading_duplicates: i64,
+    ) -> Result<(Option<i64>, i64)> {
+        match self.book {
+            Some(book) => {
+                let pending = db::store::net_pending(conn, bank_ledger_guid, self.before)?;
+                Ok((db::store::expected_opening(Some(book), pending + leading_duplicates), pending))
+            }
+            // Current balance: already includes every known entry, duplicates too.
+            None => {
+                let pending = db::store::net_pending(conn, bank_ledger_guid, None)?;
+                Ok((db::store::expected_opening(cached_closing, pending), pending))
+            }
+        }
+    }
+}
+
+/// Net (statement sign) of the statement's leading rows — in file order, up to
+/// the first new one — that duplicate an active entry already imported.
+fn leading_duplicate_net<'a>(
+    rows: impl Iterator<Item = (&'a str, i64)>,
+    existing: &HashMap<String, i64>,
+) -> i64 {
+    rows.take_while(|(key, _)| existing.contains_key(*key)).map(|(_, amount)| amount).sum()
+}
+
 fn hex_sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leading_duplicate_net_stops_at_the_first_new_row() {
+        let existing: HashMap<String, i64> = [("a".to_string(), 1), ("c".to_string(), 3)].into();
+        let rows = [("a", 500), ("b", -200), ("c", 900)];
+        assert_eq!(leading_duplicate_net(rows.iter().copied(), &existing), 500);
+        assert_eq!(leading_duplicate_net([("b", 1)].into_iter(), &existing), 0);
+    }
 }

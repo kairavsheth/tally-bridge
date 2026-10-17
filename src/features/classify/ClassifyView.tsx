@@ -10,6 +10,7 @@ import {
   queryEntries,
   queryEntryIds,
   restoreEntry,
+  voidStatement,
   setEntryCounterpart,
   setEntryNarration,
   setTransferPair,
@@ -284,6 +285,20 @@ export function ClassifyView() {
       confirmLabel: "Delete",
     });
     if (comment) wrap(bulkDeleteEntries([e.id], comment));
+  };
+
+  const voidOne = async (e: LedgerEntryRow) => {
+    const comment = await dialogs.prompt({
+      title: "Void whole statement",
+      message:
+        "Soft-deletes every transaction imported from this entry's statement file and lets the " +
+        "file be imported again (e.g. against the right account). Refused if any of them is " +
+        "already pushed to Tally. Reason (required):",
+      required: true,
+      danger: true,
+      confirmLabel: "Void statement",
+    });
+    if (comment) wrap(voidStatement(e.statementId, comment));
   };
 
   const toggleExpand = (id: number) => {
@@ -588,6 +603,7 @@ export function ClassifyView() {
                           onConvert={(mode) => setConvert({ entry: e, mode })}
                           onDelete={() => void deleteOne(e)}
                           onRestore={() => wrap(restoreEntry(e.id))}
+                          onVoidStatement={() => void voidOne(e)}
                         />
                       </td>
                     </tr>

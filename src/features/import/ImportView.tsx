@@ -100,7 +100,15 @@ export function ImportView() {
     setReevalNote(null);
     setError(null);
     try {
-      const r = await reevaluateBalance(preview.company, preview.bankLedgerGuid);
+      // Anchor on the statement's first date; its leading rows that are already
+      // imported sit between that day and the first new row.
+      const fromDate = preview.rows.reduce<string | null>((m, r) => (m && m <= r.txnDate ? m : r.txnDate), null);
+      let leadingDuplicateNet = 0;
+      for (const row of preview.rows) {
+        if (!row.duplicateOf) break;
+        leadingDuplicateNet += row.amount;
+      }
+      const r = await reevaluateBalance(preview.company, preview.bankLedgerGuid, fromDate, leadingDuplicateNet);
       setPreview((p) =>
         p ? { ...p, balanceCheck: { ...p.balanceCheck, expectedOpening: r.expectedOpening } } : p
       );
@@ -454,6 +462,8 @@ export function ImportView() {
         overrideBalance: overrideComment !== null,
         overrideComment,
         headers: preview.headers,
+        periodFrom: preview.periodFrom,
+        periodTo: preview.periodTo,
         rows,
       });
       setSaved(result);
@@ -571,6 +581,7 @@ export function ImportView() {
             onReevaluate={reevaluate}
             reevaluating={reevaluating}
             note={reevalNote}
+            onPeriod={(periodFrom, periodTo) => setPreview((p) => (p ? { ...p, periodFrom, periodTo } : p))}
           />
 
           {preview.alreadyImported && (
@@ -876,12 +887,15 @@ function BalanceBand({
   onReevaluate,
   reevaluating,
   note,
+  onPeriod,
 }: {
   preview: ImportPreview;
   recon: Recon;
   onReevaluate: () => void;
   reevaluating: boolean;
   note: string | null;
+  /** Correct the statement period (saved as the statement's coverage). */
+  onPeriod: (from: string | null, to: string | null) => void;
 }) {
   const b = preview.balances;
   const em = preview.entityMatch;
@@ -907,6 +921,23 @@ function BalanceBand({
     <div class="balance-band">
       <span class={emClass} title={em.message}>
         Account: <strong>{em.status}</strong>
+      </span>
+      <span
+        class="bal-chip muted bal-period"
+        title="Statement period — saved as this statement's coverage (widened to the imported rows). Blank = the rows' dates."
+      >
+        Period:{" "}
+        <input
+          type="date"
+          value={preview.periodFrom ?? ""}
+          onInput={(e) => onPeriod((e.target as HTMLInputElement).value || null, preview.periodTo)}
+        />
+        {" → "}
+        <input
+          type="date"
+          value={preview.periodTo ?? ""}
+          onInput={(e) => onPeriod(preview.periodFrom, (e.target as HTMLInputElement).value || null)}
+        />
       </span>
       {recon.hasLeadingSkips
         ? chip(
