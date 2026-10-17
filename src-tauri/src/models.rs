@@ -1416,6 +1416,30 @@ pub struct BankTypeOptions {
     pub options: Vec<SlotOptions>,
 }
 
+/// Result of importing a bank-classifier seed file (docs/daybook-seed.md).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeedImportReport {
+    /// `seed:<file hash>` — re-importing the same file replaces it.
+    pub origin: String,
+    pub records: usize,
+    pub imported: usize,
+    pub examples: usize,
+    pub skipped: usize,
+    /// Why records were skipped (`ref: reason`, the first 50).
+    pub reasons: Vec<String>,
+}
+
+/// A stored seed (Settings → Bank classifier).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeedInfo {
+    pub origin: String,
+    pub examples: i64,
+    pub uses: i64,
+    pub updated_at: String,
+}
+
 /// A human decision on one slot. `label_id` = the chosen master's Tally GUID
 /// (for name-keyed masters without a GUID, the name); `None` clears the slot.
 #[derive(Debug, Clone, Serialize, Deserialize)]

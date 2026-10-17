@@ -17,13 +17,14 @@ use tauri::State;
 
 use crate::daybook::classify::{self as dc, EntryFacts, Master, SlotDef, Under, DOMAIN};
 use crate::daybook::narration::{self, Fields};
+use crate::daybook::seed;
 use crate::db::{self, daybook as dbd, learn::AppliedReward, store};
 use crate::error::{Error, Result};
 use crate::learn::{self, Candidate, Config, Example, Scored};
 use crate::models::{
     BankEntryReview, BankReviewItem, BankReviewPage, BankTypeOptions, EntryQuery, LedgerEntryRow,
-    NarrationSegment, ReviewSlot, SlotAssignment, SlotDecision, SlotOptions, StatusCount,
-    TradeClassifyResult,
+    NarrationSegment, ReviewSlot, SeedImportReport, SeedInfo, SlotAssignment, SlotDecision, SlotOptions,
+    StatusCount, TradeClassifyResult,
 };
 use crate::state::AppState;
 
@@ -1112,6 +1113,70 @@ pub async fn unreview_bank_slots(
     })
 }
 
+// --- Seed (starting knowledge) ------------------------------------------------
+
+/// Import a seed file of historical decisions (`docs/daybook-seed.md`): every
+/// record is checked against the app's own masters cache (unknown GUIDs are
+/// skipped, never guessed) and taught at the seed reward, kept apart from the
+/// user's own decisions. Re-importing the same file replaces it.
+#[tauri::command]
+pub async fn import_daybook_seed(state: State<'_, AppState>, path: String) -> Result<SeedImportReport> {
+    let bytes = std::fs::read(&path)?;
+    with_db(&state, |conn| import_seed(conn, &bytes))
+}
+
+fn import_seed(conn: &mut Connection, bytes: &[u8]) -> Result<SeedImportReport> {
+    use sha2::{Digest, Sha256};
+    let text = String::from_utf8_lossy(bytes);
+    let file = seed::parse(&text).map_err(Error::InvalidInput)?;
+    let hash = Sha256::digest(bytes);
+    let origin = format!("seed:{}", hash.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>());
+    let ledgers = dbd::known_ledgers(conn)?;
+    let (companies, _) = db::cache::read_companies(conn)?;
+    let companies: std::collections::BTreeMap<String, String> = companies.into_iter().map(|c| (c.guid, c.name)).collect();
+    let known = seed::Known { ledgers: &ledgers, companies: &companies };
+    let tx = conn.transaction()?;
+    db::learn::remove_seed(&tx, DOMAIN, Some(&origin))?;
+    let mut report = SeedImportReport { origin: origin.clone(), records: file.records.len(), ..Default::default() };
+    for r in &file.records {
+        match seed::examples(r, &known) {
+            Ok(examples) => {
+                for e in &examples {
+                    db::learn::record_seed(&tx, DOMAIN, e.field, e.company.as_deref(), &e.features, &e.label, seed::SEED_REWARD, &origin)?;
+                }
+                report.imported += 1;
+                report.examples += examples.len();
+            }
+            Err(why) => {
+                report.skipped += 1;
+                if report.reasons.len() < 50 {
+                    report.reasons.push(format!("{}: {why}", r.reference_id));
+                }
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(report)
+}
+
+/// The imported seeds.
+#[tauri::command]
+pub async fn daybook_seeds(state: State<'_, AppState>) -> Result<Vec<SeedInfo>> {
+    with_db(&state, |conn| {
+        Ok(db::learn::seeds(conn, DOMAIN)?
+            .into_iter()
+            .map(|(origin, examples, uses, updated_at)| SeedInfo { origin, examples, uses, updated_at })
+            .collect())
+    })
+}
+
+/// Remove a seed (every seed when `origin` is omitted); what the user taught
+/// is untouched. Returns the examples removed.
+#[tauri::command]
+pub async fn remove_daybook_seed(state: State<'_, AppState>, origin: Option<String>) -> Result<usize> {
+    with_db(&state, |conn| db::learn::remove_seed(conn, DOMAIN, origin.as_deref()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1345,5 +1410,48 @@ mod tests {
         let r = review(&conn, ids[2]);
         assert_eq!(slot(&r, "type").state.as_deref(), Some("reviewed"));
         assert_eq!(r.item.entry_type, "normal");
+    }
+
+    #[test]
+    fn a_seed_teaches_like_reviews_and_can_be_removed() {
+        let mut conn = setup();
+        conn.execute_batch(
+            "INSERT INTO tally_companies (guid, name) VALUES ('Demo Co', 'Demo Co'), ('Company B', 'Company B');",
+        )
+        .unwrap();
+        let rec = |r: &str, p: &str| {
+            serde_json::json!({
+                "ref": r, "company": "Demo Co", "account": "bank-guid-1", "date": "2025-05-03",
+                "direction": "dr", "amount": 1250000, "particulars": p, "narration": "Rent - Mehta",
+                "decision": {"type": "normal", "counterLedger": "rent-a"}
+            })
+        };
+        let file = serde_json::json!({
+            "format": "tally-bridge.daybook-seed", "version": 1,
+            "records": [
+                rec("v1", "NEFT-MEHTA PROPERTIES-RENT"),
+                rec("v2", "NEFT-MEHTA PROPERTIES-RENT"),
+                {"ref": "v3", "company": "Demo Co", "account": "bank-guid-1", "date": "2025-05-03",
+                 "direction": "dr", "amount": 100, "particulars": "x", "narration": "",
+                 "decision": {"type": "normal", "counterLedger": "unknown-guid"}}
+            ]
+        });
+        let report = import_seed(&mut conn, file.to_string().as_bytes()).unwrap();
+        assert_eq!((report.records, report.imported, report.skipped), (3, 2, 1));
+        assert!(report.reasons[0].starts_with("v3:"), "{:?}", report.reasons);
+
+        import(&mut conn, "h1", &[("NEFT-MEHTA PROPERTIES-RENT JUN", -1_250_000)]);
+        classify_all(&mut conn);
+        let id = id_of(&conn, "NEFT-MEHTA PROPERTIES-RENT JUN");
+        let r = review(&conn, id);
+        assert_eq!(slot(&r, "counterLedger").current_id.as_deref(), Some("rent-a"));
+        assert_eq!(r.entry.narration, "Rent - Mehta");
+
+        // Re-importing the same file replaces it; removing it leaves nothing.
+        let again = import_seed(&mut conn, file.to_string().as_bytes()).unwrap();
+        assert_eq!(again.origin, report.origin);
+        assert_eq!(db::learn::seeds(&conn, DOMAIN).unwrap().len(), 1);
+        assert!(db::learn::remove_seed(&conn, DOMAIN, None).unwrap() > 0);
+        assert!(db::learn::seeds(&conn, DOMAIN).unwrap().is_empty());
     }
 }

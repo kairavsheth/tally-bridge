@@ -7,3 +7,4 @@
 
 pub mod classify;
 pub mod narration;
+pub mod seed;

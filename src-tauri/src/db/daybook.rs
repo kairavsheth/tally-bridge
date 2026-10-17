@@ -98,6 +98,34 @@ pub fn facts(conn: &Connection, e: &LedgerEntryRow) -> Result<EntryFacts> {
     })
 }
 
+/// The account kind of a bank-side ledger, as the classifier sees it:
+/// bank | bankOd | addonCard | other.
+fn account_kind(is_bank: bool, is_od: bool, link_group: Option<&str>) -> &'static str {
+    if is_od {
+        "bankOd"
+    } else if is_bank {
+        "bank"
+    } else if link_group == Some("addonCard") {
+        "addonCard"
+    } else {
+        "other"
+    }
+}
+
+/// Every cached ledger: `guid → (company, name, account kind)` (for checking
+/// seed records against the app's own masters).
+pub fn known_ledgers(conn: &Connection) -> Result<std::collections::BTreeMap<String, (String, String, String)>> {
+    let mut stmt = conn.prepare("SELECT guid, company, name, is_bank, is_od, link_group FROM tally_ledgers")?;
+    let rows = stmt.query_map([], |r| {
+        let lg: Option<String> = r.get(5)?;
+        Ok((
+            r.get::<_, String>(0)?,
+            (r.get(1)?, r.get(2)?, account_kind(r.get(3)?, r.get(4)?, lg.as_deref()).to_string()),
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// The full classifier context of a stored entry.
 pub fn context(conn: &Connection, e: &LedgerEntryRow) -> Result<Context> {
     let (account, direction) = bank_side(e);
@@ -109,16 +137,7 @@ pub fn context(conn: &Connection, e: &LedgerEntryRow) -> Result<Context> {
             |r| {
                 let (bank, od, lg, parent): (bool, bool, Option<String>, Option<String>) =
                     (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
-                let kind = if od {
-                    "bankOd"
-                } else if bank {
-                    "bank"
-                } else if lg.as_deref() == Some("addonCard") {
-                    "addonCard"
-                } else {
-                    "other"
-                };
-                Ok((kind.to_string(), parent))
+                Ok((account_kind(bank, od, lg.as_deref()).to_string(), parent))
             },
         )
         .optional()?

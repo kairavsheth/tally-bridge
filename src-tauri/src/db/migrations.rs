@@ -7,7 +7,10 @@ use rusqlite::Connection;
 
 use crate::error::Result;
 
-const MIGRATIONS: &[&str] = &[include_str!("sql/0001_schema.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("sql/0001_schema.sql"),
+    include_str!("sql/0002_learn_origin.sql"),
+];
 
 pub fn apply(conn: &Connection) -> Result<()> {
     conn.execute_batch(

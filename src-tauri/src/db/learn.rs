@@ -57,7 +57,7 @@ pub fn record_delta(
             (domain, field, company, feature_key, features, label_id, label_name,
              weight, last_outcome, source_ref)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-         ON CONFLICT (domain, field, company, feature_key, label_id) DO UPDATE SET
+         ON CONFLICT (domain, field, company, origin, feature_key, label_id) DO UPDATE SET
             weight = max(?11, min(?12, weight + excluded.weight)),
             label_name = excluded.label_name,
             last_outcome = excluded.last_outcome,
@@ -80,6 +80,67 @@ pub fn record_delta(
         ],
     )?;
     Ok(())
+}
+
+/// Seed knowledge (`origin` = `seed:<file hash>`, see
+/// `docs/daybook-seed.md`): one example at a fixed reward, kept apart from the
+/// user's own (`origin` 'user') so it can be replaced or removed alone.
+#[allow(clippy::too_many_arguments)]
+pub fn record_seed(
+    conn: &Connection,
+    domain: &str,
+    field: &str,
+    company: Option<&str>,
+    features: &SparseVec,
+    label: &Candidate,
+    reward: f32,
+    origin: &str,
+) -> Result<()> {
+    if features.is_empty() || label.id.is_empty() {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO learn_examples
+            (domain, field, company, origin, feature_key, features, label_id, label_name,
+             weight, last_outcome)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'seed')
+         ON CONFLICT (domain, field, company, origin, feature_key, label_id) DO UPDATE SET
+            weight = max(?10, min(?11, weight + excluded.weight)),
+            uses = uses + 1,
+            updated_at = datetime('now')",
+        params![
+            domain,
+            field,
+            company.unwrap_or(""),
+            origin,
+            features.key(),
+            features.to_json(),
+            label.id,
+            label.name,
+            reward,
+            learn::WEIGHT_MIN,
+            learn::WEIGHT_MAX,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Drop every example of a domain's seeds (all seeds when `origin` is None).
+pub fn remove_seed(conn: &Connection, domain: &str, origin: Option<&str>) -> Result<usize> {
+    Ok(conn.execute(
+        "DELETE FROM learn_examples WHERE domain = ?1 AND origin LIKE 'seed:%' AND (?2 IS NULL OR origin = ?2)",
+        params![domain, origin],
+    )?)
+}
+
+/// The seeds of a domain: `(origin, examples, uses, last updated)`.
+pub fn seeds(conn: &Connection, domain: &str) -> Result<Vec<(String, i64, i64, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT origin, COUNT(*), SUM(uses), MAX(updated_at) FROM learn_examples
+         WHERE domain = ?1 AND origin LIKE 'seed:%' GROUP BY origin ORDER BY 4 DESC",
+    )?;
+    let rows = stmt.query_map([domain], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
 /// Every remembered decision for a field (all companies — an example from
