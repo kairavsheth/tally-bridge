@@ -862,6 +862,7 @@ mod tests {
             link_group: None,
             linked_company_guid: None,
             linked_ledger_guid: None,
+            parent_card_ledger_guid: None,
         };
         db::cache::upsert_ledgers(
             &conn,

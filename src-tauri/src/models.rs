@@ -60,6 +60,10 @@ pub struct TallyLedger {
     /// written by the app). Used to discover pre-existing links.
     pub linked_company_guid: Option<String>,
     pub linked_ledger_guid: Option<String>,
+    /// The PARENTCARDLEDGER UDF of an add-on card ledger (the add-on holder's
+    /// side): the GUID of the parent card's ledger, in the linked company.
+    #[serde(default)]
+    pub parent_card_ledger_guid: Option<String>,
     /// Every role (`group_roles::ROLES` key) this ledger plays, from its
     /// group and the user's group-role settings — what pickers filter by.
     #[serde(default)]
@@ -346,6 +350,12 @@ pub struct ParsedTransaction {
     pub running_balance: Option<i64>,
     /// The original row fields, kept as import metadata.
     pub raw: Vec<String>,
+    /// Who used the card (a card statement's primary / add-on holder name).
+    #[serde(default)]
+    pub card_holder: Option<String>,
+    /// The add-on card number printed beside the holder, if any.
+    #[serde(default)]
+    pub card_holder_card: Option<String>,
 }
 
 /// The parser's raw output for a statement file (before DB/Tally context is
@@ -465,6 +475,10 @@ pub struct PreviewRow {
     pub reference: Option<String>,
     pub running_balance: Option<i64>,
     pub raw: Vec<String>,
+    #[serde(default)]
+    pub card_holder: Option<String>,
+    #[serde(default)]
+    pub card_holder_card: Option<String>,
     pub dedupe_key: String,
     pub occurrence_index: i64,
     /// Existing active entry this overlaps (already imported, perhaps via a
@@ -517,6 +531,10 @@ pub struct ConfirmRow {
     pub reference: Option<String>,
     pub running_balance: Option<i64>,
     pub raw: Vec<String>,
+    #[serde(default)]
+    pub card_holder: Option<String>,
+    #[serde(default)]
+    pub card_holder_card: Option<String>,
     pub dedupe_key: String,
     pub occurrence_index: i64,
     /// User chose to skip (treated as a soft-deleted entry).
@@ -575,7 +593,35 @@ pub struct ConfirmImportArgs {
     pub period_from: Option<NaiveDate>,
     #[serde(default)]
     pub period_to: Option<NaiveDate>,
+    /// The ledger the import screen suggested for this file (if any); the
+    /// chosen one is taught to the statement-account learner either way.
+    #[serde(default)]
+    pub suggested_ledger_guid: Option<String>,
     pub rows: Vec<ConfirmRow>,
+}
+
+/// Which company · bank ledger a statement file belongs to, read from the
+/// file (`ingest::account`) before anything else is chosen.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatementAccountGuess {
+    /// The account / card number found in the file.
+    pub entity: Option<String>,
+    /// Ranked, best first.
+    pub suggestions: Vec<AccountSuggestion>,
+    /// The best is sure enough to preselect.
+    pub sure: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSuggestion {
+    pub company: String,
+    pub company_name: String,
+    pub ledger_guid: String,
+    pub ledger_name: String,
+    pub score: f32,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -660,6 +706,10 @@ pub struct LedgerEntryRow {
     /// reconciliation mismatch forced through). The reason lives on the
     /// statement; the full text is fetched with `entry_detail`.
     pub statement_overridden: bool,
+    /// Who used the card (a card statement's primary / add-on holder name;
+    /// `metadata.cardHolder`).
+    #[serde(default)]
+    pub card_holder: Option<String>,
 }
 
 /// The full original statement / expense detail behind a single entry, fetched
@@ -862,6 +912,10 @@ pub struct ExpenseAccount {
     pub ignored: bool,
     pub row_count: usize,
     pub matched_count: usize,
+    /// An add-on card account: matched in its parent card's ledger (named
+    /// "Ledger · Company"), validated by the statement's card-holder column.
+    #[serde(default)]
+    pub matched_in: Option<String>,
 }
 
 /// One expense row, shaped to targets, with its match against a stored entry.
@@ -888,6 +942,9 @@ pub struct ExpenseRow {
     pub matched_on: Vec<String>,
     /// The matched entry's current narration, for display.
     pub matched_narration: Option<String>,
+    /// The matched entry's card holder (card statements), for display.
+    #[serde(default)]
+    pub matched_card_holder: Option<String>,
 }
 
 /// User-supplied overrides for a re-run of the expense preview.
@@ -928,11 +985,6 @@ pub struct ExpenseImportPreview {
 #[serde(rename_all = "camelCase")]
 pub struct ConfirmExpenseRow {
     pub matched_entry_id: i64,
-    /// Replacement narration (comment), when the user keeps it.
-    pub narration: Option<String>,
-    /// Counterpart ledger to classify the open side with, when chosen.
-    pub counterpart_ledger_guid: Option<String>,
-    pub counterpart_ledger_name: Option<String>,
     pub category: Option<String>,
     pub tags: Option<String>,
     pub comment: Option<String>,
@@ -954,10 +1006,8 @@ pub struct ConfirmExpenseArgs {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExpenseApplyResult {
-    /// Entries that received metadata/narration enrichment.
+    /// Entries linked to their expense row and enriched (`metadata.expense`).
     pub enriched: usize,
-    /// Entries whose open side was classified from a chosen counterpart.
-    pub classified: usize,
 }
 
 /// Contra / fund-transfer detection persisted in an entry's metadata. Survives
@@ -1714,6 +1764,15 @@ pub struct IntercompanyLink {
     pub group_kind_b: LinkGroupKind,
     /// Whether the last push of both ledgers' UDFs to Tally succeeded.
     pub synced_to_tally: bool,
+    /// An add-on card link: the add-on holder's company (the child side) …
+    #[serde(default)]
+    pub child_company: Option<String>,
+    /// … and the parent card's ledger, in the other company (written to the
+    /// child ledger's PARENTCARDLEDGER UDF).
+    #[serde(default)]
+    pub parent_card_guid: Option<String>,
+    #[serde(default)]
+    pub parent_card_name: Option<String>,
     /// Set only on the response to a save/delete when the Tally push
     /// partially failed but the local mapping was kept anyway (offline-
     /// friendly, like the rest of the ledger cache).

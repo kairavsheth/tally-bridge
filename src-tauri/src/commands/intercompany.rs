@@ -118,6 +118,69 @@ pub async fn delete_intercompany_link(state: State<'_, AppState>, id: i64) -> Re
     Ok(())
 }
 
+/// Name the add-on holder's side of an add-on card link (`child_company`)
+/// and its parent card ledger — a card ledger of the **other** company; the
+/// child ledger's PARENTCARDLEDGER UDF is written in Tally (best effort, like
+/// the link UDFs: a failure keeps the local choice and is reported). `None`
+/// clears it. An expense report of the add-on holder then matches entries
+/// imported in the parent card's statement.
+#[tauri::command]
+pub async fn set_addon_parent_card(
+    state: State<'_, AppState>,
+    link_id: i64,
+    child_company: Option<String>,
+    parent_card_guid: Option<String>,
+) -> Result<IntercompanyLink> {
+    let (link, parent) = {
+        let guard = state.db.lock().unwrap();
+        let conn = guard.as_ref().ok_or_else(|| Error::Auth("database is locked".into()))?;
+        let link = store::get(conn, link_id)?.ok_or_else(|| Error::InvalidInput("link not found".into()))?;
+        if link.group_kind_a != LinkGroupKind::AddonCard {
+            return Err(Error::InvalidInput("only an add-on card link has a parent card".into()));
+        }
+        let parent = match (child_company.as_deref(), parent_card_guid.as_deref().filter(|g| !g.is_empty())) {
+            (Some(child), Some(guid)) => {
+                let other = if child == link.company_a {
+                    &link.company_b
+                } else if child == link.company_b {
+                    &link.company_a
+                } else {
+                    return Err(Error::InvalidInput("the add-on side must be one of the link's companies".into()));
+                };
+                let (company, name, is_bank): (String, String, bool) = conn
+                    .query_row("SELECT company, name, is_bank FROM tally_ledgers WHERE guid = ?1", [guid], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0))
+                    })
+                    .map_err(|_| Error::InvalidInput("the parent card ledger is not in the cache; refresh ledgers".into()))?;
+                if &company != other || !is_bank {
+                    return Err(Error::InvalidInput(
+                        "the parent card must be a bank / card ledger of the other company".into(),
+                    ));
+                }
+                Some((guid.to_string(), name))
+            }
+            (None, None) | (Some(_), None) => None,
+            (None, Some(_)) => return Err(Error::InvalidInput("choose which side holds the add-on card".into())),
+        };
+        (link, parent)
+    };
+    let child = parent.as_ref().and(child_company.clone());
+    // The child ledger carries the UDF; the other side's is cleared.
+    let mut warning = None;
+    for (company, guid) in [(&link.company_a, &link.ledger_a_guid), (&link.company_b, &link.ledger_b_guid)] {
+        let value = (child.as_deref() == Some(company.as_str())).then(|| parent.as_ref().map(|p| p.0.as_str())).flatten();
+        if let Err(e) = state.tally.alter_ledger_parent_card(company, guid, value).await {
+            warning.get_or_insert(format!("Could not update the parent card in Tally: {e}"));
+        }
+    }
+    let guard = state.db.lock().unwrap();
+    let conn = guard.as_ref().ok_or_else(|| Error::Auth("database is locked".into()))?;
+    store::set_parent_card(conn, link_id, child.as_deref(), parent.as_ref().map(|(g, n)| (g.as_str(), n.as_str())))?;
+    let mut out = store::get(conn, link_id)?.expect("exists");
+    out.sync_warning = warning;
+    Ok(out)
+}
+
 /// Setting recording when every company combination was last scanned for
 /// links Tally already records — absent ⇒ the first-run scan is still due.
 pub const SCANNED_AT_KEY: &str = "intercompany.scannedAt";
@@ -168,6 +231,8 @@ pub async fn scan_intercompany_links(state: State<'_, AppState>) -> Result<Inter
         };
         discovered.push(store::insert(conn, &input, found.kind, found.kind, true)?);
     }
+    // Parent cards Tally already records on add-on ledgers.
+    store::adopt_parent_cards(conn)?;
     // A scan that had to fall back to cached data (Tally unreachable) stays
     // due, so the first-run scan retries on the next unlock.
     if warnings.is_empty() {

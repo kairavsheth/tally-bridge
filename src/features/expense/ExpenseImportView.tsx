@@ -56,19 +56,12 @@ function missingRequired(m: ExpenseColumnMapping | null): string[] {
   return out;
 }
 
-interface RowEdit {
-  counterpartGuid?: string | null;
-  counterpartName?: string | null;
-  useComment?: boolean; // overwrite narration with the comment
-}
-
 export function ExpenseImportView() {
   const [companies, setCompanies] = useState<TallyCompany[]>([]);
   const [company, setCompany] = useState("");
   const [companyNote, setCompanyNote] = useState<string | null>(null);
 
-  // All ledgers for the company (bank subset is used for account bindings;
-  // every ledger is selectable as a counterpart).
+  // The company's ledgers (the bank / add-on card subset binds home accounts).
   const [ledgers, setLedgers] = useState<TallyLedger[]>([]);
 
   const [filePath, setFilePath] = useState<string | null>(null);
@@ -80,7 +73,6 @@ export function ExpenseImportView() {
   // User's current overrides — source of truth once seeded from the first parse.
   const [mapping, setMapping] = useState<ExpenseColumnMapping | null>(null);
   const [bindings, setBindings] = useState<ExpenseAccount[]>([]);
-  const [edits, setEdits] = useState<Record<number, RowEdit>>({});
 
   // The two setup panels collapse to a one-line summary once they're sorted.
   const [showCols, setShowCols] = useState(true);
@@ -144,7 +136,6 @@ export function ExpenseImportView() {
       if (!overrides) {
         setMapping(p.mapping);
         setBindings(p.accounts);
-        setEdits({});
       }
     } catch (e) {
       setError(String(e));
@@ -225,9 +216,6 @@ export function ExpenseImportView() {
     reRun(mapping!, next);
   };
 
-  const setEdit = (i: number, patch: RowEdit) =>
-    setEdits((e) => ({ ...e, [i]: { ...e[i], ...patch } }));
-
   // Candidate ledgers for binding a home account: bank / bank-OD groups plus
   // add-on cards (an add-on card is its own account in an expense tracker).
   const bankLedgers = useMemo(
@@ -235,33 +223,16 @@ export function ExpenseImportView() {
     [ledgers]
   );
 
-  const counterpartFor = (r: ExpenseRow): { guid: string | null; name: string | null } => {
-    const e = edits[r.index];
-    if (e && e.counterpartGuid !== undefined)
-      return { guid: e.counterpartGuid, name: e.counterpartName ?? null };
-    return { guid: null, name: null };
-  };
-
-  const useCommentFor = (r: ExpenseRow): boolean => {
-    const e = edits[r.index];
-    if (e && e.useComment !== undefined) return e.useComment;
-    return !!r.comment;
-  };
-
   const doApply = async () => {
     if (!preview) return;
     const rows: ConfirmExpenseRow[] = preview.rows
       .filter((r) => r.matchStatus === "matched" && r.matchedEntryId !== null)
       .map((r) => {
-        const cp = counterpartFor(r);
         // Preserve the full original expense row (header -> value) for reference
         // and @mention fields.
         const columns = preview.headers.map((h, i) => ({ key: h, value: r.raw[i] ?? "" }));
         return {
           matchedEntryId: r.matchedEntryId!,
-          narration: useCommentFor(r) ? r.comment : null,
-          counterpartLedgerGuid: cp.guid,
-          counterpartLedgerName: cp.name,
           category: r.category,
           tags: r.tags,
           comment: r.comment,
@@ -288,7 +259,6 @@ export function ExpenseImportView() {
 
   const fileName = filePath ? filePath.split(/[\\/]/).pop() : null;
   const companyOptions = companies.map((c) => ({ value: c.guid, label: c.name }));
-  const ledgerOptions = ledgers.map((l) => ({ value: l.guid, label: l.name, hint: l.parent ?? undefined }));
   const bankOptions = bankLedgers.map((l) => ({
     value: l.guid,
     label: l.name,
@@ -479,6 +449,11 @@ export function ExpenseImportView() {
                               ) : (
                                 <span class="pill pill-contra">linked</span>
                               )}
+                              {b.matchedIn && (
+                                <span class="hints" title="An add-on card: matched in its parent card's statement, by the card-holder column">
+                                  {" "}via {b.matchedIn}
+                                </span>
+                              )}
                             </>
                           ) : (
                             <>
@@ -531,14 +506,11 @@ export function ExpenseImportView() {
                     <th key={c}>{c}</th>
                   ))}
                   <th>Match</th>
-                  <th>Counterpart (category)</th>
-                  <th title="Overwrite the entry's narration with this comment">Use comment</th>
                 </tr>
               </thead>
               <tbody>
                 {preview.rows.map((r) => {
                   const matched = r.matchStatus === "matched";
-                  const cp = counterpartFor(r);
                   return (
                     <tr key={r.index} class={matched ? "" : "row-skip"}>
                       <td>{r.txnDate ?? "—"}</td>
@@ -555,34 +527,7 @@ export function ExpenseImportView() {
                       ))}
                       <td>
                         <MatchPill r={r} />
-                      </td>
-                      <td>
-                        {matched ? (
-                          <Combobox
-                            options={ledgerOptions}
-                            value={cp.guid ?? ""}
-                            onChange={(guid) => {
-                              const l = ledgers.find((x) => x.guid === guid) ?? null;
-                              setEdit(r.index, {
-                                counterpartGuid: l?.guid ?? null,
-                                counterpartName: l?.name ?? null,
-                              });
-                            }}
-                            placeholder="Classify counterpart…"
-                            emptyText="No ledgers cached"
-                          />
-                        ) : null}
-                      </td>
-                      <td class="center">
-                        {matched && r.comment ? (
-                          <input
-                            type="checkbox"
-                            checked={useCommentFor(r)}
-                            onChange={(e) =>
-                              setEdit(r.index, { useComment: (e.target as HTMLInputElement).checked })
-                            }
-                          />
-                        ) : null}
+                        {r.matchedCardHolder && <span class="card-holder">{r.matchedCardHolder}</span>}
                       </td>
                     </tr>
                   );
@@ -593,12 +538,13 @@ export function ExpenseImportView() {
 
           <div class="import-footer">
             <span class="hints">
-              Only matched rows are applied. Unmatched rows (e.g. cash expenses) are shown for review but not stored.
+              Matched rows are linked to their statement entries and enriched (category, tags, comment) — ledgers and narration are
+              decided on Classify Bank. Unmatched rows (e.g. cash expenses) are shown but not stored.
             </span>
             <span class="footer-spacer" />
             {saved ? (
               <span class="success inline">
-                Enriched {saved.enriched} entr{saved.enriched === 1 ? "y" : "ies"}, classified {saved.classified}.
+                Linked and enriched {saved.enriched} entr{saved.enriched === 1 ? "y" : "ies"} — classify them on Classify Bank (Alt+B).
               </span>
             ) : (
               <button

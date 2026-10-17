@@ -1434,6 +1434,7 @@ mod tests {
             link_group: group,
             linked_company_guid: None,
             linked_ledger_guid: None,
+            parent_card_ledger_guid: None,
         }
     }
 

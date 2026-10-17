@@ -98,6 +98,8 @@ mod tests {
             reference: reference.map(Into::into),
             running_balance: None,
             raw: vec![],
+            card_holder: None,
+            card_holder_card: None,
         }
     }
 

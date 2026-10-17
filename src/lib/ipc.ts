@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { rememberCompanies } from "./companies";
 import type {
+  StatementAccountGuess,
   BankBulkAction,
   BankBulkResult,
   SlotNeighbours,
@@ -181,6 +182,11 @@ export function importStatement(
   bankLedgerGuid: string
 ): Promise<ImportPreview> {
   return invoke("import_statement", { path, company, bankLedgerGuid });
+}
+
+/** Suggest the company · bank ledger a statement file belongs to. */
+export function suggestStatementAccount(path: string): Promise<StatementAccountGuess> {
+  return invoke("suggest_statement_account", { path });
 }
 
 export function confirmImport(args: ConfirmImportArgs): Promise<ImportSaveResult> {
@@ -497,6 +503,16 @@ export function listIntercompanyLinks(): Promise<IntercompanyLink[]> {
 
 export function saveIntercompanyLink(input: IntercompanyLinkInput): Promise<IntercompanyLink> {
   return invoke("save_intercompany_link", { input });
+}
+
+/** Name an add-on card link's add-on (child) side and its parent card ledger
+ *  (written to the child ledger's PARENTCARDLEDGER UDF); nulls clear it. */
+export function setAddonParentCard(
+  linkId: number,
+  childCompany: string | null,
+  parentCardGuid: string | null
+): Promise<IntercompanyLink> {
+  return invoke("set_addon_parent_card", { linkId, childCompany, parentCardGuid });
 }
 
 export function deleteIntercompanyLink(id: number): Promise<void> {

@@ -81,8 +81,8 @@ pub fn upsert_ledgers(conn: &Connection, company: &str, ledgers: &[TallyLedger])
             "INSERT OR REPLACE INTO tally_ledgers
                  (guid, company, name, parent, is_bank, bank_account_no,
                   opening_balance, closing_balance, link_group, linked_company_guid,
-                  linked_ledger_guid, fetched_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, datetime('now'))",
+                  linked_ledger_guid, parent_card_ledger_guid, fetched_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, datetime('now'))",
         )?;
         for l in ledgers {
             stmt.execute(params![
@@ -97,6 +97,7 @@ pub fn upsert_ledgers(conn: &Connection, company: &str, ledgers: &[TallyLedger])
                 l.link_group.map(LinkGroupKind::as_str),
                 l.linked_company_guid,
                 l.linked_ledger_guid,
+                l.parent_card_ledger_guid,
             ])?;
         }
     }
@@ -107,7 +108,7 @@ pub fn upsert_ledgers(conn: &Connection, company: &str, ledgers: &[TallyLedger])
 
 const LEDGER_COLUMNS: &str = "guid, name, parent, is_bank, is_od, is_cash, bank_account_no,
                       opening_balance, closing_balance, link_group,
-                      linked_company_guid, linked_ledger_guid, roles, fetched_at";
+                      linked_company_guid, linked_ledger_guid, roles, fetched_at, parent_card_ledger_guid";
 
 fn ledger_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(TallyLedger, Option<NaiveDateTime>)> {
     Ok((
@@ -124,6 +125,7 @@ fn ledger_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(TallyLedger, Opti
             link_group: r.get::<_, Option<String>>(9)?.and_then(|s| s.parse().ok()),
             linked_company_guid: r.get(10)?,
             linked_ledger_guid: r.get(11)?,
+            parent_card_ledger_guid: r.get(14)?,
             roles: group_roles::split_roles(&r.get::<_, String>(12)?),
         },
         r.get::<_, Option<NaiveDateTime>>(13)?,

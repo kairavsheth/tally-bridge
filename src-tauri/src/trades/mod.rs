@@ -43,7 +43,7 @@ pub mod matching;
 pub mod pdf_text;
 pub mod reconcile;
 pub mod ai_fix;
-mod sheet;
+pub mod sheet;
 mod value;
 mod zerodha_xml;
 

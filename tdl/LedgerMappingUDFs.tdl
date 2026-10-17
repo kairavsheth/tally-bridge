@@ -1,0 +1,70 @@
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Ledger Mapping UDFs
+;; For Tally ERP 9
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+[System : UDF]
+
+LinkedCompany    : String : 20001
+LinkedLedger     : String : 20002
+ParentCardLedger : String : 20003
+
+
+[System : Formula]
+
+ShowLedgerMappingUDFs : $Parent = "Family Loans" OR $Parent = "Add-on Card"
+ShowParentCardLedger  : $Parent = "Add-on Card"
+
+
+[Field : LinkedCompanyFld]
+
+Use     : Name Field
+Storage : LinkedCompany
+
+
+[Field : LinkedLedgerFld]
+
+Use     : Name Field
+Storage : LinkedLedger
+
+
+[Field : ParentCardLedgerFld]
+
+Use     : Name Field
+Storage : ParentCardLedger
+
+
+[Line : LinkedCompanyLine]
+
+Fields : Medium Prompt, LinkedCompanyFld
+Local  : Field : Medium Prompt : Set As : "Linked Company"
+
+
+[Line : LinkedLedgerLine]
+
+Fields : Medium Prompt, LinkedLedgerFld
+Local  : Field : Medium Prompt : Set As : "Linked Ledger"
+
+
+[Line : ParentCardLedgerLine]
+
+Fields : Medium Prompt, ParentCardLedgerFld
+Local  : Field : Medium Prompt : Set As : "Parent Card Ledger"
+
+
+[Part : LedgerMappingUDFPart]
+
+Lines     : LinkedCompanyLine, LinkedLedgerLine
+Invisible : NOT @@ShowLedgerMappingUDFs
+
+
+[Part : ParentCardLedgerPart]
+
+Lines     : ParentCardLedgerLine
+Invisible : NOT @@ShowParentCardLedger
+
+
+[#Form : Ledger]
+
+Add : Bottom Part : At End : LedgerMappingUDFPart
+Add : Bottom Part : At End : ParentCardLedgerPart

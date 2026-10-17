@@ -369,6 +369,22 @@ impl TallyClient {
         self.post_xml(envelope).await
     }
 
+    /// Set (or, with `None`, clear) an add-on card ledger's PARENTCARDLEDGER
+    /// UDF to the parent card ledger's **GUID**. The ledger's company and
+    /// current name are re-fetched live first.
+    pub async fn alter_ledger_parent_card(&self, company_guid: &str, ledger_guid: &str, parent: Option<&str>) -> Result<()> {
+        let live = self.live_masters(company_guid, MasterSet::LEDGERS).await?;
+        let ledger_name = live.ledger(ledger_guid)?;
+        let envelope = super::xml::alter_ledger_parent_card_envelope(
+            &live.company.name,
+            ledger_name,
+            ledger_guid,
+            parent.unwrap_or(""),
+        );
+        let response = self.post_xml(envelope).await?;
+        super::xml::parse_import_response(&response)
+    }
+
     /// Set (or, with `None`, clear) a ledger's LINKEDCOMPANY/LINKEDLEDGER UDFs
     /// to the linked company's and ledger's **GUIDs** (rename-proof). The
     /// ledger's own company and current name are re-fetched live first.

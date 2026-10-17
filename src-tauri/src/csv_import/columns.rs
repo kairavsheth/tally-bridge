@@ -25,6 +25,28 @@ pub struct ColumnMap {
     pub reference: Option<usize>,
     /// Running (closing) balance column, if present.
     pub balance: Option<usize>,
+    /// Who used the card (card statements' "Primary / Addon Customer Name"),
+    /// if present — see [`split_card_holder`].
+    pub card_holder: Option<usize>,
+}
+
+/// A card-holder cell → (name, the add-on card number it names). Card
+/// statements print an add-on holder as "ABC KUMAR [Card No : 4567XXXXXX5678 ]"
+/// and the primary holder by name alone.
+pub fn split_card_holder(cell: &str) -> (Option<String>, Option<String>) {
+    let cell = cell.trim();
+    let (name, rest) = match cell.find(['[', '(']) {
+        Some(i) => (&cell[..i], Some(&cell[i + 1..])),
+        None => (cell, None),
+    };
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let card = rest.and_then(|r| {
+        let inner = r.split([']', ')']).next().unwrap_or(r);
+        let value = inner.rsplit(':').next().unwrap_or(inner);
+        let v: String = value.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '*').collect();
+        (v.chars().filter(|c| c.is_ascii_digit()).count() >= 4).then_some(v)
+    });
+    ((!name.is_empty()).then_some(name), card)
 }
 
 /// Lowercase, strip punctuation, collapse separators: "AMOUNT(INR)" ->
@@ -87,6 +109,10 @@ pub fn map_columns(headers: &[String], body: &[Vec<String>]) -> Result<(ColumnMa
         &["chq ref", "cheque ref", "ref no", "reference", "utr", "rrn", "instrument", "transaction id", "txn id", "chq", "cheque"],
     );
     let balance = find_contains(&h, &["closing balance", "running balance", "balance"]);
+    let card_holder = find_contains(
+        &h,
+        &["addon customer name", "add on customer name", "card holder", "cardholder", "card member", "name on card", "customer name"],
+    );
 
     let mut drcr = find_contains(&h, &["dr cr", "cr dr"])
         .or_else(|| find_equals(&h, &["type", "txn type", "transaction type"]));
@@ -176,7 +202,7 @@ pub fn map_columns(headers: &[String], body: &[Vec<String>]) -> Result<(ColumnMa
         Some(i) => i,
         None => {
             warnings.push("no narration header found; using the longest text column".into());
-            let taken = [Some(date), debit, credit, amount, drcr, reference, balance];
+            let taken = [Some(date), debit, credit, amount, drcr, reference, balance, card_holder];
             (0..width)
                 .filter(|i| !taken.contains(&Some(*i)))
                 .max_by_key(|&i| body.iter().map(|r| r[i].len()).sum::<usize>())
@@ -187,7 +213,7 @@ pub fn map_columns(headers: &[String], body: &[Vec<String>]) -> Result<(ColumnMa
     };
 
     Ok((
-        ColumnMap { date, particulars, debit, credit, amount, drcr, drcr_blank, reference, balance },
+        ColumnMap { date, particulars, debit, credit, amount, drcr, drcr_blank, reference, balance, card_holder },
         warnings,
     ))
 }

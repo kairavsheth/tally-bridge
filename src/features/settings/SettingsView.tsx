@@ -1,3 +1,4 @@
+import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { CaSettingsSection } from "../corporateActions/CaSettingsSection";
 import { GroupRolesSection } from "./GroupRolesSection";
@@ -9,6 +10,7 @@ import {
   daybookSeeds,
   deleteIntercompanyLink,
   importDaybookSeed,
+  setAddonParentCard,
   removeDaybookSeed,
   enrollBackupKey,
   fetchCompanies,
@@ -766,7 +768,8 @@ function IntercompanyLinksSection() {
           {links.map((l) => {
             const b = balanceOf.get(l.id);
             return (
-              <tr key={l.id}>
+              <Fragment key={l.id}>
+              <tr>
                 <td>{companyName(l.companyA)}</td>
                 <td>{l.ledgerAName}</td>
                 <td>{groupLabel(l.groupKindA)}</td>
@@ -783,11 +786,102 @@ function IntercompanyLinksSection() {
                   </button>
                 </td>
               </tr>
+              {l.groupKindA === "addonCard" && (
+                <AddonParentCardRow
+                  link={l}
+                  onSaved={(r) => {
+                    setNote(r.syncWarning ?? "Parent card saved.");
+                    loadLinks();
+                  }}
+                  onError={setError}
+                />
+              )}
+              </Fragment>
             );
           })}
         </tbody>
       </table>
     </>
+  );
+}
+
+/** An add-on card link's second line: which side holds the add-on card (the
+ *  child) and the parent card's ledger in the other company — the add-on
+ *  holder's expense report then matches entries of the parent card's
+ *  statement (by the statement's card-holder column). */
+function AddonParentCardRow({
+  link,
+  onSaved,
+  onError,
+}: {
+  link: IntercompanyLink;
+  onSaved: (l: IntercompanyLink) => void;
+  onError: (e: string) => void;
+}) {
+  const [child, setChild] = useState(link.childCompany ?? "");
+  const [parent, setParent] = useState(link.parentCardGuid ?? "");
+  const [cards, setCards] = useState<TallyLedger[]>([]);
+  const [busy, setBusy] = useState(false);
+  const other = child === link.companyA ? link.companyB : child === link.companyB ? link.companyA : "";
+  useEffect(() => {
+    if (!other) return setCards([]);
+    let live = true;
+    fetchLedgers(other, true, false)
+      .then((r) => live && setCards(r.ledgers))
+      .catch((e) => onError(String(e)));
+    return () => {
+      live = false;
+    };
+  }, [other]);
+  const dirty = child !== (link.childCompany ?? "") || parent !== (link.parentCardGuid ?? "");
+  const save = async () => {
+    setBusy(true);
+    try {
+      onSaved(await setAddonParentCard(link.id, child || null, child ? parent || null : null));
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <tr class="addon-parent-row">
+      <td colSpan={11}>
+        <span class="hints">Add-on card held in</span>{" "}
+        <select
+          value={child}
+          disabled={busy}
+          onChange={(e) => {
+            setChild((e.target as HTMLSelectElement).value);
+            setParent("");
+          }}
+        >
+          <option value="">— not set —</option>
+          <option value={link.companyA}>{companyName(link.companyA)} ({link.ledgerAName})</option>
+          <option value={link.companyB}>{companyName(link.companyB)} ({link.ledgerBName})</option>
+        </select>{" "}
+        {other && (
+          <>
+            <span class="hints">parent card ledger in {companyName(other)}</span>{" "}
+            <select value={parent} disabled={busy} onChange={(e) => setParent((e.target as HTMLSelectElement).value)}>
+              <option value="">— choose —</option>
+              {cards.map((c) => (
+                <option key={c.guid} value={c.guid}>
+                  {c.name}
+                  {c.bankAccountNo ? ` (${c.bankAccountNo})` : ""}
+                </option>
+              ))}
+            </select>{" "}
+          </>
+        )}
+        {dirty && (
+          <button class="link-btn" disabled={busy || (!!child && !parent)} onClick={save}>
+            {busy ? "Saving…" : "Save"}
+          </button>
+        )}
+        {!dirty && link.parentCardName && <span class="hints"> · saved ({link.parentCardName})</span>}
+      </td>
+    </tr>
   );
 }
 

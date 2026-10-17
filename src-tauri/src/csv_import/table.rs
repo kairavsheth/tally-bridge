@@ -85,7 +85,8 @@ fn date_regexes() -> &'static [Regex] {
     RES.get_or_init(|| {
         vec![
             // 01-01-26, 01/01/2026, 1.1.2026 (+ optional time)
-            Regex::new(r"(?i)^\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}(\s+\d{1,2}:\d{2}(:\d{2})?(\s*[ap]m)?)?$")
+            // (card statements: "18/09/2026 / 18:30", "18/09/2026, 18:30")
+            Regex::new(r"(?i)^\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}((\s+|\s*[/,|-]\s*)\d{1,2}:\d{2}(:\d{2})?(\s*[ap]m)?)?$")
                 .unwrap(),
             // 2026-01-01 (+ optional time)
             Regex::new(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}(\s+\d{1,2}:\d{2}(:\d{2})?)?$").unwrap(),
@@ -157,6 +158,8 @@ mod tests {
         assert!(date_like("2026-01-31"));
         assert!(date_like("01-Jan-2026"));
         assert!(date_like("01/01/2026 14:30:00"));
+        assert!(date_like("18/09/2026 / 18:30"));
+        assert_eq!(parse_date("18/09/2026 / 18:30"), NaiveDate::from_ymd_opt(2026, 9, 18));
         assert!(!date_like("1,234.56"));
         assert!(!date_like("NEFT-000123"));
     }

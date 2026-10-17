@@ -162,6 +162,7 @@ pub fn context(conn: &Connection, e: &LedgerEntryRow) -> Result<Context> {
         date: e.entry_date,
         parsed,
         raw: detail.statement_columns.iter().map(|f| (f.key.clone(), f.value.clone())).collect(),
+        card_holder: e.card_holder.clone(),
         expense,
         detection: e.transfer_detection.as_ref().map(|d| (d.kind.clone(), d.cleared_by_user)),
         recurring,

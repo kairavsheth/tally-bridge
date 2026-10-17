@@ -399,6 +399,8 @@ pub struct Context {
     pub parsed: Parsed,
     /// Raw statement columns (header, value).
     pub raw: Vec<(String, String)>,
+    /// Who used the card (`metadata.cardHolder`; card statements).
+    pub card_holder: Option<String>,
     pub expense: Option<ExpenseContext>,
     /// Import-time transfer detection: (kind, cleared by user).
     pub detection: Option<(String, bool)>,
@@ -418,15 +420,19 @@ pub struct ExpenseContext {
 }
 
 impl Context {
-    /// The add-on / card-holder name, from a raw column whose header names it.
+    /// The add-on / card-holder name: the stored one, else (older imports) a
+    /// raw column whose header names it, without its "[Card No : …]" tail.
     pub fn holder(&self) -> Option<&str> {
+        if let Some(h) = self.card_holder.as_deref().filter(|h| !h.trim().is_empty()) {
+            return Some(h);
+        }
         self.raw
             .iter()
             .find(|(h, v)| {
                 let h = h.to_lowercase();
                 !v.trim().is_empty() && (h.contains("addon") || h.contains("add-on") || h.contains("holder"))
             })
-            .map(|(_, v)| v.as_str())
+            .map(|(_, v)| v.split(['[', '(']).next().unwrap_or(v).trim())
     }
 
     fn amount_bucket(&self) -> String {

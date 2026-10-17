@@ -4335,3 +4335,17 @@ button.primary.danger-bg {
   text-overflow: ellipsis;
   max-width: 100%;
 }
+
+/* Import Statement — account suggestions read from the file */
+.account-guess {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 8px;
+}
+.txn-table .card-holder {
+  display: block;
+  font-size: 11px;
+  color: #777;
+}

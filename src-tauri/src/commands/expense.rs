@@ -4,9 +4,16 @@
 //! (auto, or from a user override), binds each home account to a Tally ledger
 //! (auto-suggested, or from a user override), and matches every row against
 //! already-imported statement entries — returning a preview. Nothing is
-//! persisted until `confirm_expense_import`, which enriches the matched
-//! statement entries (narration, category/tags metadata, optional counterpart
-//! classification). Unmatched rows are reported but never persisted.
+//! persisted until `confirm_expense_import`, which links and enriches the
+//! matched statement entries (the expense facts under `metadata.expense`; no
+//! narration or ledger here — that is Classify Bank's job). Unmatched rows
+//! are reported but never persisted.
+//!
+//! An account bound to an **add-on card** ledger whose parent card is known
+//! (Settings → Intercompany Accounts, the PARENTCARDLEDGER UDF) matches in
+//! the parent card's ledger — the add-on holder's spends are billed on the
+//! primary holder's statement, imported in the primary's company — checked
+//! against each entry's card-holder column (`expense::matching::HolderCheck`).
 
 use std::collections::HashMap;
 
@@ -33,7 +40,7 @@ pub async fn import_expense_report(
         return Err(Error::InvalidInput("select a company before importing".into()));
     }
     let bytes = std::fs::read(&path)?;
-    let text = String::from_utf8_lossy(&bytes);
+    let text = crate::csv_import::read_text(std::path::Path::new(&path), &bytes)?;
     let file_hash = hex_sha256(&bytes);
     let file_name = std::path::Path::new(&path)
         .file_name()
@@ -93,6 +100,7 @@ pub async fn import_expense_report(
                     ignored,
                     row_count,
                     matched_count: 0,
+                    matched_in: None,
                 }
             } else if let Some(l) = expense::suggest_ledger(name, &ledgers) {
                 ExpenseAccount {
@@ -103,6 +111,7 @@ pub async fn import_expense_report(
                     ignored: false,
                     row_count,
                     matched_count: 0,
+                    matched_in: None,
                 }
             } else {
                 ExpenseAccount {
@@ -113,12 +122,42 @@ pub async fn import_expense_report(
                     ignored: false,
                     row_count,
                     matched_count: 0,
+                    matched_in: None,
                 }
             }
         })
         .collect();
     let bind: HashMap<String, Option<String>> =
         accounts.iter().map(|a| (a.name.clone(), a.ledger_guid.clone())).collect();
+    // Add-on card accounts match in their parent card's ledger.
+    let report_company = db::cache::read_companies(conn)?
+        .0
+        .into_iter()
+        .find(|c| c.guid == company)
+        .map(|c| c.name)
+        .unwrap_or_default();
+    let mut route: HashMap<String, (String, matching::HolderCheck)> = HashMap::new();
+    for a in accounts.iter_mut() {
+        let Some(guid) = a.ledger_guid.clone() else { continue };
+        let Some(l) = ledgers.iter().find(|l| l.guid == guid) else { continue };
+        if l.link_group != Some(crate::models::LinkGroupKind::AddonCard) {
+            continue;
+        }
+        let Some((parent, parent_company)) = db::intercompany::parent_card_of(conn, &guid)? else { continue };
+        let parent_name = db::cache::ledger_name(conn, &parent)?.unwrap_or_else(|| parent.clone());
+        let co_name = db::cache::read_companies(conn)?
+            .0
+            .into_iter()
+            .find(|c| c.guid == parent_company)
+            .map(|c| c.name)
+            .unwrap_or_default();
+        a.matched_in = Some(format!("{parent_name} · {co_name}"));
+        let check = matching::HolderCheck {
+            names: vec![report_company.clone(), l.name.clone()],
+            card: l.bank_account_no.clone().filter(|n| n.chars().filter(|c| c.is_ascii_digit()).count() >= 4),
+        };
+        route.insert(a.name.clone(), (parent, check));
+    }
     let ignored_names: std::collections::HashSet<String> =
         accounts.iter().filter(|a| a.ignored).map(|a| a.name.clone()).collect();
 
@@ -135,8 +174,13 @@ pub async fn import_expense_report(
         .iter()
         .map(|r| {
             let valid = r.txn_date.is_some() && r.amount.is_some();
-            let guid = bind.get(r.account.as_str()).cloned().flatten();
+            let routed = route.get(r.account.as_str());
+            let guid = match routed {
+                Some((parent, _)) => Some(parent.clone()),
+                None => bind.get(r.account.as_str()).cloned().flatten(),
+            };
             matching::RowInput {
+                holder: routed.map(|(_, c)| c.clone()),
                 ledger_guid: if valid { guid } else { None },
                 date: r.txn_date.unwrap_or(epoch),
                 amount_abs: r.amount.map(i64::abs).unwrap_or(0),
@@ -146,8 +190,11 @@ pub async fn import_expense_report(
         })
         .collect();
 
-    let bound_guids: Vec<String> =
-        accounts.iter().filter_map(|a| a.ledger_guid.clone()).collect();
+    let bound_guids: Vec<String> = accounts
+        .iter()
+        .filter_map(|a| a.ledger_guid.clone())
+        .chain(route.values().map(|(p, _)| p.clone()))
+        .collect();
     let candidates = db::store::active_entries_for_match(conn, &bound_guids)?;
     let matches = matching::match_rows(&inputs, &candidates);
 
@@ -195,6 +242,7 @@ pub async fn import_expense_report(
             matched_entry_id: m.entry_id,
             matched_on: m.matched_on.clone(),
             matched_narration: m.narration.clone(),
+            matched_card_holder: m.card_holder.clone(),
         });
     }
 

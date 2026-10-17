@@ -10,6 +10,7 @@ use crate::error::Result;
 const MIGRATIONS: &[&str] = &[
     include_str!("sql/0001_schema.sql"),
     include_str!("sql/0002_learn_origin.sql"),
+    include_str!("sql/0003_addon_parent_card.sql"),
 ];
 
 pub fn apply(conn: &Connection) -> Result<()> {

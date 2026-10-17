@@ -159,6 +159,10 @@ export interface PreviewRow {
   reference: string | null;
   runningBalance: number | null;
   raw: string[];
+  /** Who used the card (card statements' primary / add-on holder name). */
+  cardHolder?: string | null;
+  /** The add-on card number printed beside the holder, if any. */
+  cardHolderCard?: string | null;
   dedupeKey: string;
   occurrenceIndex: number;
   duplicateOf: EntryRef | null;
@@ -199,6 +203,10 @@ export interface ConfirmRow {
   reference: string | null;
   runningBalance: number | null;
   raw: string[];
+  /** Who used the card (card statements' primary / add-on holder name). */
+  cardHolder?: string | null;
+  /** The add-on card number printed beside the holder, if any. */
+  cardHolderCard?: string | null;
   dedupeKey: string;
   occurrenceIndex: number;
   skip: boolean;
@@ -223,7 +231,27 @@ export interface ConfirmImportArgs {
   /** Statement period (saved as coverage, widened to the kept rows). */
   periodFrom: string | null;
   periodTo: string | null;
+  /** The ledger the screen suggested for the file (taught either way). */
+  suggestedLedgerGuid?: string | null;
   rows: ConfirmRow[];
+}
+
+/** Which company · bank ledger a statement file belongs to, read from it. */
+export interface StatementAccountGuess {
+  entity: string | null;
+  /** Ranked, best first. */
+  suggestions: AccountSuggestion[];
+  /** The best is sure enough to preselect. */
+  sure: boolean;
+}
+
+export interface AccountSuggestion {
+  company: string;
+  companyName: string;
+  ledgerGuid: string;
+  ledgerName: string;
+  score: number;
+  reason: string;
 }
 
 export interface ImportSaveResult {
@@ -287,6 +315,8 @@ export interface LedgerEntryRow {
   company: string;
   /** The entry's statement was imported with a balance override (reason in detail). */
   statementOverridden: boolean;
+  /** Who used the card (card statements' primary / add-on holder). */
+  cardHolder?: string | null;
 }
 
 export interface ExpenseEnrichment {
@@ -454,6 +484,8 @@ export interface ExpenseAccount {
   ignored: boolean;
   rowCount: number;
   matchedCount: number;
+  /** An add-on card account matched in its parent card's ledger ("Ledger · Company"). */
+  matchedIn?: string | null;
 }
 
 export interface ExpenseRow {
@@ -474,6 +506,8 @@ export interface ExpenseRow {
   matchedEntryId: number | null;
   matchedOn: string[];
   matchedNarration: string | null;
+  /** The matched entry's card holder (card statements). */
+  matchedCardHolder?: string | null;
 }
 
 export interface ExpenseImportOverrides {
@@ -500,9 +534,6 @@ export interface ExpenseImportPreview {
 
 export interface ConfirmExpenseRow {
   matchedEntryId: number;
-  narration: string | null;
-  counterpartLedgerGuid: string | null;
-  counterpartLedgerName: string | null;
   category: string | null;
   tags: string | null;
   comment: string | null;
@@ -518,8 +549,8 @@ export interface ConfirmExpenseArgs {
 }
 
 export interface ExpenseApplyResult {
+  /** Entries linked to their expense row and enriched. */
   enriched: number;
-  classified: number;
 }
 
 // --- Trade import (broker contract notes / transaction reports) -------------
@@ -1054,6 +1085,11 @@ export interface IntercompanyLink {
   ledgerBName: string;
   groupKindB: LinkGroupKind;
   syncedToTally: boolean;
+  /** Add-on card link: the add-on holder's company (child side) … */
+  childCompany?: string | null;
+  /** … and the parent card's ledger, in the other company. */
+  parentCardGuid?: string | null;
+  parentCardName?: string | null;
   /** Set only on a save/delete response when the Tally push partially failed. */
   syncWarning: string | null;
 }

@@ -19,13 +19,16 @@ fn row_to_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<IntercompanyLink> {
         ledger_b_name: r.get(7)?,
         group_kind_b: r.get::<_, String>(8)?.parse().unwrap_or(LinkGroupKind::FamilyLoan),
         synced_to_tally: r.get::<_, i64>(9)? != 0,
+        child_company: r.get(10)?,
+        parent_card_guid: r.get(11)?,
+        parent_card_name: r.get(12)?,
         sync_warning: None,
     })
 }
 
 const SELECT_COLUMNS: &str = "id, company_a, ledger_a_guid, ledger_a_name, group_kind_a,
                                company_b, ledger_b_guid, ledger_b_name, group_kind_b,
-                               synced_to_tally";
+                               synced_to_tally, child_company, parent_card_guid, parent_card_name";
 
 pub fn list(conn: &Connection) -> Result<Vec<IntercompanyLink>> {
     let mut stmt = conn.prepare(&format!(
@@ -92,6 +95,68 @@ pub fn delete(conn: &Connection, id: i64) -> Result<Option<IntercompanyLink>> {
         conn.execute("DELETE FROM intercompany_links WHERE id = ?1", [id])?;
     }
     Ok(existing)
+}
+
+/// Record which side of an add-on card link is the add-on holder's (the
+/// child) and its parent card ledger (`None`s clear it).
+pub fn set_parent_card(conn: &Connection, id: i64, child_company: Option<&str>, parent: Option<(&str, &str)>) -> Result<()> {
+    conn.execute(
+        "UPDATE intercompany_links SET child_company = ?2, parent_card_guid = ?3, parent_card_name = ?4 WHERE id = ?1",
+        params![id, child_company, parent.map(|p| p.0), parent.map(|p| p.1)],
+    )?;
+    Ok(())
+}
+
+/// Adopt parent cards Tally already records (the PARENTCARDLEDGER UDF on a
+/// cached add-on ledger) into add-on links that don't name one yet.
+pub fn adopt_parent_cards(conn: &Connection) -> Result<usize> {
+    let mut n = 0;
+    for link in list(conn)?.into_iter().filter(|l| l.parent_card_guid.is_none()) {
+        for (company, guid) in [(&link.company_a, &link.ledger_a_guid), (&link.company_b, &link.ledger_b_guid)] {
+            let found: Option<(String, Option<String>)> = conn
+                .query_row(
+                    "SELECT p.guid, p.name FROM tally_ledgers l JOIN tally_ledgers p ON p.guid = l.parent_card_ledger_guid
+                     WHERE l.guid = ?1 AND l.link_group = 'addonCard'",
+                    [guid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((pg, pn)) = found {
+                set_parent_card(conn, link.id, Some(company), Some((&pg, pn.as_deref().unwrap_or(&pg))))?;
+                n += 1;
+                break;
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// An add-on card ledger's parent card: `(parent card ledger GUID, its
+/// company)` — from its link, else the PARENTCARDLEDGER UDF on the cache.
+pub fn parent_card_of(conn: &Connection, addon_ledger: &str) -> Result<Option<(String, String)>> {
+    let from_link: Option<String> = conn
+        .query_row(
+            "SELECT parent_card_guid FROM intercompany_links
+             WHERE parent_card_guid IS NOT NULL
+               AND ((company_a = child_company AND ledger_a_guid = ?1)
+                 OR (company_b = child_company AND ledger_b_guid = ?1))",
+            [addon_ledger],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let guid = match from_link {
+        Some(g) => Some(g),
+        None => conn
+            .query_row("SELECT parent_card_ledger_guid FROM tally_ledgers WHERE guid = ?1", [addon_ledger], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .optional()?
+            .flatten(),
+    };
+    let Some(guid) = guid.filter(|g| !g.trim().is_empty()) else { return Ok(None) };
+    let company: Option<String> =
+        conn.query_row("SELECT company FROM tally_ledgers WHERE guid = ?1", [&guid], |r| r.get(0)).optional()?;
+    Ok(company.map(|c| (guid, c)))
 }
 
 /// Net of the app's active, not-yet-pushed entries on `guid`, in Tally's
@@ -193,5 +258,55 @@ mod tests {
         add("k4", "loan", "bank", 7_000, 0, Some("1")); // already in Tally
         assert_eq!(pending_net(&conn, "loan").unwrap(), -700);
         assert_eq!(pending_net(&conn, "other").unwrap(), 0);
+    }
+
+    #[test]
+    fn an_add_on_link_names_its_parent_card() {
+        let conn = crate::db::open_in_memory().unwrap();
+        let led = |guid: &str, name: &str, bank: bool, addon: bool, parent_card: Option<&str>| crate::models::TallyLedger {
+            guid: guid.into(),
+            name: name.into(),
+            parent: Some(if addon { "Add-on Card" } else if bank { "Bank Accounts" } else { "Indirect Expenses" }.into()),
+            is_bank: bank,
+            is_cash: false,
+            is_od: false,
+            roles: vec![],
+            bank_account_no: None,
+            opening_balance: None,
+            closing_balance: None,
+            link_group: addon.then_some(LinkGroupKind::AddonCard),
+            linked_company_guid: None,
+            linked_ledger_guid: None,
+            parent_card_ledger_guid: parent_card.map(String::from),
+        };
+        // XYZ holds the card (4321); ABC holds an add-on, tracked in ABC's books.
+        crate::db::cache::upsert_ledgers(&conn, "xyz", &[led("xyz-cc", "HDFC CC 4321", true, false, None), led("xyz-addon", "Add-on ABC", false, true, None)]).unwrap();
+        crate::db::cache::upsert_ledgers(&conn, "abc", &[led("abc-addon", "HDFC Add-on", false, true, Some("xyz-cc"))]).unwrap();
+        let link = insert(
+            &conn,
+            &IntercompanyLinkInput {
+                company_a: "xyz".into(),
+                ledger_a_guid: "xyz-addon".into(),
+                ledger_a_name: "Add-on ABC".into(),
+                company_b: "abc".into(),
+                ledger_b_guid: "abc-addon".into(),
+                ledger_b_name: "HDFC Add-on".into(),
+            },
+            LinkGroupKind::AddonCard,
+            LinkGroupKind::AddonCard,
+            true,
+        )
+        .unwrap();
+        // Tally's UDF is adopted into the link on a scan.
+        assert_eq!(adopt_parent_cards(&conn).unwrap(), 1);
+        let l = get(&conn, link.id).unwrap().unwrap();
+        assert_eq!((l.child_company.as_deref(), l.parent_card_guid.as_deref()), (Some("abc"), Some("xyz-cc")));
+        assert_eq!(parent_card_of(&conn, "abc-addon").unwrap(), Some(("xyz-cc".into(), "xyz".into())));
+        // The parent's own side has none.
+        assert_eq!(parent_card_of(&conn, "xyz-addon").unwrap(), None);
+        // Cleared on the link and gone from Tally: none.
+        set_parent_card(&conn, link.id, None, None).unwrap();
+        crate::db::cache::upsert_ledgers(&conn, "abc", &[led("abc-addon", "HDFC Add-on", false, true, None)]).unwrap();
+        assert_eq!(parent_card_of(&conn, "abc-addon").unwrap(), None);
     }
 }

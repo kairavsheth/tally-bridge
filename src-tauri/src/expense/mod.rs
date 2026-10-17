@@ -256,6 +256,7 @@ Date,Account,Amount,Dr/Cr,Note
             link_group: None,
             linked_company_guid: None,
             linked_ledger_guid: None,
+            parent_card_ledger_guid: None,
         }
     }
 

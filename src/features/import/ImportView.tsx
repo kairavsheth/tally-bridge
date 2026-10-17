@@ -11,6 +11,7 @@ import {
   getEntry,
   importStatement,
   reevaluateBalance,
+  suggestStatementAccount,
 } from "../../lib/ipc";
 import type {
   ConfirmRow,
@@ -18,6 +19,7 @@ import type {
   ImportSaveResult,
   LedgerEntryRow,
   PreviewRow,
+  StatementAccountGuess,
   TallyCompany,
   TallyLedger,
 } from "../../lib/types";
@@ -81,6 +83,10 @@ export function ImportView() {
   const [ledgerNote, setLedgerNote] = useState<string | null>(null);
 
   const [filePath, setFilePath] = useState<string | null>(null);
+  // What the file says about its company · bank ledger (suggested first;
+  // the pickers stay editable, and the choice is taught at save).
+  const [guess, setGuess] = useState<StatementAccountGuess | null>(null);
+  const [guessing, setGuessing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<ImportPreview | null>(null);
@@ -161,11 +167,41 @@ export function ImportView() {
       multiple: false,
       title: "Select bank statement",
       filters: [
-        { name: "Statement exports", extensions: ["csv", "txt", "tsv"] },
+        { name: "Statement exports", extensions: ["csv", "txt", "tsv", "xls", "xlsx"] },
         { name: "All files", extensions: ["*"] },
       ],
     });
-    if (typeof selected === "string") setFilePath(selected);
+    if (typeof selected !== "string") return;
+    setFilePath(selected);
+    setPreview(null);
+    setSaved(null);
+    setError(null);
+    setGuess(null);
+    setGuessing(true);
+    try {
+      const g = await suggestStatementAccount(selected);
+      setGuess(g);
+      const top = g.suggestions[0];
+      if (top) {
+        setCompany(top.company);
+        setLedgerGuid(g.sure ? top.ledgerGuid : "");
+      }
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setGuessing(false);
+    }
+  };
+
+  /** A company picked by hand: its best suggested ledger, else none. */
+  const chooseCompany = (c: string) => {
+    setCompany(c);
+    const best = guess?.suggestions.find((s) => s.company === c);
+    setLedgerGuid(best?.ledgerGuid ?? "");
+  };
+  const applySuggestion = (company: string, ledger: string) => {
+    setCompany(company);
+    setLedgerGuid(ledger);
   };
 
   const runPreview = async () => {
@@ -433,6 +469,8 @@ export function ImportView() {
           reference: r.reference,
           runningBalance: r.runningBalance,
           raw: r.raw,
+          cardHolder: r.cardHolder ?? null,
+          cardHolderCard: r.cardHolderCard ?? null,
           dedupeKey: r.dedupeKey,
           occurrenceIndex: r.occurrenceIndex,
           skip: d.skip,
@@ -464,6 +502,7 @@ export function ImportView() {
         headers: preview.headers,
         periodFrom: preview.periodFrom,
         periodTo: preview.periodTo,
+        suggestedLedgerGuid: guess?.suggestions[0]?.ledgerGuid ?? null,
         rows,
       });
       setSaved(result);
@@ -524,17 +563,24 @@ export function ImportView() {
       {/* Inputs row — company, ledger, file side by side (wraps when narrow). */}
       <div class="import-inputs">
         <div class="field">
+          <label>Statement file</label>
+          <button type="button" class="file-btn" onClick={pickFile} autoFocus>
+            {fileName ?? "Choose file…"}
+          </button>
+          {guessing && <span class="cache-note">Reading the account from the file…</span>}
+        </div>
+
+        <div class="field">
           <label for="company">Company</label>
           <div class="row-inline">
             <Combobox
               id="company"
               options={companyOptions}
               value={company}
-              onChange={setCompany}
+              onChange={chooseCompany}
               onRefresh={() => loadCompanies(true)}
               placeholder="Type to filter companies…"
               emptyText="No companies — refresh"
-              autoFocus
             />
             <button type="button" tabIndex={-1} class="ghost" title="Refresh from Tally (Ctrl+R)" onClick={() => loadCompanies(true)}>
               ↻
@@ -562,13 +608,11 @@ export function ImportView() {
           {ledgerNote && <span class="cache-note">{ledgerNote}</span>}
         </div>
 
-        <div class="field">
-          <label>Statement file</label>
-          <button type="button" class="file-btn" onClick={pickFile}>
-            {fileName ?? "Choose file…"}
-          </button>
-        </div>
       </div>
+
+      {guess && filePath && (
+        <AccountSuggestions guess={guess} company={company} ledger={ledgerGuid} onApply={applySuggestion} />
+      )}
 
       {error && <p class="error">{error}</p>}
       {busy && <p class="placeholder">Reading statement…</p>}
@@ -620,7 +664,15 @@ export function ImportView() {
                       onKeyDown={(e) => onRowKey(e, i)}
                     >
                       <td>{r.txnDate}</td>
-                      <td class="particulars">{r.particulars}</td>
+                      <td class="particulars">
+                        {r.particulars}
+                        {r.cardHolder && (
+                          <span class="card-holder" title={r.cardHolderCard ? `Add-on card ${r.cardHolderCard}` : "Card holder"}>
+                            {r.cardHolder}
+                            {r.cardHolderCard && ` · ••${r.cardHolderCard.slice(-4)}`}
+                          </span>
+                        )}
+                      </td>
                       <td class={r.amount < 0 ? "num amount-dr" : "num amount-cr"}>
                         {formatAmount(r.amount)}
                       </td>
@@ -964,6 +1016,52 @@ function BalanceBand({
         {reevaluating ? "Re-evaluating…" : "↻ Re-evaluate from Tally"}
       </button>
       {note && <span class="bal-msg bal-reeval-note">{note}</span>}
+    </div>
+  );
+}
+
+/** What the file says about its account: the ranked company · ledger
+ *  suggestions (click to use one). A correction is learned at save. */
+function AccountSuggestions({
+  guess,
+  company,
+  ledger,
+  onApply,
+}: {
+  guess: StatementAccountGuess;
+  company: string;
+  ledger: string;
+  onApply: (company: string, ledger: string) => void;
+}) {
+  const tail = guess.entity ? guess.entity.replace(/\s/g, "").slice(-4) : null;
+  if (!guess.suggestions.length) {
+    return (
+      <p class="account-guess hints">
+        {tail ? `Account ••${tail} in the file` : "No account number in the file"} — no matching ledger yet; choose the company
+        and ledger (they are remembered for the next statement like this).
+      </p>
+    );
+  }
+  return (
+    <div class="account-guess">
+      <span class="hints">{tail ? `Account ••${tail} · ` : ""}suggested:</span>
+      {guess.suggestions.slice(0, 4).map((s, i) => {
+        const on = s.company === company && s.ledgerGuid === ledger;
+        return (
+          <button
+            type="button"
+            key={s.ledgerGuid}
+            class={`chip${on ? " chip-keep" : ""}`}
+            title={s.reason}
+            onClick={() => onApply(s.company, s.ledgerGuid)}
+          >
+            <span class="chip-name">
+              {s.ledgerName} · {s.companyName}
+            </span>
+            {i === 0 && guess.sure && <span class="badge badge-auto">best</span>}
+          </button>
+        );
+      })}
     </div>
   );
 }

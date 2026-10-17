@@ -8,11 +8,114 @@ use tauri::State;
 use crate::error::{Error, Result};
 use crate::ingest::{self, contra};
 use crate::models::{
+    AccountSuggestion, StatementAccountGuess,
     BalanceCheck, BalanceReeval, ConfirmImportArgs, EntityMatch, ImportPreview, ImportSaveResult,
     ParsedTransaction, PreviewRow, StatementSummary, TransferCandidate,
 };
 use crate::state::AppState;
 use crate::{csv_import, db};
+
+/// Read a statement file and suggest which company · bank ledger it belongs
+/// to (the import starts from the file): the account number and its last
+/// digits against the cached bank ledgers of every company, and the learner's
+/// memory of earlier imports (`ingest::account`).
+#[tauri::command]
+pub async fn suggest_statement_account(state: State<'_, AppState>, path: String) -> Result<StatementAccountGuess> {
+    let bytes = std::fs::read(&path)?;
+    let text = csv_import::read_text(std::path::Path::new(&path), &bytes)?;
+    let parsed = csv_import::parse(&text)?;
+    let file_name = file_name_of(&path);
+    let guard = state.db.lock().unwrap();
+    let conn = guard
+        .as_ref()
+        .ok_or_else(|| Error::Auth("database is locked; unlock before importing".into()))?;
+    suggest_account(conn, parsed.entity.as_deref(), &parsed.headers, &file_name)
+}
+
+fn file_name_of(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
+}
+
+fn suggest_account(
+    conn: &rusqlite::Connection,
+    entity: Option<&str>,
+    headers: &[String],
+    file_name: &str,
+) -> Result<StatementAccountGuess> {
+    let (companies, _) = db::cache::read_companies(conn)?;
+    let mut cands = Vec::new();
+    for c in &companies {
+        for l in db::cache::read_ledgers(conn, &c.guid, true)?.0 {
+            cands.push(ingest::account::Candidate {
+                guid: l.guid,
+                name: l.name,
+                company: c.guid.clone(),
+                account_no: l.bank_account_no,
+            });
+        }
+    }
+    let query = ingest::account::features(entity, headers, file_name);
+    let examples = db::learn::examples(conn, ingest::account::DOMAIN, ingest::account::FIELD)?;
+    let (ranked, sure) = ingest::account::rank(entity, &query, &cands, &examples);
+    let name_of = |guid: &str| companies.iter().find(|c| c.guid == guid).map(|c| c.name.clone()).unwrap_or_default();
+    Ok(StatementAccountGuess {
+        entity: entity.map(String::from),
+        suggestions: ranked
+            .into_iter()
+            .take(5)
+            .map(|r| {
+                let c = &cands[r.index];
+                AccountSuggestion {
+                    company: c.company.clone(),
+                    company_name: name_of(&c.company),
+                    ledger_guid: c.guid.clone(),
+                    ledger_name: c.name.clone(),
+                    score: r.score,
+                    reason: r.reasons.join(" · "),
+                }
+            })
+            .collect(),
+        sure,
+    })
+}
+
+/// Teach the statement-account learner the ledger the user imported into
+/// (against what was suggested): kept = accepted, changed = a correction.
+fn learn_account(conn: &rusqlite::Connection, args: &ConfirmImportArgs) -> Result<()> {
+    use crate::learn::{rewards_for, Candidate};
+    let query = ingest::account::features(args.entity.as_deref(), &args.headers, &args.file_name);
+    let chosen = Candidate { id: args.bank_ledger_guid.clone(), name: args.bank_ledger_name.clone() };
+    let suggested = match args.suggested_ledger_guid.as_deref().filter(|g| !g.is_empty()) {
+        Some(g) => {
+            let company: Option<String> = conn
+                .query_row("SELECT company FROM tally_ledgers WHERE guid = ?1", [g], |r| r.get(0))
+                .ok();
+            db::cache::ledger_by_guid(conn, g)?.map(|l| (Candidate { id: l.guid, name: l.name }, company.unwrap_or_default()))
+        }
+        None => None,
+    };
+    for (cand, outcome) in rewards_for(suggested.as_ref().map(|(c, _)| c), Some(&chosen), false) {
+        let company = if cand.id == chosen.id {
+            Some(args.company.clone())
+        } else {
+            suggested.as_ref().map(|(_, co)| co.clone())
+        };
+        db::learn::record(
+            conn,
+            ingest::account::DOMAIN,
+            ingest::account::FIELD,
+            company.as_deref(),
+            &query,
+            cand,
+            outcome,
+            Some(&format!("statement:{}", args.file_hash)),
+        )?;
+    }
+    Ok(())
+}
 
 /// Parse a statement for import into a company's bank ledger, and reconcile
 /// it: confirm the account against the ledger, compute idempotency keys and
@@ -31,7 +134,7 @@ pub async fn import_statement(
         ));
     }
     let bytes = std::fs::read(&path)?;
-    let text = String::from_utf8_lossy(&bytes);
+    let text = csv_import::read_text(std::path::Path::new(&path), &bytes)?;
     let mut parsed = csv_import::parse(&text)?;
     let file_hash = hex_sha256(&bytes);
     let file_name = std::path::Path::new(&path)
@@ -230,6 +333,8 @@ pub async fn import_statement(
             reference: t.reference.clone(),
             running_balance: t.running_balance,
             raw: t.raw.clone(),
+            card_holder: t.card_holder.clone(),
+            card_holder_card: t.card_holder_card.clone(),
             dedupe_key: k.dedupe_key.clone(),
             occurrence_index: k.occurrence_index,
             // Skip overlaps by default; the user can override per row.
@@ -365,6 +470,8 @@ pub async fn confirm_import(
             reference: r.reference.clone(),
             running_balance: r.running_balance,
             raw: r.raw.clone(),
+            card_holder: r.card_holder.clone(),
+            card_holder_card: r.card_holder_card.clone(),
         })
         .collect();
     let skip: Vec<bool> = args.rows.iter().map(|r| r.skip).collect();
@@ -395,7 +502,12 @@ pub async fn confirm_import(
         }
     }
 
-    db::store::save_import(conn, &args, &flagged)
+    let result = db::store::save_import(conn, &args, &flagged)?;
+    // The learner must never fail an import that is already saved.
+    if let Err(e) = learn_account(conn, &args) {
+        eprintln!("statement-account learning failed: {e}");
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -511,5 +623,58 @@ mod tests {
         let rows = [("a", 500), ("b", -200), ("c", 900)];
         assert_eq!(leading_duplicate_net(rows.iter().copied(), &existing), 500);
         assert_eq!(leading_duplicate_net([("b", 1)].into_iter(), &existing), 0);
+    }
+
+    #[test]
+    fn suggests_the_account_from_the_file_and_learns_a_correction() {
+        let conn = crate::db::open_in_memory().unwrap();
+        let co = |g: &str, n: &str| crate::models::TallyCompany { guid: g.into(), name: n.into() };
+        db::cache::upsert_companies(&conn, &[co("A", "Company A"), co("B", "Company B")]).unwrap();
+        let led = |guid: &str, name: &str, acct: Option<&str>| crate::models::TallyLedger {
+            guid: guid.into(),
+            name: name.into(),
+            parent: Some("Bank Accounts".into()),
+            is_bank: true,
+            is_cash: false,
+            is_od: false,
+            roles: vec![],
+            bank_account_no: acct.map(String::from),
+            opening_balance: None,
+            closing_balance: None,
+            link_group: None,
+            linked_company_guid: None,
+            linked_ledger_guid: None,
+            parent_card_ledger_guid: None,
+        };
+        db::cache::upsert_ledgers(&conn, "A", &[led("a-sb", "A Savings", Some("50100012345678")), led("a-cc", "A Card 4321", None)]).unwrap();
+        db::cache::upsert_ledgers(&conn, "B", &[led("b-sb", "B Savings", Some("0099887766"))]).unwrap();
+        let headers = vec!["Date".to_string(), "Description".into(), "AMT".into()];
+
+        let g = suggest_account(&conn, Some("XXXXXXXX4321"), &headers, "Billedstatements_4321.xls").unwrap();
+        assert!(g.sure);
+        assert_eq!((g.suggestions[0].ledger_guid.as_str(), g.suggestions[0].company.as_str()), ("a-cc", "A"));
+
+        // A file that names no account: nothing to go on, until the user's
+        // choice is taught at save.
+        let g = suggest_account(&conn, None, &headers, "AcctStatement.csv").unwrap();
+        assert!(g.suggestions.is_empty());
+        let mut args = crate::db::store::tests::bank_args("b-sb", "B Savings", "h1", vec![]);
+        args.company = "B".into();
+        args.entity = None;
+        args.headers = headers.clone();
+        args.file_name = "AcctStatement.csv".into();
+        learn_account(&conn, &args).unwrap();
+        let g = suggest_account(&conn, None, &headers, "AcctStatement.csv").unwrap();
+        assert_eq!(g.suggestions[0].ledger_guid, "b-sb");
+        assert!(g.sure, "{:?}", g.suggestions);
+
+        // A correction against the suggestion: the chosen one takes over.
+        args.bank_ledger_guid = "a-sb".into();
+        args.bank_ledger_name = "A Savings".into();
+        args.company = "A".into();
+        args.suggested_ledger_guid = Some("b-sb".into());
+        learn_account(&conn, &args).unwrap();
+        let g = suggest_account(&conn, None, &headers, "AcctStatement.csv").unwrap();
+        assert_eq!(g.suggestions[0].ledger_guid, "a-sb", "{:?}", g.suggestions);
     }
 }

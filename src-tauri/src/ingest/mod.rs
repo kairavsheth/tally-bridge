@@ -6,6 +6,7 @@
 //! Everything here is pure given its inputs; the command layer supplies DB
 //! and Tally context (existing entries, the ledger's bank account number).
 
+pub mod account;
 pub mod balance;
 pub mod cash;
 pub mod contra;

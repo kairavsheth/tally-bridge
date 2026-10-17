@@ -105,6 +105,7 @@ mod tests {
             link_group: kind,
             linked_company_guid: link.map(|l| l.0.into()),
             linked_ledger_guid: link.map(|l| l.1.into()),
+            parent_card_ledger_guid: None,
             ..Default::default()
         }
     }

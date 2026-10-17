@@ -60,6 +60,11 @@ fn segments(line: &str, delim: Option<&str>) -> Vec<String> {
             .collect(),
         None => split_on_wide_gaps(line),
     }
+    // Card statements print the summary as a sum ("Opening Bal  -  Payment /
+    // Credit  +  Purchases  =  Total Dues"); the operators are not labels.
+    .into_iter()
+    .filter(|s| !matches!(s.as_str(), "-" | "+" | "=" | "−" | "–"))
+    .collect()
 }
 
 /// Split on runs of two or more spaces (a single space stays inside a

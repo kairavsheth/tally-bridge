@@ -996,6 +996,10 @@ pub fn save_import(
             // The editable narration defaults to blank; keep the parser's
             // particulars here as the preserved, read-only original.
             "statementNarration": row.particulars,
+            // Who used the card (card statements' primary / add-on holder):
+            // matched by the expense import, an input of the classifier.
+            "cardHolder": row.card_holder,
+            "cardHolderCard": row.card_holder_card,
         });
 
         tx.execute(
@@ -1209,6 +1213,7 @@ fn read_raw_entry(r: &rusqlite::Row) -> rusqlite::Result<RawEntry> {
             statement_narration: statement_narration_from_metadata(&metadata),
             company: r.get(22)?,
             statement_overridden: r.get::<_, i64>(27)? != 0,
+            card_holder: card_holder_from_metadata(&metadata),
         },
         contra_partner_id: r.get(18)?,
         fund_transfer_partner_id: r.get(20)?,
@@ -1384,16 +1389,19 @@ const EXPENSE_KEYS: &[&str] = &["tags", "comment", "source", "fileName", "fileHa
 /// positionally in `metadata.raw`, paired with `statements.raw_headers` — so it
 /// is read by finding that header's index and extracting the matching raw cell.
 /// Requires the query to join `statements s`.
-const ADDON_PREDICATE: &str = "EXISTS (SELECT 1 FROM json_each(s.raw_headers) h
-     WHERE LOWER(h.value) LIKE '%addon%'
-       AND TRIM(json_extract(e.metadata, '$.raw[' || h.key || ']')) = ?)";
+const ADDON_PREDICATE: &str = "COALESCE(json_extract(e.metadata, '$.cardHolder'),
+       (SELECT TRIM(json_extract(e.metadata, '$.raw[' || h.key || ']')) FROM json_each(s.raw_headers) h
+        WHERE LOWER(h.value) LIKE '%addon%' LIMIT 1)) = ?";
 /// Distinct add-on card-holder names present, for `addon:` autocomplete.
-const ADDON_VALUES_SQL: &str = "SELECT DISTINCT TRIM(json_extract(e.metadata, '$.raw[' || h.key || ']'))
-     FROM ledger_entries e
-     JOIN statements s ON s.id = e.statement_id
-     JOIN json_each(s.raw_headers) h ON LOWER(h.value) LIKE '%addon%'
-     WHERE TRIM(json_extract(e.metadata, '$.raw[' || h.key || ']')) <> ''
-     ORDER BY 1";
+const ADDON_VALUES_SQL: &str = "SELECT DISTINCT v FROM (
+       SELECT json_extract(e.metadata, '$.cardHolder') AS v FROM ledger_entries e
+       UNION
+       SELECT TRIM(json_extract(e.metadata, '$.raw[' || h.key || ']'))
+       FROM ledger_entries e
+       JOIN statements s ON s.id = e.statement_id
+       JOIN json_each(s.raw_headers) h ON LOWER(h.value) LIKE '%addon%'
+       WHERE json_extract(e.metadata, '$.cardHolder') IS NULL)
+     WHERE v IS NOT NULL AND TRIM(v) <> '' ORDER BY 1";
 
 /// `statement.<key>` → the (aliased) statements column it addresses.
 fn statement_column(key: &str) -> Option<&'static str> {
@@ -1921,6 +1929,23 @@ fn expense_from_metadata(metadata: &str) -> Option<crate::models::ExpenseEnrichm
     let e = v.get("expense")?;
     let s = |k: &str| e.get(k).and_then(|x| x.as_str()).map(String::from);
     Some(crate::models::ExpenseEnrichment { category: s("category"), tags: s("tags"), comment: s("comment") })
+}
+
+/// `(cardHolder, cardHolderCard)` of an entry's metadata.
+fn holder_of_metadata(metadata: &str) -> (Option<String>, Option<String>) {
+    let v: serde_json::Value = serde_json::from_str(metadata).unwrap_or_default();
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).filter(|x| !x.trim().is_empty()).map(String::from);
+    (s("cardHolder"), s("cardHolderCard"))
+}
+
+/// Who used the card (`metadata.cardHolder`, card statements), if recorded.
+pub(crate) fn card_holder_from_metadata(metadata: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(metadata)
+        .ok()?
+        .get("cardHolder")?
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
 }
 
 /// The preserved original statement narration (parser particulars), if any.
@@ -2897,7 +2922,7 @@ pub fn active_entries_for_match(conn: &Connection, ledger_guids: &[String]) -> R
         "SELECT id, entry_date, amount,
                 COALESCE(NULLIF(narration, ''), json_extract(metadata, '$.statementNarration'), ''),
                 CASE WHEN debit_locked = 1 THEN debit_ledger_guid ELSE credit_ledger_guid END,
-                debit_locked
+                debit_locked, metadata
          FROM ledger_entries
          WHERE deleted = 0 AND (debit_locked = 1 OR credit_locked = 1)
            AND json_extract(metadata, '$.expense') IS NULL",
@@ -2910,17 +2935,19 @@ pub fn active_entries_for_match(conn: &Connection, ledger_guids: &[String]) -> R
             r.get::<_, String>(3)?,
             r.get::<_, Option<String>>(4)?,
             r.get::<_, bool>(5)?,
+            r.get::<_, String>(6)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, date_s, amount, narration, guid, deposit) = row?;
+        let (id, date_s, amount, narration, guid, deposit, metadata) = row?;
         let Some(guid) = guid else { continue };
         if !wanted.contains(guid.as_str()) {
             continue;
         }
         let Ok(date) = chrono::NaiveDate::parse_from_str(&date_s, "%Y-%m-%d") else { continue };
-        out.push(Candidate { id, ledger_guid: guid, date, amount, deposit, narration });
+        let (card_holder, card_holder_card) = holder_of_metadata(&metadata);
+        out.push(Candidate { id, ledger_guid: guid, date, amount, deposit, narration, card_holder, card_holder_card });
     }
     Ok(out)
 }
@@ -2933,11 +2960,12 @@ pub fn expense_import_exists(conn: &Connection, file_hash: &str) -> Result<bool>
         .is_some())
 }
 
-/// Apply a confirmed expense report: enrich each matched statement entry with
-/// the expense's narration / category / tags (stored under `metadata.expense`),
-/// and classify the open side when a counterpart ledger was chosen. Records the
-/// file in `expense_imports` (idempotency guard). Unmatched rows are not sent
-/// here, so nothing is created — only existing entries are enriched.
+/// Apply a confirmed expense report: link each matched statement entry to its
+/// expense row and enrich it with the expense facts (category / tags /
+/// comment / columns under `metadata.expense`) — nothing else: the narration
+/// and ledgers are decided on Classify Bank, which reads these as inputs.
+/// Records the file in `expense_imports` (idempotency guard). Unmatched rows
+/// are not sent here, so nothing is created — only existing entries enriched.
 pub fn apply_expense_enrichment(
     conn: &mut Connection,
     args: &ConfirmExpenseArgs,
@@ -2953,7 +2981,6 @@ pub fn apply_expense_enrichment(
 
     let tx = conn.transaction()?;
     let mut enriched = 0usize;
-    let mut classified = 0usize;
 
     for row in &args.rows {
         // Skip silently if the entry vanished (deleted/merged since preview).
@@ -2967,26 +2994,6 @@ pub fn apply_expense_enrichment(
         let Some((deleted, metadata_json)) = existing else { continue };
         if deleted != 0 {
             continue;
-        }
-
-        // An entry already pushed to Tally (or linked to one) keeps its
-        // narration and ledgers — only the expense facts are recorded below.
-        let editable = ensure_not_pushed(&tx, row.matched_entry_id).is_ok();
-
-        // Comment -> narration, when the user kept one (a transfer /
-        // cross-posting partner follows, as with any narration edit).
-        if let Some(narration) =
-            row.narration.as_deref().map(str::trim).filter(|s| editable && !s.is_empty())
-        {
-            set_narration(&tx, row.matched_entry_id, narration)?;
-        }
-
-        // Classify the open side from the chosen counterpart, if any and editable.
-        if let Some(guid) = row.counterpart_ledger_guid.as_deref().filter(|s| editable && !s.is_empty()) {
-            let name = row.counterpart_ledger_name.clone().unwrap_or_default();
-            if set_counterpart(&tx, row.matched_entry_id, guid, &name).is_ok() {
-                classified += 1;
-            }
         }
 
         // Merge the expense facts under metadata.expense (display + audit).
@@ -3020,7 +3027,7 @@ pub fn apply_expense_enrichment(
     )?;
     tx.commit()?;
 
-    Ok(ExpenseApplyResult { enriched, classified })
+    Ok(ExpenseApplyResult { enriched })
 }
 
 // --- Push to Tally: status + chronological, resumable voucher creation ------
@@ -3411,6 +3418,8 @@ pub(crate) mod tests {
             reference: None,
             running_balance: None,
             raw: vec![],
+            card_holder: None,
+            card_holder_card: None,
             dedupe_key: dedupe.into(),
             occurrence_index: 0,
             skip: false,
@@ -3457,6 +3466,7 @@ pub(crate) mod tests {
             headers: Vec::new(),
             period_from: None,
             period_to: None,
+            suggested_ledger_guid: None,
             rows,
         }
     }
@@ -3476,6 +3486,7 @@ pub(crate) mod tests {
             link_group: None,
             linked_company_guid: None,
             linked_ledger_guid: None,
+            parent_card_ledger_guid: None,
         };
         crate::db::cache::upsert_ledgers(
             conn,
@@ -3504,6 +3515,7 @@ pub(crate) mod tests {
                 link_group: None,
                 linked_company_guid: None,
                 linked_ledger_guid: None,
+                parent_card_ledger_guid: None,
             }],
         )
         .unwrap();
@@ -3871,6 +3883,7 @@ pub(crate) mod tests {
             link_group: None,
             linked_company_guid: None,
             linked_ledger_guid: None,
+            parent_card_ledger_guid: None,
         };
         crate::db::cache::upsert_ledgers(&conn, "Company B", &[led]).unwrap();
 
@@ -4017,6 +4030,7 @@ pub(crate) mod tests {
             link_group: None,
             linked_company_guid: None,
             linked_ledger_guid: None,
+            parent_card_ledger_guid: None,
         };
         crate::db::cache::upsert_ledgers(
             &conn,
@@ -4184,6 +4198,7 @@ pub(crate) mod tests {
                     link_group: None,
                     linked_company_guid: None,
                     linked_ledger_guid: None,
+                    parent_card_ledger_guid: None,
                 },
                 crate::models::TallyLedger {
                     guid: "cash-1".into(),
@@ -4199,6 +4214,7 @@ pub(crate) mod tests {
                     link_group: None,
                     linked_company_guid: None,
                     linked_ledger_guid: None,
+                    parent_card_ledger_guid: None,
                 },
             ],
         )
@@ -4221,6 +4237,7 @@ pub(crate) mod tests {
             link_group: None,
             linked_company_guid: None,
             linked_ledger_guid: None,
+            parent_card_ledger_guid: None,
         };
         crate::db::cache::upsert_ledgers(
             conn,
@@ -4240,6 +4257,7 @@ pub(crate) mod tests {
                     link_group: None,
                     linked_company_guid: None,
                     linked_ledger_guid: None,
+                    parent_card_ledger_guid: None,
                 },
                 cash("cash-1", "Cash"),
                 cash("cash-2", "Petty Cash"),
@@ -4386,6 +4404,7 @@ pub(crate) mod tests {
                 link_group: group,
                 linked_company_guid: None,
                 linked_ledger_guid: None,
+                parent_card_ledger_guid: None,
             }
         };
         crate::db::cache::upsert_ledgers(
@@ -4914,6 +4933,7 @@ pub(crate) mod tests {
             link_group: None,
             linked_company_guid: None,
             linked_ledger_guid: None,
+            parent_card_ledger_guid: None,
         };
         crate::db::cache::upsert_ledgers(
             &conn,

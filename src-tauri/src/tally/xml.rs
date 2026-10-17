@@ -19,6 +19,8 @@ use crate::models::{TallyCompany, TallyLedger};
 /// constants; every read/write of the fields goes through them.
 const LINKED_COMPANY_TAG: &str = "LINKEDCOMPANY";
 const LINKED_LEDGER_TAG: &str = "LINKEDLEDGER";
+/// The add-on card ledger's parent card (`tdl/LedgerMappingUDFs.tdl`).
+const PARENT_CARD_LEDGER_TAG: &str = "PARENTCARDLEDGER";
 
 /// Escape text for inclusion in a Tally XML body.
 pub fn escape(text: &str) -> String {
@@ -718,6 +720,7 @@ pub fn parse_ledgers(xml: &str) -> Result<Vec<TallyLedger>> {
     let mut closing: Option<i64> = None;
     let mut linked_company: Option<String> = None;
     let mut linked_ledger: Option<String> = None;
+    let mut parent_card: Option<String> = None;
     let mut ledger_name_attr: Option<String> = None;
     let mut field: Option<String> = None;
     let mut depth_in_ledger = false;
@@ -766,6 +769,7 @@ pub fn parse_ledgers(xml: &str) -> Result<Vec<TallyLedger>> {
                         "CLOSINGBALANCE" => closing = parse_amount(&val),
                         f if f == LINKED_COMPANY_TAG => linked_company = Some(val),
                         f if f == LINKED_LEDGER_TAG => linked_ledger = Some(val),
+                        f if f == PARENT_CARD_LEDGER_TAG => parent_card = Some(val).filter(|v| !v.trim().is_empty()),
                         _ => {}
                     }
                 }
@@ -800,6 +804,7 @@ pub fn parse_ledgers(xml: &str) -> Result<Vec<TallyLedger>> {
                             link_group: flags.link_group,
                             linked_company_guid: linked_company.take(),
                             linked_ledger_guid: linked_ledger.take(),
+                            parent_card_ledger_guid: parent_card.take(),
                         });
                     }
                     depth_in_ledger = false;
@@ -852,6 +857,39 @@ pub fn alter_ledger_link_envelope(
         ledger_guid = escape(ledger_guid),
         linked_company = escape(linked_company),
         linked_ledger = escape(linked_ledger),
+    )
+}
+
+/// ALTER an add-on card ledger's PARENTCARDLEDGER UDF (the parent card
+/// ledger's GUID, or empty to clear). `company` is the ledger's company.
+pub fn alter_ledger_parent_card_envelope(company: &str, ledger_name: &str, ledger_guid: &str, parent_card: &str) -> String {
+    format!(
+        r#"<ENVELOPE>
+  <HEADER>
+    <TALLYREQUEST>Import Data</TALLYREQUEST>
+  </HEADER>
+  <BODY>
+    <IMPORTDATA>
+      <REQUESTDESC>
+        <REPORTNAME>All Masters</REPORTNAME>
+        <STATICVARIABLES>
+          <SVCURRENTCOMPANY>{company}</SVCURRENTCOMPANY>
+        </STATICVARIABLES>
+      </REQUESTDESC>
+      <REQUESTDATA>
+        <TALLYMESSAGE xmlns:UDF="TallyUDF">
+          <LEDGER NAME="{ledger_name}" GUID="{ledger_guid}" ISMODIFY="Yes">
+            <{PARENT_CARD_LEDGER_TAG}>{parent_card}</{PARENT_CARD_LEDGER_TAG}>
+          </LEDGER>
+        </TALLYMESSAGE>
+      </REQUESTDATA>
+    </IMPORTDATA>
+  </BODY>
+</ENVELOPE>"#,
+        company = escape(company),
+        ledger_name = escape(ledger_name),
+        ledger_guid = escape(ledger_guid),
+        parent_card = escape(parent_card),
     )
 }
 

@@ -11,6 +11,14 @@
 //! payee rarely matches a bank narration verbatim), so they only break ties
 //! and are reported when they happen to agree — never required.
 //!
+//! **Add-on cards**: an add-on holder's expense is billed on the parent
+//! card's statement (imported in the primary holder's company). A row bound
+//! to an add-on card ledger therefore matches entries of the parent card's
+//! ledger, and the entry's card-holder column must agree ([`HolderCheck`]):
+//! the add-on card number printed beside the holder, else the holder's name.
+//! An entry naming someone else is never claimed; one without a holder column
+//! still matches (reported as unverified).
+//!
 //! Matching is greedy and one-to-one: each statement entry is claimed by at
 //! most one expense row, so two same-day same-amount expenses don't both bind
 //! to a single bank line. Pure given its inputs; the command layer supplies
@@ -37,6 +45,54 @@ pub struct Candidate {
     /// A deposit (bank on the debit side) rather than a withdrawal.
     pub deposit: bool,
     pub narration: String,
+    /// Who used the card (card statements), and the add-on card number
+    /// printed beside the holder.
+    pub card_holder: Option<String>,
+    pub card_holder_card: Option<String>,
+}
+
+/// Who an add-on row's entry must have been made by.
+#[derive(Debug, Clone, Default)]
+pub struct HolderCheck {
+    /// Names the add-on holder goes by (their company, the add-on ledger).
+    pub names: Vec<String>,
+    /// The add-on card number, when the add-on ledger records one.
+    pub card: Option<String>,
+}
+
+impl HolderCheck {
+    /// `Some(true)` = the entry's holder is this add-on holder, `Some(false)`
+    /// = someone else, `None` = the entry doesn't say.
+    pub fn verdict(&self, holder: Option<&str>, card: Option<&str>) -> Option<bool> {
+        if let (Some(mine), Some(theirs)) = (self.card.as_deref(), card) {
+            let m = crate::ingest::entity::match_account(Some(theirs), Some(mine));
+            if m.status != "unknown" {
+                return Some(m.status == "matched");
+            }
+        }
+        let holder = holder.map(str::trim).filter(|h| !h.is_empty())?;
+        Some(self.names.iter().any(|n| person_matches(holder, n)))
+    }
+}
+
+fn name_tokens(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphabetic())
+        .filter(|t| t.chars().count() >= 2)
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// A card's holder name vs a name the person goes by: enough of the holder's
+/// words (initials ignored) appear in it — all of a one-word holder, else at
+/// least two, so a sibling sharing the surname doesn't pass.
+pub fn person_matches(holder: &str, name: &str) -> bool {
+    let h = name_tokens(holder);
+    let n = name_tokens(name);
+    if h.is_empty() {
+        return false;
+    }
+    let hits = h.iter().filter(|t| n.contains(t)).count();
+    hits >= h.len().min(2)
 }
 
 /// The match-relevant projection of one expense row.
@@ -51,6 +107,9 @@ pub struct RowInput {
     /// report doesn't say (an unsigned amount column), so either side matches.
     pub deposit: Option<bool>,
     pub particulars: Option<String>,
+    /// Set when the row is an add-on holder's (bound to an add-on card
+    /// ledger, matched in the parent card's ledger).
+    pub holder: Option<HolderCheck>,
 }
 
 /// What an expense row resolved to.
@@ -61,6 +120,8 @@ pub struct RowMatch {
     pub matched_on: Vec<String>,
     /// The matched entry's current narration, for display.
     pub narration: Option<String>,
+    /// The matched entry's card holder (card statements), for display.
+    pub card_holder: Option<String>,
 }
 
 fn particulars_agree(a: &str, b: &str) -> bool {
@@ -69,6 +130,10 @@ fn particulars_agree(a: &str, b: &str) -> bool {
         return false;
     }
     a.contains(&b) || b.contains(&a)
+}
+
+fn holder_of(row: &RowInput, c: &Candidate) -> Option<bool> {
+    row.holder.as_ref()?.verdict(c.card_holder.as_deref(), c.card_holder_card.as_deref())
 }
 
 /// Greedily assign each row to an unused candidate sharing account + amount
@@ -97,6 +162,7 @@ pub fn match_rows(rows: &[RowInput], candidates: &[Candidate]) -> Vec<RowMatch> 
                 .copied()
                 .filter(|&p| !used[p])
                 .filter(|&p| row.deposit.map_or(true, |d| d == candidates[p].deposit))
+                .filter(|&p| holder_of(row, &candidates[p]) != Some(false))
                 .map(|p| (p, (candidates[p].date - row.date).num_days().abs()))
                 .filter(|&(_, gap)| gap <= DATE_WINDOW_DAYS)
                 .min_by_key(|&(p, gap)| (gap, !agrees(p), p));
@@ -110,10 +176,16 @@ pub fn match_rows(rows: &[RowInput], candidates: &[Candidate]) -> Vec<RowMatch> 
             if agrees(chosen) {
                 matched_on.push("particulars".into());
             }
+            match holder_of(row, &candidates[chosen]) {
+                Some(true) => matched_on.push("card holder".into()),
+                None if row.holder.is_some() => matched_on.push("card holder unverified".into()),
+                _ => {}
+            }
             RowMatch {
                 entry_id: Some(candidates[chosen].id),
                 matched_on,
                 narration: Some(candidates[chosen].narration.clone()),
+                card_holder: candidates[chosen].card_holder.clone(),
             }
         })
         .collect()
@@ -128,7 +200,16 @@ mod tests {
     }
 
     fn cand(id: i64, guid: &str, date: &str, amount: i64, narration: &str) -> Candidate {
-        Candidate { id, ledger_guid: guid.into(), date: d(date), amount, deposit: false, narration: narration.into() }
+        Candidate {
+            id,
+            ledger_guid: guid.into(),
+            date: d(date),
+            amount,
+            deposit: false,
+            narration: narration.into(),
+            card_holder: None,
+            card_holder_card: None,
+        }
     }
 
     fn row(guid: Option<&str>, date: &str, amount: i64, particulars: Option<&str>) -> RowInput {
@@ -138,6 +219,7 @@ mod tests {
             amount_abs: amount,
             deposit: None,
             particulars: particulars.map(Into::into),
+            holder: None,
         }
     }
 
@@ -200,5 +282,40 @@ mod tests {
         let cands = vec![cand(7, "g1", "2026-05-01", 50_000, "X")];
         assert_eq!(match_rows(&[row(Some("g1"), "2026-05-01", 49_999, None)], &cands)[0].entry_id, None);
         assert_eq!(match_rows(&[row(Some("g2"), "2026-05-01", 50_000, None)], &cands)[0].entry_id, None);
+    }
+
+    #[test]
+    fn an_add_on_row_claims_only_its_holders_entry() {
+        // The parent card's statement: the primary holder and the add-on
+        // holder spent the same amount the same day.
+        let primary = Candidate { card_holder: Some("XYZ K DESAI".into()), ..cand(1, "parent", "2026-08-21", 15_000, "FUEL") };
+        let addon = Candidate {
+            card_holder: Some("ABC DESAI".into()),
+            card_holder_card: Some("4567XXXXXX5678".into()),
+            ..cand(2, "parent", "2026-08-21", 15_000, "FUEL")
+        };
+        let check = HolderCheck { names: vec!["Abc Desai".into()], card: None };
+        let r = RowInput { holder: Some(check.clone()), ..row(Some("parent"), "2026-08-21", 15_000, None) };
+        let m = match_rows(std::slice::from_ref(&r), &[primary.clone(), addon.clone()]);
+        assert_eq!(m[0].entry_id, Some(2));
+        assert!(m[0].matched_on.contains(&"card holder".to_string()));
+        // Only the primary's entry there: not claimed.
+        assert_eq!(match_rows(std::slice::from_ref(&r), std::slice::from_ref(&primary))[0].entry_id, None);
+        // The add-on card number decides when the ledger records it.
+        let by_card = HolderCheck { names: vec![], card: Some("5678".into()) };
+        let r2 = RowInput { holder: Some(by_card), ..r.clone() };
+        assert_eq!(match_rows(&[r2], &[primary, addon])[0].entry_id, Some(2));
+        // No holder column: still matched, as unverified.
+        let plain = cand(3, "parent", "2026-08-21", 15_000, "FUEL");
+        let m = match_rows(&[r], &[plain]);
+        assert_eq!(m[0].entry_id, Some(3));
+        assert!(m[0].matched_on.contains(&"card holder unverified".to_string()));
+    }
+
+    #[test]
+    fn person_names() {
+        assert!(person_matches("ABC K DESAI", "Abc Desai (FY 26-27)"));
+        assert!(!person_matches("XYZ DESAI", "Abc Desai"));
+        assert!(person_matches("ABC", "Abc Desai"));
     }
 }

@@ -170,6 +170,32 @@ fn choose_layout(lines: &[&str]) -> Option<Layout> {
     }
 }
 
+/// A statement file as text for [`parse`]: a workbook (.xls / .xlsx / .xlsm /
+/// .ods — or bytes that look like one) becomes one tab-separated line per row
+/// of its largest sheet; anything else is read as (lossy UTF-8) text.
+pub fn read_text(path: &std::path::Path, bytes: &[u8]) -> Result<String> {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let ole = bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]);
+    let zip = bytes.starts_with(b"PK\x03\x04");
+    if !(matches!(ext.as_str(), "xls" | "xlsx" | "xlsm" | "xlsb" | "ods") || ole || zip) {
+        return Ok(String::from_utf8_lossy(bytes).into_owned());
+    }
+    // `read_sheets` picks the reader by extension; force the workbook reader.
+    let as_book = if matches!(ext.as_str(), "csv" | "txt" | "tsv") { path.with_extension("xls") } else { path.to_path_buf() };
+    let sheets = crate::trades::sheet::read_sheets(&as_book, bytes)?;
+    let sheet = sheets
+        .into_iter()
+        .max_by_key(|s| s.rows.iter().map(|r| r.iter().filter(|c| !c.trim().is_empty()).count()).sum::<usize>())
+        .ok_or_else(|| Error::InvalidInput("the workbook has no sheets".into()))?;
+    let clean = |c: &str| c.replace(['\t', '\r', '\n'], " ").trim().to_string();
+    Ok(sheet
+        .rows
+        .iter()
+        .map(|r| r.iter().map(|c| clean(c)).collect::<Vec<_>>().join("\t"))
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
 /// Parse a statement export into a normalized, structured result.
 pub fn parse(content: &str) -> Result<ParsedStatement> {
     let lines: Vec<&str> = content.lines().collect();
@@ -212,6 +238,8 @@ pub fn parse(content: &str) -> Result<ParsedStatement> {
             .balance
             .and_then(|i| row.get(i))
             .and_then(|s| amount::parse(s).map(|(p, _)| p));
+        let (card_holder, card_holder_card) =
+            cm.card_holder.and_then(|i| row.get(i)).map(|c| columns::split_card_holder(c)).unwrap_or_default();
         transactions.push(ParsedTransaction {
             txn_date,
             particulars: row[cm.particulars].clone(),
@@ -219,6 +247,8 @@ pub fn parse(content: &str) -> Result<ParsedStatement> {
             reference,
             running_balance,
             raw: row.clone(),
+            card_holder,
+            card_holder_card,
         });
     }
     if bad_rows > 0 {
@@ -516,4 +546,58 @@ Date      Narration               Withdrawal    Deposit       Closing Balance
     fn rejects_non_tabular_text() {
         assert!(parse("Dear customer,\nyour statement is attached.\nRegards\n").is_err());
     }
+
+    /// A credit-card statement exported as a workbook (the shape of a real
+    /// one, with made-up values): merged-cell blanks, a "date / time" column,
+    /// a REWARDS column beside AMT, a "Debit / Credit" column marking only
+    /// "Cr", the holder column naming add-on cards, a summary written as a
+    /// sum, and a reward-points block below.
+    #[test]
+    fn card_statement_workbook_layout() {
+        let row = |cells: &[(usize, &str)]| {
+            let mut r = vec![String::new(); 24];
+            for (i, v) in cells {
+                r[*i] = v.to_string();
+            }
+            r.join("\t")
+        };
+        let txn = |holder: &str, date: &str, desc: &str, pts: &str, amt: &str, cr: bool| {
+            row(&[(0, "Domestic"), (4, holder), (9, date), (12, desc), (18, pts), (20, amt), (23, if cr { "Cr" } else { "" })])
+        };
+        let lines = vec![
+            row(&[(0, "Name"), (4, "TEST PRIMARY HOLDER")]),
+            row(&[(0, "Address"), (13, "Credit Card No.: 999999XXXXXX4321")]),
+            row(&[(0, "Statement Date"), (4, "18 Sep, 2026")]),
+            String::new(),
+            row(&[(0, "Opening Bal"), (4, "-"), (5, "Payment / Credit"), (9, "+"), (10, "Purchase / Debits"), (14, "+"), (15, "Finance Charges"), (19, "="), (20, "Total Dues")]),
+            row(&[(0, "1,000.00"), (5, "600.00"), (10, "350.50"), (15, "0.00"), (20, "751.00")]),
+            String::new(),
+            row(&[(0, "Transaction type"), (4, "Primary / Addon Customer Name"), (9, "Date & Time"), (12, "Description"), (18, "REWARDS"), (20, "AMT"), (23, "Debit / Credit")]),
+            txn("TEST PRIMARY HOLDER", "20/08/2026 / 10:15", "GROCERY STORE MUMBAI", "+ 12", "200.50", false),
+            txn("TEST ADDON HOLDER [Card No : 4567XXXXXX5678 ]", "21/08/2026 / 18:30", "FUEL STATION PUNE", "+ 3", "150.00", false),
+            txn("TEST PRIMARY HOLDER", "05/09/2026 / 09:00", "CREDIT CARD PAYMENT (Ref# 123456)", "", "600.00", true),
+            String::new(),
+            row(&[(0, "Reward Points Summary")]),
+            row(&[(0, "Opening Balance"), (4, "Earned"), (7, "Redeemed")]),
+            row(&[(0, "12,345"), (4, "15"), (7, "0")]),
+        ];
+        let p = parse(&lines.join("\n")).unwrap();
+        assert_eq!(p.transactions.len(), 3);
+        let amounts: Vec<i64> = p.transactions.iter().map(|t| t.amount).collect();
+        assert_eq!(amounts, vec![-20050, -15000, 60000]);
+        assert_eq!(p.transactions[1].txn_date, NaiveDate::from_ymd_opt(2026, 8, 21).unwrap());
+        assert_eq!(p.transactions[0].card_holder.as_deref(), Some("TEST PRIMARY HOLDER"));
+        assert_eq!(p.transactions[0].card_holder_card, None);
+        assert_eq!(p.transactions[1].card_holder.as_deref(), Some("TEST ADDON HOLDER"));
+        assert_eq!(p.transactions[1].card_holder_card.as_deref(), Some("4567XXXXXX5678"));
+        assert_eq!(p.entity.as_deref().map(|e| &e[e.len() - 4..]), Some("4321"));
+        // The summary is a sum: operators are not labels; the points block
+        // is not the account's opening balance.
+        assert_eq!(p.balances.opening, Some(100_000));
+        assert_eq!(p.balances.total_credits, Some(60_000));
+        assert_eq!(p.balances.total_debits, Some(35_050));
+        assert_eq!(p.balances.closing, Some(75_100));
+    }
+
 }
+

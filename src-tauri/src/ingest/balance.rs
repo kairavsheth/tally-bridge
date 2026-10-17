@@ -227,6 +227,8 @@ mod tests {
             reference: None,
             running_balance: running,
             raw: vec![],
+            card_holder: None,
+            card_holder_card: None,
         }
     }
 
