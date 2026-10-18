@@ -76,10 +76,16 @@ export function isMerger(t: TradeLine): boolean {
   return norm.startsWith("merg") || norm.startsWith("amalgam");
 }
 
+/** A gift line (Corporate Actions → Off-market & gifts): received = a
+ *  `corporateAction` line per donor lot, given = a `sell` line; both GIFT. */
+export function isGift(t: TradeLine): boolean {
+  return (t.corporateAction ?? "").replace(/[^a-z0-9]/gi, "").toLowerCase() === "gift";
+}
+
 /** A group created by the Corporate Actions screen (its inputs live there),
- *  incl. IPO allotments. */
+ *  incl. IPO allotments, off-market trades and gifts. */
 export function isCorporateActionGroup(g: TradeGroupRow): boolean {
-  return g.sourceKind === "corporateAction" || g.sourceKind === "ipo";
+  return ["corporateAction", "ipo", "offMarket", "gift"].includes(g.sourceKind);
 }
 
 /** Whether the group carries a corporate action other than a bonus that came

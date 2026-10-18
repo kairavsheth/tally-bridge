@@ -31,6 +31,7 @@ import type {
 import { formatRate, formatRupees } from "../trades/format";
 import { CaFetchButton } from "./CaFetchButton";
 import { IpoTab } from "./IpoTab";
+import { OffMarketTab } from "./OffMarketTab";
 import {
   bpsInput,
   entitlement,
@@ -121,7 +122,7 @@ function useMasters() {
  */
 export function CorporateActionsView({ onOpenPush }: { onOpenPush?: () => void }) {
   const dialogs = useDialogs();
-  const [tab, setTab] = useState<"actions" | "mapping" | "ipo">("actions");
+  const [tab, setTab] = useState<"actions" | "mapping" | "ipo" | "offMarket">("actions");
   const [actions, setActions] = useState<CaActionRow[] | null>(null);
   const [filter, setFilter] = useState<Filter>("open");
   const [selected, setSelected] = useState<number | null>(null);
@@ -213,6 +214,9 @@ export function CorporateActionsView({ onOpenPush }: { onOpenPush?: () => void }
         <button role="tab" class={tab === "ipo" ? "ca-tab active" : "ca-tab"} onClick={() => setTab("ipo")}>
           IPO allotments
         </button>
+        <button role="tab" class={tab === "offMarket" ? "ca-tab active" : "ca-tab"} onClick={() => setTab("offMarket")}>
+          Off-market &amp; gifts
+        </button>
       </div>
 
       {error && <p class="error">{error}</p>}
@@ -231,6 +235,13 @@ export function CorporateActionsView({ onOpenPush }: { onOpenPush?: () => void }
         <MappingTab />
       ) : tab === "ipo" ? (
         <IpoTab
+          onBooked={(msg) => {
+            setError(null);
+            setNote(msg);
+          }}
+        />
+      ) : tab === "offMarket" ? (
+        <OffMarketTab
           onBooked={(msg) => {
             setError(null);
             setNote(msg);

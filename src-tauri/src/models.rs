@@ -2387,3 +2387,122 @@ pub struct IpoCreateResult {
     /// "Company: stock item" for every stock item created in Tally.
     pub created_items: Vec<String>,
 }
+
+// --- Off-market trades & gifts (Corporate Actions → Off-market & gifts) ------
+
+/// One share bought or sold off-market.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OffMarketLineInput {
+    pub stock_item_guid: String,
+    /// `buy` / `sell`.
+    pub action: String,
+    pub qty: i64,
+    /// 1e-4 rupees.
+    pub rate: i64,
+}
+
+/// A charge an off-market trade carried (stamp duty, DP charges …).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OffMarketChargeInput {
+    /// One of `trades::classify::CHARGE_KINDS`.
+    pub kind: String,
+    pub name: String,
+    /// Paise, positive = a cost.
+    pub amount: i64,
+    pub ledger_guid: String,
+}
+
+/// Book an off-market trade: an ordinary trade group without a contract note.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateOffMarketArgs {
+    /// Company GUID.
+    pub company: String,
+    pub godown_guid: String,
+    pub trade_date: NaiveDate,
+    /// Who the shares were bought from / sold to.
+    pub counterparty: String,
+    /// Transfer reference (DIS / instruction slip no.), kept as the contract no.
+    pub reference: Option<String>,
+    /// The ledger it was paid from / received in (the voucher's party side).
+    pub party_ledger_guid: String,
+    pub narration: Option<String>,
+    pub lines: Vec<OffMarketLineInput>,
+    #[serde(default)]
+    pub charges: Vec<OffMarketChargeInput>,
+}
+
+/// One donor lot of a gift received.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GiftLotInput {
+    /// The donor's acquisition date (leads the batch name — the holding
+    /// period carries over).
+    pub acquired: NaiveDate,
+    /// What the donor's batch was ("Pur", "Bonus" …).
+    pub label: String,
+    pub qty: i64,
+    /// The donor's cost of the lot, paise (0 for bonus shares).
+    pub cost: i64,
+}
+
+/// Book a gift of shares given (`direction = "out"`: `qty` drawn FIFO at cost)
+/// or received (`"in"`: the donor's `lots`), against `ledger_guid`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateGiftArgs {
+    pub direction: String,
+    /// Company GUID.
+    pub company: String,
+    pub godown_guid: String,
+    pub gift_date: NaiveDate,
+    pub stock_item_guid: String,
+    /// The donor (gift received) / the donee (gift given).
+    pub counterparty: String,
+    pub reference: Option<String>,
+    pub ledger_guid: String,
+    pub narration: Option<String>,
+    #[serde(default)]
+    pub qty: i64,
+    #[serde(default)]
+    pub lots: Vec<GiftLotInput>,
+}
+
+/// A booked off-market trade or gift (its trade group).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OffMarketRow {
+    pub group_id: i64,
+    /// `offMarket` / `giftIn` / `giftOut`.
+    pub kind: String,
+    pub company: String,
+    pub date: NaiveDate,
+    pub counterparty: Option<String>,
+    pub reference: Option<String>,
+    pub godown: Option<String>,
+    /// "Buy 10 Reliance Industries Ltd.", "Received 75 …".
+    pub summary: String,
+    pub qty: i64,
+    /// Paise: the traded value / the donor's cost; `None` for a gift given
+    /// (its cost comes from the FIFO replay at push).
+    pub amount: Option<i64>,
+    /// Σ charges, paise.
+    pub charges: i64,
+    /// The party ledger (trade) / gift ledger.
+    pub ledger_guid: Option<String>,
+    pub ledger_name: Option<String>,
+    pub tally_voucher_id: Option<String>,
+}
+
+/// Ledger suggestions for the Off-market & gifts form, per company.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OffMarketSuggestions {
+    pub party: Vec<CaSuggestion>,
+    pub gift_in: Vec<CaSuggestion>,
+    pub gift_out: Vec<CaSuggestion>,
+    /// Charge kind → expense ledgers.
+    pub charges: std::collections::HashMap<String, Vec<CaSuggestion>>,
+}

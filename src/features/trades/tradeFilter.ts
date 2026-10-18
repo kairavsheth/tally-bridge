@@ -22,6 +22,7 @@ import {
   isDemerger,
   isMerger,
   isRightIssue,
+  isGift,
   isIpo,
   isSplit,
 } from "./format";
@@ -72,6 +73,8 @@ const SMART_TERMS: SmartTerm[] = [
   { label: "IPO / FPO / OFS allotment", field: "kind", value: "ipo", keywords: ["ipo", "fpo", "ofs", "offer for sale", "allotment", "ipo allotment"] },
   { label: "merger", field: "kind", value: "merger", keywords: ["merger", "amalgamation", "merged"] },
   { label: "buyback", field: "kind", value: "buyback", keywords: ["buyback", "buy back", "tender"] },
+  { label: "gift received", field: "kind", value: "giftIn", keywords: ["gift received", "gift in", "gifted to me", "gift"] },
+  { label: "gift given", field: "kind", value: "giftOut", keywords: ["gift given", "gift out", "gifted", "gift"] },
   { label: "corporate action", field: "kind", value: "corporateAction", keywords: ["corporate action", "corporate", "ca"] },
   { label: "corporate action — voucher pending", field: "kind", value: "caPending", keywords: ["ca pending", "corporate action pending", "blocked"] },
   // Source.
@@ -79,6 +82,8 @@ const SMART_TERMS: SmartTerm[] = [
   { label: "report", field: "source", value: "report", keywords: ["report", "transaction report"] },
   { label: "IPO / FPO / OFS allotments", field: "source", value: "ipo", keywords: ["ipo allotments", "ipo", "fpo", "ofs"] },
   { label: "corporate actions screen", field: "source", value: "corporateAction", keywords: ["corporate actions screen", "fetched", "api"] },
+  { label: "off-market trades", field: "source", value: "offMarket", keywords: ["off-market", "off market", "offmarket"] },
+  { label: "gifts", field: "source", value: "gift", keywords: ["gifts", "gift"] },
   // Periods (Indian financial year = 1 Apr – 31 Mar).
   { label: "this financial year", field: "period", value: "thisFY", keywords: ["this financial year", "this fy", "current fy", "cfy", "this year"] },
   { label: "previous financial year", field: "period", value: "prevFY", keywords: ["previous financial year", "prev fy", "last fy", "last financial year", "lfy", "last year"] },
@@ -243,7 +248,11 @@ function groupHasKind(g: TradeGroupRow, kind: string): boolean {
     case "buy":
       return g.trades.some((t) => t.action === "buy");
     case "sell":
-      return g.trades.some((t) => t.action === "sell");
+      return g.trades.some((t) => t.action === "sell" && !isGift(t));
+    case "giftIn":
+      return g.trades.some((t) => t.action === "corporateAction" && isGift(t));
+    case "giftOut":
+      return g.trades.some((t) => t.action === "sell" && isGift(t));
     case "bonus":
       return g.trades.some(isBonus);
     case "demerger":

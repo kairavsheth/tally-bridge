@@ -10,6 +10,7 @@ pub mod corporate_actions;
 pub mod daybook;
 pub mod intercompany;
 pub mod ipo;
+pub mod offmarket;
 pub mod learn;
 mod migrations;
 pub mod store;

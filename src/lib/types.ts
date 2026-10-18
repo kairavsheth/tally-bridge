@@ -1682,3 +1682,86 @@ export interface SeedInfo {
   uses: number;
   updatedAt: string;
 }
+
+// --- Off-market trades & gifts (Corporate Actions → Off-market & gifts) ------
+
+export interface OffMarketLineInput {
+  stockItemGuid: string;
+  action: "buy" | "sell";
+  qty: number;
+  /** 1e-4 rupees. */
+  rate: number;
+}
+
+export interface OffMarketChargeInput {
+  /** A charge kind (brokerage / stampDuty / demat / …). */
+  kind: string;
+  name: string;
+  /** Paise, positive = a cost. */
+  amount: number;
+  ledgerGuid: string;
+}
+
+export interface CreateOffMarketArgs {
+  company: string;
+  godownGuid: string;
+  tradeDate: string;
+  counterparty: string;
+  reference: string | null;
+  partyLedgerGuid: string;
+  narration: string | null;
+  lines: OffMarketLineInput[];
+  charges: OffMarketChargeInput[];
+}
+
+export interface GiftLotInput {
+  /** The donor's acquisition date (ISO). */
+  acquired: string;
+  /** "Pur" / "Bonus" … */
+  label: string;
+  qty: number;
+  /** Paise (0 for bonus shares). */
+  cost: number;
+}
+
+export interface CreateGiftArgs {
+  direction: "in" | "out";
+  company: string;
+  godownGuid: string;
+  giftDate: string;
+  stockItemGuid: string;
+  counterparty: string;
+  reference: string | null;
+  ledgerGuid: string;
+  narration: string | null;
+  /** Gift given: shares drawn FIFO. */
+  qty: number;
+  /** Gift received: the donor's lots. */
+  lots: GiftLotInput[];
+}
+
+export interface OffMarketRow {
+  groupId: number;
+  kind: "offMarket" | "giftIn" | "giftOut";
+  company: string;
+  date: string;
+  counterparty: string | null;
+  reference: string | null;
+  godown: string | null;
+  summary: string;
+  qty: number;
+  /** Paise; null for a gift given (its cost comes from the FIFO replay). */
+  amount: number | null;
+  charges: number;
+  ledgerGuid: string | null;
+  ledgerName: string | null;
+  tallyVoucherId: string | null;
+}
+
+export interface OffMarketSuggestions {
+  party: CaSuggestion[];
+  giftIn: CaSuggestion[];
+  giftOut: CaSuggestion[];
+  /** Charge kind → expense ledgers. */
+  charges: Record<string, CaSuggestion[]>;
+}
