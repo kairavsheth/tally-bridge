@@ -636,7 +636,7 @@ per line), and every inventory line carries a `BATCHALLOCATIONS.LIST`. A stable
 
 **Charges: deductibility + cost-of-acquisition.** A charge can be
 **deductible** from capital gains — a **per-kind default** (built-in: all but
-STT; overridable in Classify Trades → *Deductible charges · all companies*,
+STT; overridable in Settings → Trade defaults → *Deductible charges · all companies*,
 setting `trades.deductibleDefaults`, applied to every unpushed charge of the
 kind) and a **per-charge toggle** in the Expense ledgers list (sets
 `trade_charges.deductible_by_user`, so later default changes
@@ -880,7 +880,7 @@ persistence in `db/corporate_actions.rs`.
   create_groups`): one trade group per ready holding (company · stock item ·
   godown), dated the ex-date, under a per-run `trade_imports` row
   (`corporate-action:{id}:{n}`), shares/ETF/STCG/LTCG/dividend ledgers from the
-  company's **routine ledgers** (a missing one is listed as a needed input and
+  company's **default ledgers** (a missing one is listed as a needed input and
   blocks creation; setting a routine ledger later writes it into the company's
   unpushed CA groups too): bonus → `BONUS` line + capital ledger; split →
   `SPLIT` + `split_ratio_*`; demerger → `DEMERGER` line on the new item +
@@ -999,13 +999,16 @@ wired** to it (planned once it proves itself).
   master GUID is `{company GUID}-{master id}`**, so a GUID never matches across
   companies — an example from another company transfers **by name** at a 0.6
   discount (`name_transfer`).
-- **Routine ledgers** (`trades::classify::ROUTINE_FIELDS`, setting
+- **Default ledgers** (UI name; internally still "routine" —
+  `trades::classify::ROUTINE_FIELDS`, setting
   `trades.routineLedgers` = `{company: {field: {id, name}}}`): Shares, ETF,
   STCG, LTCG, the **ledger to capitalise deductible expenses** and the
   **dividend income ledger** (buybacks) are set once
-  per company (Classify Trades → collapsed *Routine ledgers* panel, or ★ on a
-  row) via `set_trade_routine_ledger`, which re-applies to the company's
-  unpushed groups. A routine slot takes the standard at classification time
+  per company (**Settings → Trade defaults**, `features/trades/
+  TradeDefaultsSection.tsx`, or ★ on a Classify Trades row) via
+  `set_trade_routine_ledger`, which re-applies to the company's
+  unpushed groups. Classify Trades shows only the defaults the selected group
+  used, read-only, in a collapsed *Used defaults* panel (slot badge "default"). A routine slot takes the standard at classification time
   (state `routine`, never queued, no learning) unless the user already reviewed
   that slot; clearing a routine returns the field to normal classification.
 - **Capitalise-deductible ledger**: on a **sell** group the `capital_ledger_*`

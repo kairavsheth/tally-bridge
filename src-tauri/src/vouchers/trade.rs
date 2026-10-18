@@ -1235,7 +1235,7 @@ fn build_buyback(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Vec<Entry>> {
     let received = non_blank(group.broker_ledger_name.as_deref())
         .ok_or_else(|| Error::InvalidInput("assign the ledger the buyback proceeds were received in before pushing".into()))?;
     let dividend = non_blank(group.dividend_ledger_name.as_deref()).ok_or_else(|| {
-        Error::InvalidInput("set the dividend income ledger (Classify Trades → Routine ledgers) before pushing".into())
+        Error::InvalidInput("set the dividend income ledger (Settings → Trade defaults) before pushing".into())
     })?;
     non_blank(group.godown.as_deref())
         .ok_or_else(|| Error::InvalidInput("assign the godown before pushing".into()))?;

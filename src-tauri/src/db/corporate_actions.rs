@@ -741,7 +741,7 @@ pub fn routine_missing(conn: &Connection, kind: &str, isin: Option<&str>, compan
     Ok(need
         .into_iter()
         .filter(|(f, _)| !has(f))
-        .map(|(_, l)| format!("the company's routine {l} ledger (Classify Trades → Routine ledgers)"))
+        .map(|(_, l)| format!("the company's default {l} ledger (Settings → Trade defaults)"))
         .collect())
 }
 

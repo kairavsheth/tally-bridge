@@ -1173,7 +1173,7 @@ export interface DeductibleDefault {
   customised: boolean;
 }
 
-/** A company's standard ledger for a routine field, applied without review. */
+/** A company's default ledger for a field, applied without review. */
 export interface RoutineLedger {
   field: string;
   label: string;

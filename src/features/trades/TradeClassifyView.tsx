@@ -9,9 +9,10 @@
 // Review is per row: ✓ / Enter accepts the focused slot only (Shift+Enter or
 // "Accept all" takes every remaining one), a chip click assigns that master,
 // ↺ / U removes a reviewed mark (reversing what it taught). Every decision
-// teaches the learner. Routine ledgers (Shares / ETF / STCG / LTCG / the
-// ledger to capitalise deductible expenses) are set once per company in the
-// collapsed "Routine ledgers" panel (or ★ on a row) and never queued again.
+// teaches the learner. Default ledgers (Shares / ETF / STCG / LTCG / the
+// ledger to capitalise deductible expenses / dividend) are set once per company
+// in Settings → Trade defaults (or ★ on a row) and never queued again; the
+// collapsed "Used defaults" panel lists the ones the selected group used.
 // Edit mode changes assignments only; Advanced edit — behind a critical
 // warning and an audited reason — changes the parsed values and lines.
 import type { ComponentChildren } from "preact";
@@ -35,20 +36,15 @@ import {
   restoreTradeGroup,
   saveTradeAdvancedEdit,
   setTradeChargeDeductible,
-  setTradeDeductibleDefault,
   setTradeNarration,
   setTradeRoutineLedger,
-  tradeDeductibleDefaults,
   tradeReviewItems,
-  tradeRoutineLedgers,
   unreviewTradeSlots,
 } from "../../lib/ipc";
 import { filterByRoles } from "../../lib/groupRoles";
 import type {
   AdvancedLine,
-  DeductibleDefault,
   ReviewSlot,
-  RoutineLedger,
   SlotDecision,
   TallyCompany,
   TallyLedger,
@@ -81,8 +77,8 @@ import { companyName } from "../../lib/companies";
 
 type Mode = "view" | "edit" | "advanced";
 
-/** Learner fields that can be set once per company (mirrors the backend's
- *  `ROUTINE_FIELDS`). */
+/** Learner fields that take a per-company default ledger (mirrors the
+ *  backend's `ROUTINE_FIELDS`). */
 const ROUTINE_FIELDS = new Set([
   "sharesLedger",
   "etfLedger",
@@ -289,7 +285,7 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
   const g = groups.find((x) => x.id === selected) ?? null;
   const item = selected != null ? review[selected] : undefined;
   const locked = !g || g.deleted || !!g.tallyVoucherId;
-  // Routine slots aren't reviewed row by row (edit mode still shows them).
+  // Default-ledger slots aren't reviewed row by row (edit mode still shows them).
   const rowSlots = item ? (mode === "view" ? item.slots.filter((s) => s.state !== "routine") : item.slots) : [];
   // Expense ledgers move to the end, in their own collapsed list.
   const mainSlots = rowSlots.filter((s) => !isExpense(s));
@@ -555,7 +551,7 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
     }
   };
 
-  /** ★: make a slot's value the company's routine ledger for that field. */
+  /** ★: make a slot's value the company's default ledger for that field. */
   const makeRoutine = async (s: ReviewSlot) => {
     if (!g?.company || !s.currentId) return;
     setBusy(true);
@@ -563,7 +559,7 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
     try {
       const n = await setTradeRoutineLedger(g.company, s.field, s.currentId, s.currentName);
       await reload(false);
-      setNotice(`${s.currentName} is now the routine ${s.label.toLowerCase()} for ${companyName(g.company)} (${n} group${n === 1 ? "" : "s"} updated).`);
+      setNotice(`${s.currentName} is now the default ${s.label.toLowerCase()} for ${companyName(g.company)} (${n} group${n === 1 ? "" : "s"} updated).`);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -1060,31 +1056,7 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
               {expenseSlots.map(renderSlot)}
             </ExpenseSection>
           )}
-          {mode === "view" && g.company && (
-            <RoutinePanel
-              company={g.company}
-              ledgers={masters[g.company]?.ledgers ?? []}
-              activeRoles={masters[g.company]?.ledgerRoles ?? []}
-              groupSlots={item.slots}
-              disabled={busy || locked}
-              onRefreshLedgers={() => g.company && loadMasters(g.company, true)}
-              onChanged={async (msg) => {
-                await reload(false);
-                setNotice(msg);
-              }}
-              onError={setError}
-            />
-          )}
-          {mode === "view" && (
-            <DeductiblePanel
-              disabled={busy}
-              onChanged={async (msg) => {
-                await reload(false);
-                setNotice(msg);
-              }}
-              onError={setError}
-            />
-          )}
+          {mode === "view" && <UsedDefaultsPanel slots={item.slots} />}
 
           <h3 class="review-h">Trades</h3>
           <table class="txn-table trade-subtable">
@@ -1394,168 +1366,27 @@ function NarrationField({
   );
 }
 
-/** Deductible-from-capital-gains defaults per charge kind — global (a tax
- *  rule, not a company choice), collapsed by default. A change applies to
- *  every unpushed charge of that kind not set by hand. */
-function DeductiblePanel({
-  disabled,
-  onChanged,
-  onError,
-}: {
-  disabled: boolean;
-  onChanged: (message: string) => Promise<void>;
-  onError: (e: string) => void;
-}) {
+/** The default ledgers this group used — read-only, collapsed by default and
+ *  only shown when there are any. They are set in Settings → Trade defaults. */
+function UsedDefaultsPanel({ slots }: { slots: ReviewSlot[] }) {
   const [open, setOpen] = useState(false);
-  const [rows, setRows] = useState<DeductibleDefault[] | null>(null);
-  const load = () => tradeDeductibleDefaults().then(setRows).catch((e) => onError(String(e)));
-  useEffect(() => {
-    if (open && !rows) load();
-  }, [open]);
-
-  const set = async (r: DeductibleDefault, deductible: boolean | null) => {
-    try {
-      const n = await setTradeDeductibleDefault(r.kind, deductible);
-      await load();
-      await onChanged(`${r.label}: ${n} unpushed charge${n === 1 ? "" : "s"} updated.`);
-    } catch (e) {
-      onError(String(e));
-    }
-  };
-
+  const used = slots.filter((s) => s.state === "routine");
+  if (!used.length) return null;
   return (
     <div class={`routine-panel${open ? " open" : ""}`}>
       <button type="button" class="routine-head" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
-        <span class="caret">{open ? "▾" : "▸"}</span> Deductible charges · all companies
+        <span class="caret">{open ? "▾" : "▸"}</span> Used defaults
+        <span class="hints"> · {used.length}</span>
       </button>
       {open && (
         <div class="routine-body">
-          <p class="hints">
-            Which charge kinds are deductible from capital gains by default. A charge you ticked by hand keeps your
-            choice.
-          </p>
-          <div class="deductible-grid">
-            {(rows ?? []).map((r) => (
-              <div class="deductible-item" key={r.kind}>
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={r.deductible}
-                    disabled={disabled}
-                    onChange={(e) => set(r, (e.target as HTMLInputElement).checked)}
-                  />{" "}
-                  {r.label}
-                </label>
-                {r.customised && (
-                  <button type="button" class="ghost" disabled={disabled} onClick={() => set(r, null)} title="Back to the built-in rule">
-                    reset
-                  </button>
-                )}
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-/** Routine ledgers of the group's company — collapsed by default. Set once,
- *  they apply to every unpushed group of the company without review. */
-function RoutinePanel({
-  company,
-  ledgers,
-  activeRoles,
-  groupSlots,
-  disabled,
-  onRefreshLedgers,
-  onChanged,
-  onError,
-}: {
-  company: string;
-  ledgers: TallyLedger[];
-  activeRoles: string[];
-  groupSlots: ReviewSlot[];
-  disabled: boolean;
-  onRefreshLedgers: () => void;
-  onChanged: (message: string) => Promise<void>;
-  onError: (e: string) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [rows, setRows] = useState<RoutineLedger[] | null>(null);
-
-  const load = () =>
-    tradeRoutineLedgers(company)
-      .then(setRows)
-      .catch((e) => onError(String(e)));
-  useEffect(() => {
-    setRows(null);
-    load();
-  }, [company]);
-
-  const set = async (r: RoutineLedger, id: string) => {
-    const name = ledgers.find((l) => l.guid === id)?.name ?? null;
-    try {
-      const n = await setTradeRoutineLedger(company, r.field, id || null, id ? name : null);
-      await load();
-      await onChanged(
-        id
-          ? `Routine ${r.label.toLowerCase()} for ${companyName(company)}: ${name} (${n} group${n === 1 ? "" : "s"} updated).`
-          : `Routine ${r.label.toLowerCase()} cleared — those slots are classified normally again.`
-      );
-    } catch (e) {
-      onError(String(e));
-    }
-  };
-
-  const setCount = rows?.filter((r) => r.ledgerId).length ?? 0;
-  const here = groupSlots.filter((s) => s.state === "routine");
-  const optionsOf = (r: RoutineLedger): ComboOption[] =>
-    filterByRoles(ledgers, r.roles ?? [], activeRoles).map((l) => ({ value: l.guid, label: l.name }));
-
-  return (
-    <div class={`routine-panel${open ? " open" : ""}`}>
-      <button type="button" class="routine-head" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
-        <span class="caret">{open ? "▾" : "▸"}</span> Routine ledgers · {companyName(company)}
-        <span class="hints">
-          {" "}
-          {setCount} of {rows?.length ?? 5} set{here.length ? ` · ${here.length} applied to this group` : ""}
-        </span>
-      </button>
-      {open && (
-        <div class="routine-body">
-          <p class="hints">
-            Set once per company — every unpushed group uses these without review. A group whose slot you
-            already reviewed keeps your choice.
-          </p>
-          {(rows ?? []).map((r) => {
-            const options = optionsOf(r);
-            return (
-            <div class="slot-row" key={r.field}>
-              <div class="slot-label">{r.label}</div>
-              <div class="slot-value">
-                <Combobox
-                  options={
-                    r.ledgerId && !options.some((o) => o.value === r.ledgerId)
-                      ? [{ value: r.ledgerId, label: r.ledgerName ?? r.ledgerId, hint: "not in Tally" }, ...options]
-                      : options
-                  }
-                  value={r.ledgerId ?? ""}
-                  onChange={(v) => set(r, v)}
-                  onRefresh={onRefreshLedgers}
-                  placeholder="Not set — classified per group"
-                  disabled={disabled}
-                  emptyText="No ledgers cached — Ctrl+R to refresh"
-                />
-                {r.ledgerId && (
-                  <button type="button" class="ghost" disabled={disabled} onClick={() => set(r, "")} title="Stop using a routine ledger">
-                    Clear
-                  </button>
-                )}
-              </div>
+          {used.map((s) => (
+            <div class="slot-row" key={s.slot}>
+              <div class="slot-label">{s.label}</div>
+              <div class="slot-value">{s.currentName ?? "—"}</div>
             </div>
-            );
-          })}
+          ))}
+          <p class="hints">Change these in Settings → Trade defaults.</p>
         </div>
       )}
     </div>

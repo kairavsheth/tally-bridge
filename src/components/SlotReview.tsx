@@ -33,7 +33,7 @@ export function StateBadge({ slot }: { slot: ReviewSlot }) {
     case "reviewed":
       return <span class="badge badge-ok">✓ reviewed</span>;
     case "routine":
-      return <span class="badge badge-routine">routine</span>;
+      return <span class="badge badge-routine">default</span>;
     default:
       return empty && slot.required ? <span class="badge badge-pick">missing</span> : null;
   }
@@ -75,7 +75,7 @@ export function SlotRow({
   onPick: (choice: { id: string; name: string }) => void;
   onAccept?: () => void;
   onUnreview?: () => void;
-  /** Offered on routine-eligible fields: make this value the company standard. */
+  /** Offered on default-ledger fields: make this value the company default. */
   onMakeRoutine?: () => void;
   /** The roving tab stop of its list: the row DOM focus returns to. The
    *  highlight itself follows real focus (CSS :focus-within), so it vanishes
@@ -149,8 +149,8 @@ export function SlotRow({
             class="icon-btn"
             disabled={disabled}
             onClick={onMakeRoutine}
-            title="Use this ledger for every group of this company (routine — no more review)"
-            aria-label={`Make ${slot.currentName} the routine ${slot.label}`}
+            title="Use this ledger for every group of this company (default — no more review)"
+            aria-label={`Make ${slot.currentName} the default ${slot.label}`}
           >
             <Icon name="star" />
           </button>

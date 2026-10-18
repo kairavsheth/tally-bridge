@@ -225,7 +225,7 @@ fn decide(
                 state: "routine".into(),
                 confidence: 1.0,
                 suggestions: Vec::new(),
-                reason: Some("routine ledger for this company".into()),
+                reason: Some("default ledger for this company".into()),
                 updated_at: None,
             },
         );
@@ -630,7 +630,7 @@ fn apply_routine(
     ledger_name: Option<String>,
 ) -> Result<usize> {
     if !is_routine_field(field) {
-        return Err(Error::InvalidInput(format!("{field:?} is not a routine ledger field")));
+        return Err(Error::InvalidInput(format!("{field:?} is not a default ledger field")));
     }
     if company.trim().is_empty() {
         return Err(Error::InvalidInput("choose a company".into()));

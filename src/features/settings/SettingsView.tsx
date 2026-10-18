@@ -1,6 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { CaSettingsSection } from "../corporateActions/CaSettingsSection";
 import { GroupRolesSection } from "./GroupRolesSection";
+import { TradeDefaultsSection } from "../trades/TradeDefaultsSection";
 import { Combobox, type ComboOption } from "../../components/Combobox";
 import {
   authStatus,
@@ -180,6 +181,7 @@ export function SettingsView() {
       <TradeConverterSection />
 
       <TradeAiFixSection />
+      <TradeDefaultsSection />
       <CaSettingsSection />
     </section>
   );

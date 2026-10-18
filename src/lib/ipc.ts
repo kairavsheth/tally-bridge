@@ -658,12 +658,12 @@ export function unreviewTradeSlots(groupId: number, slots: string[]): Promise<Tr
   return invoke("unreview_trade_slots", { groupId, slots });
 }
 
-/** A company's routine ledgers (Shares / ETF / STCG / LTCG / capitalisation). */
+/** A company's default ledgers (Shares / ETF / STCG / LTCG / capitalisation / dividend). */
 export function tradeRoutineLedgers(company: string): Promise<RoutineLedger[]> {
   return invoke("trade_routine_ledgers", { company });
 }
 
-/** Set or clear (`ledgerId` null) a routine ledger; applies to the company's
+/** Set or clear (`ledgerId` null) a default ledger; applies to the company's
  *  unpushed groups. Returns the number of groups re-evaluated. */
 export function setTradeRoutineLedger(
   company: string,
