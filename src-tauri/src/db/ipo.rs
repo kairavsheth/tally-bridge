@@ -403,9 +403,9 @@ mod tests {
         seed(&conn);
         let today: NaiveDate = "2026-10-17".parse().unwrap();
         let items = vec![("si-rel".to_string(), "Reliance Inds".to_string())];
-        // No routine Shares ledger yet.
+        // No default Shares ledger yet.
         let err = create(&mut conn, &sec(), &[row(50)], &items, today).unwrap_err().to_string();
-        assert!(err.contains("routine Shares"), "{err}");
+        assert!(err.contains("default Shares"), "{err}");
         set_setting(&conn, crate::trades::classify::ROUTINE_SETTING_KEY, r#"{"A":{"sharesLedger":{"id":"g-sh","name":"Shares"}}}"#)
             .unwrap();
         assert!(create(&mut conn, &sec(), &[row(0)], &items, today).is_err());
