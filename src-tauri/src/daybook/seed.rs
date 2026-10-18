@@ -48,6 +48,9 @@ pub struct SeedRecord {
     pub particulars: String,
     #[serde(default)]
     pub narration: String,
+    /// Who used the card (card statements' primary / add-on holder column).
+    #[serde(default)]
+    pub card_holder: Option<String>,
     pub decision: SeedDecision,
 }
 
@@ -127,6 +130,7 @@ pub fn examples(r: &SeedRecord, known: &Known) -> Result<Vec<SeedExample>, Strin
         amount: r.amount,
         date: r.date,
         parsed: narration::parse(&r.particulars),
+        card_holder: r.card_holder.clone(),
         ..Default::default()
     };
     let kind = r.decision.kind.as_str();
@@ -204,6 +208,10 @@ mod tests {
         let ex = examples(&rec(serde_json::json!({"type": "normal", "counterLedger": "rent-a"})), &k).unwrap();
         let fields: Vec<&str> = ex.iter().map(|e| e.field).collect();
         assert_eq!(fields, vec!["type", "counterLedger", "narration"]);
+        // The card holder, when given, is a feature like on a live entry.
+        let mut held = rec(serde_json::json!({"type": "normal", "counterLedger": "rent-a"}));
+        held.card_holder = Some("Anjali Navin Desai".into());
+        assert_ne!(examples(&held, &k).unwrap()[0].features, ex[0].features);
         assert_eq!(ex[1].label.name, "Rent");
         assert!(ex[2].label.name.contains("counterparty"), "{}", ex[2].label.name);
 

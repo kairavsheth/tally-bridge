@@ -90,6 +90,55 @@ Set `particularsSource` to `"bankAllocation"` or `"narration"` accordingly.
 Also put the voucher **narration** in `narration` verbatim (it becomes a
 narration-template example). If it is empty, use `""`.
 
+Bank allocations are often just Tally's defaults (favouring = the ledger
+name) and carry no bank text. **When the user supplies old bank / card
+statements, prefer them** — see the next section.
+
+## With old statements (preferred)
+
+The classifier's features come from the **statement's** particulars, so
+records built from real statement rows teach far better than voucher text.
+
+- Map each statement file to its bank ledger by account / card number
+  (`<BANKDETAILS>`). One record = one **statement row**; `particulars` = the
+  row's narration / description, `particularsSource: "statement"`,
+  `reference` = its Chq./Ref. no, and on card statements `cardHolder` = the
+  primary / add-on customer name (the app uses it as a feature, as on a live
+  entry). `date` / `amount` / `direction` are the row's.
+- **Match** a row to a voucher line on that ledger: same amount and
+  direction, nearest date within ±5 days. Several same-day same-amount rows
+  are paired only when their candidate vouchers have the same counter side —
+  else skipped ("ambiguous"), unless each row's own recurring identifier (VPA,
+  payee, standing-instruction / account number, ≥ 2 unanimous earlier
+  records) picks exactly one candidate.
+- **Gross-up vouchers** (commission / dividend + TDS, salary + EPF + HRA,
+  redemption + gain, pay − loan recovery): the counter ledger is the
+  dominant opposite-side line (≥ 65 % of that side, unique). Equal splits
+  (one payment across five funds) are skipped.
+- **Net-effect vouchers** (several rows booked as one, e.g. fuel + surcharge
+  waiver, three same-merchant card swipes): accept only a **unique** set of
+  2–5 rows within ±3 days of the voucher that sums exactly to it, all of one
+  merchant (a surcharge-waiver row may attach), with no exactly cancelling
+  dr / cr pair (a bounce or returned transfer carries no booking). Every row
+  of the set gets the voucher's decision.
+- **Transfers whose other side is not in Tally**: a fund transfer is still
+  recorded (both sides) when the other company's **statement** has the
+  opposite row (same amount, opposite direction, ±4 days, unique), or — for
+  a period without that statement — when the row's narration names the other
+  company's account (masked / full number).
+- **Add-on card rows booked in the holder's own company** (holder's add-on
+  ledger against an expense, nothing on the card's company side): a
+  `crossPosting` to the holder's company — pair = the card company's ledger
+  linked to the holder's add-on ledger, head = the holder's expense.
+- **Patterns over one-offs**: group the records by account, direction,
+  counterparty identity (VPA, else payee words + any account / card number
+  the narration names) and card holder. In a group of ≥ 5 whose dominant
+  decision has ≥ 80 %, drop the minority (one-offs / likely mistakes) and
+  count them as `patternOutlier`. Smaller or genuinely split groups keep
+  every record, so the classifier abstains there instead of guessing.
+- Rows with no booking at all (refund pairs, EMI / GST lines never entered)
+  are skipped: there is nothing to learn from them.
+
 ## Output format (version 1)
 
 ```json
@@ -115,6 +164,7 @@ narration-template example). If it is empty, use `""`.
       "particulars": "NEFT MEHTA PROPERTIES N123456789",
       "particularsSource": "bankAllocation",
       "reference": "N123456789",
+      "cardHolder": null,
       "voucherType": "Payment",
       "narration": "Rent May 2025 - Mehta",
       "decision": {
