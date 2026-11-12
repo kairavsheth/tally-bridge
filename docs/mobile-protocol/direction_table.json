@@ -21,6 +21,7 @@
     "cheque": "dr",
     "bill_pay": "dr",
     "ecs": "dr",
+    "cash": "dr",
     "balance": "notTransaction",
     "default": "dr"
   },

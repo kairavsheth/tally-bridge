@@ -524,7 +524,7 @@ and `flags["income"]` by `direction_table.json`, which also carries test cases.
 
 1. A **listed** `transactionType` maps through the table: `credit` -> `cr`,
    `balance` -> not a transaction (never pushed), others (including
-   `credit_atm`, a cash withdrawal on a credit card, and `default`) -> `dr`.
+   `credit_atm`, a cash withdrawal on a credit card, `cash` (a "cash transaction" debit, set only by a transaction_type_rule), and `default`) -> `dr`.
    `flags["income"] == true` overrides a transaction to `cr`. Result
    `directionSource: "table"`.
 2. A **null or unlisted** `transactionType` (and no income flag) is never
