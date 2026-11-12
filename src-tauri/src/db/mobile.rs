@@ -307,6 +307,30 @@ pub fn touch_device(
     Ok(())
 }
 
+/// Apply the optional `deviceName` / `smsBodySync` of a hello (informational
+/// fields the phone may change at any time).
+pub fn update_device_hello(
+    conn: &Connection,
+    id: &str,
+    name: Option<&str>,
+    sms_body_sync: Option<bool>,
+) -> Result<()> {
+    if let Some(n) = name.map(str::trim).filter(|n| !n.is_empty() && n.chars().count() <= 80) {
+        conn.execute("UPDATE devices SET name = ?2 WHERE id = ?1", params![id, n])?;
+    }
+    if let Some(b) = sms_body_sync {
+        conn.execute("UPDATE devices SET sms_sync_enabled = ?2 WHERE id = ?1", params![id, b as i64])?;
+    }
+    Ok(())
+}
+
+/// A Tally company's current display name (`None` if the cache lacks it).
+pub fn company_name(conn: &Connection, guid: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT name FROM tally_companies WHERE guid = ?1", [guid], |r| r.get(0))
+        .optional()?)
+}
+
 // --- categories -------------------------------------------------------------------------
 
 /// Reuse a case-insensitive match or create the category; returns its id.
