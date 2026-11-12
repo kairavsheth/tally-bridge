@@ -115,6 +115,8 @@ pub enum MatchReason {
     AccountUnbound,
     Voided,
     Rejected,
+    /// The desktop user dismissed the row from the work list.
+    Dismissed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

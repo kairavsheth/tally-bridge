@@ -2467,3 +2467,29 @@ pub struct MobileUnboundAccount {
     /// Transactions waiting for the binding.
     pub txn_count: i64,
 }
+
+/// A phone transaction the desktop user has to resolve: a tied match or an
+/// unmatched / foreign-currency row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileMatchItem {
+    pub uuid: String,
+    pub device_name: String,
+    pub person: String,
+    pub company: String,
+    pub entry_date: String,
+    /// Absolute paise.
+    pub amount: i64,
+    pub deposit: bool,
+    pub counterparty: Option<String>,
+    pub reference: Option<String>,
+    pub currency: String,
+    pub account_tail: Option<String>,
+    pub ledger_name: Option<String>,
+    /// `ambiguous` | `unmatched`.
+    pub status: String,
+    /// `tie` | `noCandidate` | `foreignCurrency`.
+    pub reason: Option<String>,
+    /// The tied entries (ambiguous rows only).
+    pub candidates: Vec<EntryRef>,
+}

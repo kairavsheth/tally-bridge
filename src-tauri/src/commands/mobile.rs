@@ -8,11 +8,11 @@ use chrono::Utc;
 use tauri::{AppHandle, State};
 
 use crate::commands::auth::data_dir;
-use crate::db::{cache, mobile as store};
+use crate::db::{cache, mobile as store, mobile_match, store as entries};
 use crate::error::{Error, Result};
 use crate::mobile::pairing;
 use crate::models::{
-    LinkGroupKind, MobileDevice, MobilePairStart, MobilePairStatus, MobileSyncStatus, MobileUnboundAccount,
+    EntryRef, LinkGroupKind, MobileDevice, MobileMatchItem, MobilePairStart, MobilePairStatus, MobileSyncStatus, MobileUnboundAccount,
 };
 use crate::state::AppState;
 use crate::sync::{self, identity, protocol::{AccountKind, BindingSource}};
@@ -213,4 +213,65 @@ pub async fn mobile_bind_account(
         Utc::now().timestamp_millis(),
     )?;
     Ok(())
+}
+
+fn entry_refs(conn: &rusqlite::Connection, ids: &[i64]) -> Result<Vec<EntryRef>> {
+    let mut out = Vec::new();
+    for id in ids {
+        if let Some(r) = entries::entry_ref(conn, *id)? {
+            out.push(r);
+        }
+    }
+    Ok(out)
+}
+
+/// Tied matches and unmatched / foreign-currency transactions to resolve.
+#[tauri::command]
+pub async fn mobile_match_work_list(state: State<'_, AppState>) -> Result<Vec<MobileMatchItem>> {
+    let guard = state.db.lock().unwrap();
+    let conn = guard.as_ref().ok_or_else(locked)?;
+    mobile_match::work_list(conn)?
+        .into_iter()
+        .map(|w| {
+            Ok(MobileMatchItem {
+                candidates: entry_refs(conn, &w.candidate_ids)?,
+                uuid: w.uuid,
+                device_name: w.device_name,
+                person: w.person,
+                company: w.company,
+                entry_date: w.entry_date,
+                amount: w.amount,
+                deposit: w.deposit,
+                counterparty: w.counterparty,
+                reference: w.reference,
+                currency: w.currency,
+                account_tail: w.account_tail,
+                ledger_name: w.ledger_name,
+                status: w.status,
+                reason: w.reason,
+            })
+        })
+        .collect()
+}
+
+/// Free entries a transaction can be linked to by hand (its ledger, +-7 days).
+#[tauri::command]
+pub async fn mobile_txn_candidates(state: State<'_, AppState>, uuid: String) -> Result<Vec<EntryRef>> {
+    let guard = state.db.lock().unwrap();
+    let conn = guard.as_ref().ok_or_else(locked)?;
+    entry_refs(conn, &mobile_match::free_candidate_ids(conn, &uuid)?)
+}
+
+#[tauri::command]
+pub async fn mobile_link_manual(state: State<'_, AppState>, uuid: String, entry_id: i64) -> Result<()> {
+    let guard = state.db.lock().unwrap();
+    let conn = guard.as_ref().ok_or_else(locked)?;
+    mobile_match::link_manual(conn, &uuid, entry_id, Utc::now().timestamp_millis())
+}
+
+#[tauri::command]
+pub async fn mobile_dismiss_txn(state: State<'_, AppState>, uuid: String, comment: String) -> Result<()> {
+    let guard = state.db.lock().unwrap();
+    let conn = guard.as_ref().ok_or_else(locked)?;
+    mobile_match::dismiss(conn, &uuid, &comment, Utc::now().timestamp_millis())
 }

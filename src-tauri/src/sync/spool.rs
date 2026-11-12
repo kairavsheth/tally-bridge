@@ -271,8 +271,8 @@ pub struct DrainReport {
 /// the next unlock. Unreadable records (wrong key, corruption) are never
 /// silently destroyed: the file is renamed to `sync_spool.unreadable-<ms>.bin`.
 ///
-/// TODO(phase 4): trigger matching of the newly applied rows here (the same
-/// entry point the unlocked `/v1/txns` path will call after `apply_txn_page`).
+/// Matching of the replayed rows runs inside `apply_spooled_page`, like the
+/// unlocked `/v1/txns` path.
 pub fn drain_spool(conn: &Connection, path: &Path, secret: &[u8; 32]) -> Result<DrainReport> {
     let spool = Spool::new(path.to_path_buf(), DEFAULT_CAP);
     let read = spool.read_all()?;

@@ -6,9 +6,9 @@
 //! (`next_seq`); every function that stamps a row bumps it inside the same
 //! transaction as that row's write. Time arguments are epoch milliseconds.
 //!
-//! Matching itself (phase 4) is not here: an accepted txn gets status
-//! `unbound` / `pending` (or `ignored` / `unmatched` for the cases decided by
-//! the facts alone) and the matcher takes over from there.
+//! An accepted txn gets status `unbound` / `pending` (or `ignored` /
+//! `unmatched` for the cases decided by the facts alone); `db::mobile_match`
+//! takes over from there (run at the end of every page).
 
 // Consumed by the sync daemon (phase 3b) and the Devices commands (3c).
 #![allow(dead_code)]
@@ -361,7 +361,7 @@ fn category_exists(conn: &Connection, id: i64) -> Result<bool> {
 
 // --- account bindings -----------------------------------------------------------------------
 
-fn binding_of(
+pub(crate) fn binding_of(
     conn: &Connection,
     company: &str,
     institution: &str,
@@ -379,9 +379,10 @@ fn binding_of(
 }
 
 /// Create or replace a binding (also approving a stored proposal), stamp its
-/// seq, and move the account's `unbound` transactions to `pending`.
+/// seq, and move the account's `unbound` transactions to `pending`. Does not
+/// match them (see [`bind_account`]).
 #[allow(clippy::too_many_arguments)]
-pub fn bind_account(
+pub(crate) fn bind_account_only(
     conn: &Connection,
     company: &str,
     institution: &str,
@@ -406,7 +407,7 @@ pub fn bind_account(
         params![company, institution, tail, kind_s],
         |r| r.get(0),
     )?;
-    // Rows waiting for this binding. Matching them is phase 4's job.
+    // Rows waiting for this binding.
     let waiting: Vec<String> = conn
         .prepare(
             "SELECT uuid FROM mobile_txns WHERE company=?1 AND institution=?2 AND account_tail=?3
@@ -422,6 +423,28 @@ pub fn bind_account(
             params![uuid, ledger_guid, s, now],
         )?;
     }
+    Ok(id)
+}
+
+/// [`bind_account_only`], then match the account's rows against the imported
+/// statements. A matching failure never fails the binding.
+#[allow(clippy::too_many_arguments)]
+pub fn bind_account(
+    conn: &Connection,
+    company: &str,
+    institution: &str,
+    tail: &str,
+    kind: AccountKind,
+    ledger_guid: &str,
+    source: BindingSource,
+    now: i64,
+) -> Result<i64> {
+    let id = bind_account_only(conn, company, institution, tail, kind, ledger_guid, source, now)?;
+    let kind_s = enum_str(&kind);
+    super::mobile_match::run_matching_logged(
+        conn,
+        &super::mobile_match::Scope::Account { company, institution, kind: &kind_s, tail },
+    );
     Ok(id)
 }
 
@@ -666,7 +689,10 @@ fn process_txn(
 
     let reject = |reason: AckReason, message: String| -> Result<Ack> {
         if record_rejections && reason != AckReason::UuidConflict && reason != AckReason::DeviceMismatch {
-            // TODO(phase 4): a link held by the previous rev is dropped here; release it properly.
+            // The previous rev's link (if any) is dropped with the row: take back what it wrote.
+            if let Some(e) = existing.as_ref() {
+                super::mobile_match::strip_for_rewrite(conn, &t.uuid, e.matched_entry_id)?;
+            }
             write_row(conn, device, t, &t.input, None, "rejected", Some("rejected"), None, now)?;
         }
         Ok(ack(t, t.rev, AckStatus::Rejected, Some(reason), Some(message), None))
@@ -708,17 +734,27 @@ fn process_txn(
             // Keep the desktop's match state unless something it depends on changed.
             let keep = existing.as_ref().filter(|e| {
                 !matcher_facts_changed
-                    && matches!(e.status.as_str(), "matched" | "ambiguous" | "duplicate" | "unmatched")
+                    && (matches!(e.status.as_str(), "matched" | "ambiguous" | "duplicate" | "unmatched")
+                        || (e.status == "ignored" && e.status_reason.as_deref() == Some("dismissed")))
                     && fresh != "ignored"
             });
-            // TODO(phase 4): when a link is released here (matcher facts changed, or the
-            // row became ignored/deleted), strip mobile-written enrichment from the entry
-            // and re-run matching.
+            // A link that is not kept (matcher facts changed, or the row became
+            // ignored/deleted) is released: what the previous rev wrote leaves the
+            // entry. Matching re-runs for the row after the page (`apply_page`).
+            if keep.is_none() {
+                if let Some(e) = existing.as_ref() {
+                    super::mobile_match::strip_for_rewrite(conn, &t.uuid, e.matched_entry_id)?;
+                }
+            }
             let (status, reason) = match keep {
                 Some(e) => (e.status.clone(), e.status_reason.clone()),
                 None => (fresh.to_string(), fresh_reason.map(str::to_string)),
             };
             write_row(conn, device, t, &input, ledger.as_deref(), &status, reason.as_deref(), keep, now)?;
+            // Newer input on a linked row: (re)write or remove the enrichment.
+            if keep.is_some_and(|e| e.matched_entry_id.is_some()) {
+                super::mobile_match::sync_enrichment(conn, &t.uuid, now)?;
+            }
             Ok(ack(t, t.rev, AckStatus::Accepted, None, None, cat_ack))
         }
     }
@@ -767,6 +803,14 @@ fn apply_page(
     for i in processing_order(txns) {
         acks[i] = Some(process_txn(&tx, device, &txns[i], record_rejections, now)?);
     }
+    // Match the rows this page touched (never fails the page).
+    let accepted: Vec<String> = acks
+        .iter()
+        .flatten()
+        .filter(|a| a.status == AckStatus::Accepted)
+        .map(|a| a.uuid.clone())
+        .collect();
+    super::mobile_match::run_matching_logged(&tx, &super::mobile_match::Scope::Uuids(&accepted));
     let seq = current_seq(&tx)?;
     tx.commit()?;
     Ok(PageResult { acks: acks.into_iter().flatten().collect(), account_acks, seq })
@@ -1417,7 +1461,8 @@ mod tests {
         let e = ch.changes[0].entry_ref.as_ref().unwrap();
         assert_eq!((e.entry_id, e.amount_paise, e.direction), (1, 54900, Direction::Dr));
         assert_eq!(e.ledger_name, "HDFC CC 4321");
-        assert_eq!(ch.changes[0].applied_rev, Some(1));
+        // The input-only rev is confirmed, so its enrichment is written (phase 4b).
+        assert_eq!(ch.changes[0].applied_rev, Some(2));
         // Non-matcher fact change keeps it too.
         let mut t3 = txn_n(&u, 3);
         t3.facts.counterparty_raw = Some("Other".into());

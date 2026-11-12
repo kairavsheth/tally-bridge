@@ -496,7 +496,7 @@ async fn txns(ctx: &Arc<Ctx>, peer: &Peer, body: Bytes) -> Resp {
                 Err(b) => return b.resp(),
             };
             match mobile::apply_txn_page(conn, dev, &req.txns, req.accounts.as_deref().unwrap_or(&[]), now_ms()) {
-                // TODO(phase 4): run the matcher over the rows this page touched.
+                // Matching of the touched rows ran inside `apply_txn_page`.
                 Ok(page) => json(
                     StatusCode::OK,
                     &TxnsResponse {

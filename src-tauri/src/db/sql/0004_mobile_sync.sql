@@ -60,6 +60,7 @@ CREATE TABLE mobile_txns (
     duplicate_of TEXT,
     deleted INTEGER NOT NULL DEFAULT 0,
     deleted_comment TEXT,
+    dismissed_comment TEXT,              -- the desktop user's reason for dismissing an unmatched row
     seq INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL

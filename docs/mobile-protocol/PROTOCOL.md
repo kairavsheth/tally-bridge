@@ -335,7 +335,7 @@ Change:
 | uuid | string | yes | |
 | seq | integer | yes | Sequence at which this state was stamped. |
 | matchStatus | string | yes | `unbound`, `pending`, `ambiguous`, `matched`, `unmatched`, `duplicate`, `ignored`. |
-| matchReason | string | nullable | Why not matched. One of `awaitingStatement`, `noCandidate`, `tie`, `foreignCurrency`, `noBankSide`, `accountUnbound`, `voided`, `rejected` (a spooled row refused on replay, e.g. unknown category; no per-row ack exists in that path, so the phone shows it under Needs attention and must change the row, bumping `rev`, to resend); null when matched. Free to extend, phone shows unknown values generically. |
+| matchReason | string | nullable | Why not matched. One of `awaitingStatement`, `noCandidate`, `tie`, `foreignCurrency`, `noBankSide`, `accountUnbound`, `voided`, `dismissed` (the desktop user dismissed it), `rejected` (a spooled row refused on replay, e.g. unknown category; no per-row ack exists in that path, so the phone shows it under Needs attention and must change the row, bumping `rev`, to resend); null when matched. Free to extend, phone shows unknown values generically. |
 | entryRef | object | nullable | Present when `matchStatus` is `matched`: `{ entryId: int, date: "YYYY-MM-DD", amountPaise: int, direction: "cr"/"dr", accountTail: string/null, ledgerName: string }`. `entryId` is opaque. No balances and no other companies' data ever. |
 | locked | boolean | yes | True when the matched entry has a Tally voucher; the phone shows the row read-only. |
 | receivedRev | integer | yes | Highest `rev` of this uuid the desktop has processed into `mobile_txns` (spool replayed). The phone advances `synced_rev` to this. |
