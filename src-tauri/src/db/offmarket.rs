@@ -17,9 +17,9 @@
 //!   (`trades::gift_batch_name`), so the donor's acquisition date (and so the
 //!   holding period) carries over.
 //!
-//! The ledgers are the user's choice on the form; the routine Shares / ETF
+//! The ledgers are the user's choice on the form; the default Shares / ETF
 //! (+ STCG / LTCG and the capitalise-deductible ledger on an off-market sell)
-//! come from Classify Trades → Routine ledgers. Who the shares came from / went
+//! come from Settings → Trade defaults. Who the shares came from / went
 //! to is kept in `trade_groups.counterparty`. The learner skips these groups
 //! (`trades::classify::is_corporate_action_source`).
 
@@ -117,7 +117,7 @@ fn validate_common(
     Ok(godown)
 }
 
-/// The routine ledgers (Classify Trades → Routine ledgers) a company's entry
+/// The default ledgers (Settings → Trade defaults) a company's entry
 /// needs: Shares / ETF for its stock, plus STCG / LTCG on a sale and the
 /// ledger to capitalise deductible expenses when a sale carries any.
 fn routine_ledgers(
@@ -150,7 +150,7 @@ fn routine_ledgers(
             }
             None => {
                 return Err(Error::InvalidInput(format!(
-                    "{}: set the company's routine {label} ledger first (Classify Trades → Routine ledgers)",
+                    "{}: set the company's default {label} ledger first (Settings → Trade defaults)",
                     cache::company_label(conn, company)
                 )))
             }
@@ -638,7 +638,7 @@ mod tests {
         assert_eq!(rows[0].counterparty.as_deref(), Some("Vijay Desai"));
         assert_eq!(suggestions(&conn, "A").unwrap().party[0].name, "HDFC Bank");
 
-        // Checks: a future date, no lines, a missing routine ledger.
+        // Checks: a future date, no lines, a missing default ledger.
         let mut bad = trade("buy");
         bad.trade_date = d("2026-11-01");
         assert!(create_trade(&mut conn, &bad, today).unwrap_err().to_string().contains("future"));

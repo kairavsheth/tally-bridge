@@ -993,9 +993,9 @@ Shares that moved without a contract note, entered by hand (`OffMarketTab.tsx`,
 `commands/offmarket.rs`, `db/offmarket.rs`): company · demat · date ·
 counterparty (`trade_groups.counterparty`, migration `0004`) · reference
 (DIS / slip no., kept as `contract_no`) · narration (blank = generated) and a
-ledger the user picks (suggestions = earlier entries). Routine Shares / ETF
+ledger the user picks (suggestions = earlier entries). Default Shares / ETF
 (+ STCG / LTCG and the capitalise-deductible ledger on an off-market sale) come
-from Classify Trades → Routine ledgers; the learner skips these groups
+from Settings → Trade defaults; the learner skips these groups
 (`is_corporate_action_source`: sources `offMarket` / `gift`).
 
 - **Off-market trade** (`source_kind = 'offMarket'`, broker `offmarket`): plain
