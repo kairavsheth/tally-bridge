@@ -68,6 +68,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 mdns-sd = "0.21.7"
+if-addrs = { version = "0.15.0", default-features = false }
+qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
 
 # Windows passkey dialog (Windows Hello, password-manager passkey providers,
 # security keys) via the native WebAuthn API with the hmac-secret/PRF salts.

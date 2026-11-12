@@ -13,7 +13,7 @@ const DB_FILE: &str = "tally-bridge.db";
 const DEFAULT_PRIMARY_LABEL: &str = "Primary passkey";
 const DEFAULT_BACKUP_LABEL: &str = "Backup USB key";
 
-fn data_dir(app: &AppHandle) -> Result<PathBuf> {
+pub(crate) fn data_dir(app: &AppHandle) -> Result<PathBuf> {
     let dir = app
         .path()
         .app_data_dir()

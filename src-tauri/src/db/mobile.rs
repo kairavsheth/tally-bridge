@@ -972,6 +972,127 @@ pub fn reference_since(conn: &Connection, device: &Device, since: i64, limit: us
     Ok(out)
 }
 
+// --- Devices screen (phase 3c) --------------------------------------------------------------
+
+/// Revoke with the user's reason (idempotent; the first reason is kept).
+pub fn revoke_device_with_comment(conn: &Connection, id: &str, comment: &str, now: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE devices SET revoked_comment = COALESCE(revoked_comment, ?2) WHERE id = ?1 AND revoked_at IS NULL",
+        params![id, comment],
+    )?;
+    revoke_device(conn, id, now)
+}
+
+/// Transaction counts per device by match status: `(device_id, status, n)`,
+/// live (not deleted) rows only.
+pub fn txn_status_counts(conn: &Connection) -> Result<Vec<(String, String, i64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT device_id, status, COUNT(*) FROM mobile_txns WHERE deleted = 0 GROUP BY device_id, status",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// An account the desktop user still has to bind to a ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnboundAccount {
+    pub company: String,
+    pub institution: String,
+    pub kind: String,
+    pub tail: String,
+    pub proposed_ledger_guid: Option<String>,
+    /// Transactions parked as `unbound` waiting for the binding.
+    pub txn_count: i64,
+}
+
+/// The work list: stored phone proposals that failed auto-accept, plus tails
+/// with `unbound` transactions and no binding yet.
+pub fn unbound_accounts(conn: &Connection) -> Result<Vec<UnboundAccount>> {
+    let mut out: Vec<UnboundAccount> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT company, institution, kind, tail, proposed_ledger_guid FROM mobile_accounts
+              WHERE ledger_guid IS NULL AND deleted = 0 ORDER BY company, institution, tail",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(UnboundAccount {
+                company: r.get(0)?,
+                institution: r.get(1)?,
+                kind: r.get(2)?,
+                tail: r.get(3)?,
+                proposed_ledger_guid: r.get(4)?,
+                txn_count: 0,
+            })
+        })?;
+        for r in rows {
+            out.push(r?);
+        }
+    }
+    let mut stmt = conn.prepare(
+        "SELECT t.company, COALESCE(t.institution, ''), t.account_kind, COALESCE(t.account_tail, ''), COUNT(*)
+           FROM mobile_txns t
+          WHERE t.status = 'unbound' AND t.deleted = 0
+          GROUP BY t.company, t.institution, t.account_kind, t.account_tail
+          ORDER BY t.company, t.institution, t.account_tail",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?))
+    })?;
+    for r in rows {
+        let (company, institution, kind, tail, n) = r?;
+        match out
+            .iter_mut()
+            .find(|a| a.company == company && a.institution == institution && a.kind == kind && a.tail == tail)
+        {
+            Some(a) => a.txn_count = n,
+            None => out.push(UnboundAccount {
+                company,
+                institution,
+                kind,
+                tail,
+                proposed_ledger_guid: None,
+                txn_count: n,
+            }),
+        }
+    }
+    Ok(out)
+}
+
+/// `(company, person, expires_at, used_at)` of a pairing token.
+pub type TokenState = (String, String, i64, Option<i64>);
+
+/// Pairing token state by its stored hash: `(company, person, expires_at,
+/// used_at)`, or `None` for an unknown token.
+pub fn pairing_token_state(conn: &Connection, token_hash: &str) -> Result<Option<TokenState>> {
+    Ok(conn
+        .query_row(
+            "SELECT company, person, expires_at, used_at FROM pairing_tokens WHERE token_hash = ?1",
+            [token_hash],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?)
+}
+
+/// The device registered by a token consumed at `used_at` (pairing stamps the
+/// device with the same instant).
+pub fn device_paired_at(conn: &Connection, company: &str, person: &str, used_at: i64) -> Result<Option<Device>> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {DEVICE_COLS} FROM devices WHERE company = ?1 AND person = ?2 AND paired_at = ?3
+                 ORDER BY paired_at DESC LIMIT 1"
+            ),
+            params![company, person, used_at],
+            row_device,
+        )
+        .optional()?)
+}
+
+/// Pending pairing tokens' hash for a plain token (what the QR carries).
+pub fn token_hash(token_plain: &str) -> String {
+    sha256_hex(token_plain.trim())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1439,5 +1560,42 @@ mod tests {
         assert_eq!(e.head.facts, t.facts);
         // Same facts at a higher rev: not a change (sms is re-assembled for comparison).
         let _ = (facts(), input());
+    }
+
+    #[test]
+    fn devices_screen_helpers() {
+        let c = db();
+        let d = pair(&c, 1);
+        apply_txn_page(&c, &d, &[txn_n(&uuid_n(1), 1)], &[], NOW).unwrap();
+        // The unbound tail is on the work list, with its transaction count.
+        let work = unbound_accounts(&c).unwrap();
+        assert_eq!(work.len(), 1);
+        assert_eq!((work[0].tail.as_str(), work[0].kind.as_str(), work[0].txn_count), ("4321", "creditCard", 1));
+        assert_eq!(txn_status_counts(&c).unwrap(), vec![(d.id.clone(), "unbound".to_string(), 1)]);
+        bind_account(&c, CO, "HDFC Bank", "4321", AccountKind::CreditCard, LEDGER, BindingSource::Desktop, NOW).unwrap();
+        assert!(unbound_accounts(&c).unwrap().is_empty());
+        // A stored proposal (ledger NULL) is listed too.
+        c.execute(
+            "INSERT INTO mobile_accounts (company, institution, tail, kind, proposed_ledger_guid, source, deleted, seq)
+             VALUES (?1, 'ICICI', '8890', 'bank', 'co-1-other', 'phone', 0, 0)",
+            [CO],
+        )
+        .unwrap();
+        let work = unbound_accounts(&c).unwrap();
+        assert_eq!(work.len(), 1);
+        assert_eq!(work[0].proposed_ledger_guid.as_deref(), Some("co-1-other"));
+        // Pairing status lookup and revoke with a reason.
+        let (tok, _) = create_pairing_token(&c, CO, "Asha", None, 300, NOW).unwrap();
+        let h = token_hash(&tok);
+        assert_eq!(pairing_token_state(&c, &h).unwrap().unwrap().3, None);
+        let dev = pair_device(&c, &tok, "Phone 2", "0.1.0", 1, &format!("{:064x}", 2), NOW + 5).unwrap();
+        let used = pairing_token_state(&c, &h).unwrap().unwrap().3.unwrap();
+        assert_eq!(device_paired_at(&c, CO, "Asha", used).unwrap().unwrap().id, dev.id);
+        revoke_device_with_comment(&c, &dev.id, "lost phone", NOW + 9).unwrap();
+        revoke_device_with_comment(&c, &dev.id, "again", NOW + 20).unwrap();
+        let (at, why): (i64, String) = c
+            .query_row("SELECT revoked_at, revoked_comment FROM devices WHERE id=?1", [&dev.id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((at, why.as_str()), (NOW + 9, "lost phone"));
     }
 }

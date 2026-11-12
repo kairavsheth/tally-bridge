@@ -7,6 +7,8 @@
 // Consumed by db::mobile (and later the daemon).
 #![allow(dead_code)]
 
+pub mod pairing;
+
 use chrono::NaiveDate;
 
 use crate::sync::protocol::{AckReason, Facts, Input, Txn};
