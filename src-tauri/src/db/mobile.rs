@@ -250,6 +250,10 @@ pub fn pair_device(
     }
     let dev = insert_device(&tx, &grant, device_name, cert_sha256, app_version, protocol, now)
         .map_err(into_rusqlite)?;
+    tx.execute(
+        "UPDATE pairing_tokens SET device_id = ?2 WHERE token_hash = ?1",
+        params![sha256_hex(token_plain.trim()), dev.id],
+    )?;
     tx.commit()?;
     Ok(dev)
 }
@@ -1058,32 +1062,16 @@ pub fn unbound_accounts(conn: &Connection) -> Result<Vec<UnboundAccount>> {
     Ok(out)
 }
 
-/// `(company, person, expires_at, used_at)` of a pairing token.
-pub type TokenState = (String, String, i64, Option<i64>);
+/// `(expires_at, used_at, device_id)` of a pairing token.
+pub type TokenState = (i64, Option<i64>, Option<String>);
 
-/// Pairing token state by its stored hash: `(company, person, expires_at,
-/// used_at)`, or `None` for an unknown token.
+/// Pairing token state by its stored hash, or `None` for an unknown token.
 pub fn pairing_token_state(conn: &Connection, token_hash: &str) -> Result<Option<TokenState>> {
     Ok(conn
         .query_row(
-            "SELECT company, person, expires_at, used_at FROM pairing_tokens WHERE token_hash = ?1",
+            "SELECT expires_at, used_at, device_id FROM pairing_tokens WHERE token_hash = ?1",
             [token_hash],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?)
-}
-
-/// The device registered by a token consumed at `used_at` (pairing stamps the
-/// device with the same instant).
-pub fn device_paired_at(conn: &Connection, company: &str, person: &str, used_at: i64) -> Result<Option<Device>> {
-    Ok(conn
-        .query_row(
-            &format!(
-                "SELECT {DEVICE_COLS} FROM devices WHERE company = ?1 AND person = ?2 AND paired_at = ?3
-                 ORDER BY paired_at DESC LIMIT 1"
-            ),
-            params![company, person, used_at],
-            row_device,
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?)
 }
@@ -1587,10 +1575,10 @@ mod tests {
         // Pairing status lookup and revoke with a reason.
         let (tok, _) = create_pairing_token(&c, CO, "Asha", None, 300, NOW).unwrap();
         let h = token_hash(&tok);
-        assert_eq!(pairing_token_state(&c, &h).unwrap().unwrap().3, None);
+        assert_eq!(pairing_token_state(&c, &h).unwrap().unwrap().2, None);
         let dev = pair_device(&c, &tok, "Phone 2", "0.1.0", 1, &format!("{:064x}", 2), NOW + 5).unwrap();
-        let used = pairing_token_state(&c, &h).unwrap().unwrap().3.unwrap();
-        assert_eq!(device_paired_at(&c, CO, "Asha", used).unwrap().unwrap().id, dev.id);
+        let st = pairing_token_state(&c, &h).unwrap().unwrap();
+        assert_eq!((st.1, st.2), (Some(NOW + 5), Some(dev.id.clone())));
         revoke_device_with_comment(&c, &dev.id, "lost phone", NOW + 9).unwrap();
         revoke_device_with_comment(&c, &dev.id, "again", NOW + 20).unwrap();
         let (at, why): (i64, String) = c

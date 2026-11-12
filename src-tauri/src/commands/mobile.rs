@@ -97,16 +97,21 @@ pub async fn mobile_pair_start(
 pub async fn mobile_pair_status(state: State<'_, AppState>, pairing_id: String) -> Result<MobilePairStatus> {
     let guard = state.db.lock().unwrap();
     let conn = guard.as_ref().ok_or_else(locked)?;
-    let Some((company, person, expires_at, used_at)) = store::pairing_token_state(conn, &pairing_id)? else {
+    let Some((expires_at, used_at, device_id)) = store::pairing_token_state(conn, &pairing_id)? else {
         return Ok(MobilePairStatus::Expired);
     };
-    if let Some(used) = used_at {
-        if let Some(d) = store::device_paired_at(conn, &company, &person, used)? {
-            let counts = count_map(conn)?;
-            return Ok(MobilePairStatus::Paired { device: Box::new(to_view(d, &counts)) });
-        }
-        // Consumed but no device (should not happen: both are one transaction).
-        return Ok(MobilePairStatus::Expired);
+    if used_at.is_some() {
+        let device = match device_id {
+            Some(id) => store::device_by_id(conn, &id)?,
+            None => None,
+        };
+        return Ok(match device {
+            Some(d) => {
+                let counts = count_map(conn)?;
+                MobilePairStatus::Paired { device: Box::new(to_view(d, &counts)) }
+            }
+            None => MobilePairStatus::Expired,
+        });
     }
     Ok(if Utc::now().timestamp_millis() >= expires_at {
         MobilePairStatus::Expired

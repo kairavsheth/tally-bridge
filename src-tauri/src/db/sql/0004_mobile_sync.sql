@@ -20,6 +20,7 @@ CREATE TABLE devices (
     rules_version TEXT,
     protocol INTEGER NOT NULL DEFAULT 1,
     revoked_at INTEGER,
+    revoked_comment TEXT,                -- the desktop user's required reason
     sms_sync_enabled INTEGER NOT NULL DEFAULT 1
 );
 
@@ -102,5 +103,6 @@ CREATE TABLE pairing_tokens (
     person TEXT NOT NULL,
     device_label TEXT,
     expires_at INTEGER NOT NULL,
-    used_at INTEGER
+    used_at INTEGER,
+    device_id TEXT REFERENCES devices(id) -- the device registered by this token
 );
