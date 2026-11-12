@@ -325,9 +325,9 @@ pub struct Ack {
 pub struct AccountAck {
     pub account_key: String,
     pub status: AccountAckStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub ledger_guid: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub reason: Option<String>,
 }
 
@@ -509,11 +509,7 @@ mod tests {
         roundtrip::<ErrorEnvelope>("error.spoolFull", fixture!("error.spoolFull.json"));
     }
 
-    /// The branch's `txns.request.json` still carries the removed
-    /// `facts.proposedLedgerGuid`, so a strict round-trip cannot hold yet.
-    /// TODO(coordinator): re-enable once the PR #17 fixtures are synced in.
     #[test]
-    #[ignore = "fixture predates accounts[]/directionSource; re-enable after PR #17 sync"]
     fn txns_request_fixture_roundtrip() {
         roundtrip::<TxnsRequest>("txns.request", fixture!("txns.request.json"));
     }
@@ -521,16 +517,16 @@ mod tests {
     #[test]
     fn txns_request_fixture_parses() {
         let r: TxnsRequest = serde_json::from_str(fixture!("txns.request.json")).unwrap();
-        assert_eq!(r.txns.len(), 3);
-        assert!(r.accounts.is_none());
-        assert_eq!(r.txns[0].facts.direction_source, None);
+        assert_eq!(r.txns.len(), 4);
+        assert_eq!(r.accounts.as_ref().map(Vec::len), Some(2));
+        assert_eq!(r.txns[3].facts.direction_source, Some(DirectionSource::Fallback));
     }
 
     #[test]
     fn new_fields_roundtrip() {
         let raw = r#"{"txns":[],"accounts":[{"accountKey":"creditCard:4321","institution":"HDFC Bank","accountKind":"creditCard","accountTail":"4321","proposedLedgerGuid":"g-1"}]}"#;
         roundtrip::<TxnsRequest>("accounts", raw);
-        let resp = r#"{"acks":[],"accountAcks":[{"accountKey":"creditCard:4321","status":"pendingReview","reason":"tailMismatch"},{"accountKey":"bank:1","status":"bound","ledgerGuid":"g"}],"seq":1,"serverTime":2}"#;
+        let resp = r#"{"acks":[],"accountAcks":[{"accountKey":"creditCard:4321","status":"pendingReview","ledgerGuid":null,"reason":"tailMismatch"},{"accountKey":"bank:1","status":"bound","ledgerGuid":"g","reason":null}],"seq":1,"serverTime":2}"#;
         roundtrip::<TxnsResponse>("accountAcks", resp);
     }
 
