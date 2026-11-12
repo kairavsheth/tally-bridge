@@ -13,9 +13,6 @@
 //! the allowlist, drains the spool); pair/revoke callers call
 //! [`SyncHandle::refresh_devices`].
 
-// The Devices commands (phase 3c) are the remaining consumers.
-#![allow(dead_code)]
-
 pub mod identity;
 pub mod mdns;
 pub mod protocol;
@@ -27,6 +24,7 @@ pub mod tls;
 use std::net::TcpListener as StdListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use tokio::sync::watch;
@@ -76,6 +74,26 @@ pub fn bind_with_fallback(host: &str, port: u16) -> Result<StdListener> {
     Err(Error::Io(err.unwrap_or_else(|| std::io::Error::other("no port"))))
 }
 
+/// How long a restart keeps trying the configured port before falling back: the
+/// old listener's task releases its socket only once it has seen the shutdown.
+const REBIND_GRACE: Duration = Duration::from_secs(2);
+
+/// Bind exactly `port`, retrying until `grace` has passed (the previous
+/// listener may still hold it), then fall back like [`bind_with_fallback`].
+pub fn bind_preferred(host: &str, port: u16, grace: Duration) -> Result<StdListener> {
+    if port != 0 && !grace.is_zero() {
+        let deadline = Instant::now() + grace;
+        loop {
+            match StdListener::bind((host, port)) {
+                Ok(l) => return Ok(l),
+                Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
+    }
+    bind_with_fallback(host, port)
+}
+
 impl SyncHandle {
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Running>> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
@@ -109,8 +127,13 @@ impl SyncHandle {
                 }
             }
         }
+        // A restart: the old listener may not have released the port yet, so the
+        // configured port is retried for a moment before drifting to the next
+        // one (which would then be persisted).
+        let restarting = self.is_running();
         self.stop();
-        let std_listener = bind_with_fallback("0.0.0.0", identity.port)?;
+        let grace = if restarting { REBIND_GRACE } else { Duration::ZERO };
+        let std_listener = bind_preferred("0.0.0.0", identity.port, grace)?;
         std_listener.set_nonblocking(true)?;
         let port = std_listener.local_addr()?.port();
         if port != identity.port {

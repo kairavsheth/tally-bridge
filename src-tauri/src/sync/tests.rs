@@ -450,3 +450,24 @@ fn drain_skips_unknown_devices_and_sets_aside_unreadable_records() {
     });
     assert!(kept);
 }
+
+#[test]
+fn restart_rebinds_the_configured_port_instead_of_drifting() {
+    use std::time::Duration;
+    let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = held.local_addr().unwrap().port();
+    // The old listener releases the port shortly after the new one starts binding.
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(held);
+    });
+    let l = super::bind_preferred("127.0.0.1", port, Duration::from_secs(2)).unwrap();
+    assert_eq!(l.local_addr().unwrap().port(), port, "must not drift to port+1");
+    releaser.join().unwrap();
+    // Without a grace period the old behaviour (fallback to the next port) remains.
+    let busy = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let bp = busy.local_addr().unwrap().port();
+    if let Ok(l) = super::bind_preferred("127.0.0.1", bp, Duration::ZERO) {
+        assert_ne!(l.local_addr().unwrap().port(), bp);
+    }
+}

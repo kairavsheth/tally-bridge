@@ -230,10 +230,6 @@ impl Spool {
         Ok(())
     }
 
-    pub fn size(&self) -> u64 {
-        std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0)
-    }
-
     /// All complete records; an incomplete tail is ignored (and reported).
     pub fn read_all(&self) -> std::io::Result<ReadOut> {
         if !self.path.exists() {
