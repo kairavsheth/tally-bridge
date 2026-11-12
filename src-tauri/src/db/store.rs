@@ -1273,6 +1273,26 @@ pub fn entry_detail(conn: &Connection, entry_id: i64) -> Result<Option<crate::mo
         deleted_comment: deleted_c,
         statement_overridden,
         statement_override_comment: statement_override_c,
+        mobile: mobile_detail(conn, &meta)?,
+    }))
+}
+
+/// `metadata.mobile` plus the SMS of the linked mobile txn, if one was synced.
+fn mobile_detail(conn: &Connection, meta: &serde_json::Value) -> Result<Option<crate::models::MobileDetail>> {
+    let Some(m) = meta.get("mobile").filter(|m| m.is_object()) else { return Ok(None) };
+    let s = |k: &str| m.get(k).and_then(|v| v.as_str()).filter(|v| !v.trim().is_empty()).map(String::from);
+    let sms: Option<String> = match s("uuid") {
+        Some(uuid) => conn
+            .query_row("SELECT sms FROM mobile_txns WHERE uuid = ?1", [uuid], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten(),
+        None => None,
+    };
+    Ok(Some(crate::models::MobileDetail {
+        given_name: s("givenName"),
+        on_behalf_of: s("onBehalfOf"),
+        person: s("person"),
+        sms: sms.and_then(|j| serde_json::from_str(&j).ok()),
     }))
 }
 
@@ -1755,7 +1775,18 @@ fn expense_from_metadata(metadata: &str) -> Option<crate::models::ExpenseEnrichm
     let v = serde_json::from_str::<serde_json::Value>(metadata).ok()?;
     let e = v.get("expense")?;
     let s = |k: &str| e.get(k).and_then(|x| x.as_str()).map(String::from);
-    Some(crate::models::ExpenseEnrichment { category: s("category"), tags: s("tags"), comment: s("comment") })
+    let given_name = v
+        .pointer("/mobile/givenName")
+        .and_then(|x| x.as_str())
+        .filter(|x| !x.trim().is_empty())
+        .map(String::from);
+    Some(crate::models::ExpenseEnrichment {
+        category: s("category"),
+        tags: s("tags"),
+        comment: s("comment"),
+        source: s("source"),
+        given_name,
+    })
 }
 
 /// `(cardHolder, cardHolderCard)` of an entry's metadata.
@@ -2394,8 +2425,22 @@ pub fn convert_to_transfer(conn: &mut Connection, entry_id: i64, partner_id: i64
 /// Re-resolve both sides of a linked transfer or cross-posting from a new pair
 /// (the "change the linked-side ledger on one entry, it changes on the other"
 /// rule). `link_id` must touch the relevant companies.
-pub fn set_transfer_pair(conn: &mut Connection, entry_id: i64, link_id: i64) -> Result<()> {
+pub fn set_transfer_pair(conn: &Connection, entry_id: i64, link_id: i64) -> Result<()> {
     ensure_not_pushed(conn, entry_id)?;
+    // A savepoint (not a transaction) so this also works inside the caller's
+    // transaction — the classifier re-runs it from the mobile matching path.
+    conn.execute_batch("SAVEPOINT set_transfer_pair")?;
+    let r = set_transfer_pair_inner(conn, entry_id, link_id);
+    match &r {
+        Ok(()) => conn.execute_batch("RELEASE set_transfer_pair")?,
+        Err(_) => {
+            let _ = conn.execute_batch("ROLLBACK TO set_transfer_pair; RELEASE set_transfer_pair");
+        }
+    }
+    r
+}
+
+fn set_transfer_pair_inner(conn: &Connection, entry_id: i64, link_id: i64) -> Result<()> {
     let f = entry_facts(conn, entry_id)?;
     let partner: Option<i64> = conn.query_row(
         "SELECT COALESCE(fund_transfer_partner_id, cross_post_partner_id)
@@ -2413,16 +2458,11 @@ pub fn set_transfer_pair(conn: &mut Connection, entry_id: i64, link_id: i64) -> 
         let (source_id, mirror_id) = cross_post_pair(conn, entry_id)?;
         let src = entry_facts(conn, source_id)?;
         let (own, other) = link_half_for(conn, link_id, &src.company)?;
-        let tx = conn.transaction()?;
-        set_open_side(&tx, source_id, Some((&own.1, &own.2)))?;
-        set_pair_ledger(&tx, mirror_id, &other.1, &other.2)?;
-        tx.commit()?;
+        set_open_side(conn, source_id, Some((&own.1, &own.2)))?;
+        set_pair_ledger(conn, mirror_id, &other.1, &other.2)?;
         return Ok(());
     }
-    let tx = conn.transaction()?;
-    apply_transfer_pair(&tx, entry_id, partner_id, link_id)?;
-    tx.commit()?;
-    Ok(())
+    apply_transfer_pair(conn, entry_id, partner_id, link_id)
 }
 
 /// The (source_id, mirror_id) of a cross-posting, given either side.
@@ -4285,7 +4325,7 @@ pub(crate) mod tests {
         assert_eq!(m2.credit_ledger_guid.as_deref(), Some("fam-b"));
 
         // Re-resolving the pair from the mirror side updates the source too.
-        set_transfer_pair(&mut conn, mid, link).unwrap();
+        set_transfer_pair(&conn, mid, link).unwrap();
         assert_eq!(get_entry(&conn, a).unwrap().unwrap().debit_ledger_guid.as_deref(), Some("fam-a"));
         assert_eq!(get_entry(&conn, mid).unwrap().unwrap().credit_ledger_guid.as_deref(), Some("fam-b"));
 

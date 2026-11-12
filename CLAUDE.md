@@ -1832,6 +1832,26 @@ import assign nothing — the expense import will become pure matching).
   goes through the entry panel's own paths (`record_decisions`, `convert` —
   reviewed and taught); an entry an action doesn't fit is skipped with the
   reason (`BankBulkResult.skipped`).
+- **Phone inputs** (mobile sync; `metadata.mobile` beside `metadata.expense`
+  with `source: "mobile"`): `db::daybook::context` reads `givenName` and
+  `onBehalfOf` (a company GUID). The given name is a text feature at the
+  counterparty's weight for `counterLedger` / `crossPostHead` / `narration`
+  (and a name keyword) and the **`@Payee`** template field; `onBehalfOf`
+  (when another company than the entry's own) is an exact feature for `type`
+  and `crossPostCompany`. It also raises a **direct proposal**
+  (`classify::direct_cross_post`): on a normal entry whose company is linked
+  to that company, the `type` row is a `conflict` "Change to Cross-posting →
+  Company B" at once (and `crossPostCompany` pre-picks it) — never applied
+  except through `convert_bank_entry` on accept. After every enrichment write
+  or removal `db::mobile_match::reclassify_after_enrichment` runs
+  `commands::bank_classify::classify_entries(conn, ids, rerun = true)` (the
+  reusable, Tally-free body of `classify_bank_entries`; errors are logged and
+  undone, never fail matching) — reviewed slots are untouched, values land as
+  `auto`. The phone teaches the learner nothing (no `db::learn::record` in the
+  mobile path); only review on Classify Bank does. UI: 📱 badge + given name on
+  list rows / entry header, the SMS (`mobile_txns.sms`, via
+  `EntryDetail.mobile`) in the source column, and a `mobile` smart term
+  (`expense.source:mobile`).
 - **Void whole statement…** (action bar, reason + red confirm →
   `void_statement`), the original statement / expense rows of the entry
   **and of its linked entry**, and its override / deletion / statement

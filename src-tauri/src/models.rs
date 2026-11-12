@@ -735,6 +735,8 @@ pub struct EntryDetail {
     pub statement_overridden: bool,
     /// The reason for that statement-level balance override.
     pub statement_override_comment: Option<String>,
+    /// What the phone sent (present when the entry is enriched from mobile).
+    pub mobile: Option<MobileDetail>,
 }
 
 /// One piece of an @mention narration template: literal `text`, or a `field`
@@ -756,6 +758,30 @@ pub struct ExpenseEnrichment {
     pub category: Option<String>,
     pub tags: Option<String>,
     pub comment: Option<String>,
+    /// `mobile` when the phone wrote it (`metadata.expense.source`).
+    pub source: Option<String>,
+    /// The phone's given name for the payee (`metadata.mobile.givenName`).
+    pub given_name: Option<String>,
+}
+
+/// What the phone sent about an entry (`metadata.mobile`) plus the SMS it was
+/// parsed from, when the device syncs message bodies (`mobile_txns.sms`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileDetail {
+    pub given_name: Option<String>,
+    /// Company GUID the spend was made on behalf of.
+    pub on_behalf_of: Option<String>,
+    pub person: Option<String>,
+    pub sms: Option<MobileSms>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileSms {
+    pub sender: String,
+    pub body: String,
+    pub received_at: i64,
 }
 
 // --- Day Book query (flat, GitHub-style filtering) -------------------------

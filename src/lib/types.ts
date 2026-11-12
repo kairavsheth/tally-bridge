@@ -323,6 +323,19 @@ export interface ExpenseEnrichment {
   category: string | null;
   tags: string | null;
   comment: string | null;
+  /** "mobile" when the phone wrote it. */
+  source?: string | null;
+  /** The phone's given name for the payee. */
+  givenName?: string | null;
+}
+
+/** What the phone sent about an entry, plus the SMS when the device syncs bodies. */
+export interface MobileDetail {
+  givenName: string | null;
+  /** Company GUID the spend was made on behalf of. */
+  onBehalfOf: string | null;
+  person: string | null;
+  sms: { sender: string; body: string; receivedAt: number } | null;
 }
 
 /**
@@ -348,6 +361,8 @@ export interface EntryDetail {
   statementOverridden: boolean;
   /** The reason for that statement-level balance override. */
   statementOverrideComment: string | null;
+  /** What the phone sent (present when the entry is enriched from mobile). */
+  mobile?: MobileDetail | null;
 }
 
 /**

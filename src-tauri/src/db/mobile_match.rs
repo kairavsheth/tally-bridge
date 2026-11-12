@@ -207,11 +207,27 @@ fn apply_state(conn: &Connection, row: &Row, new: &NewState, now: i64) -> Result
 
 // --- enrichment ---------------------------------------------------------------------------
 
-/// The one place a classifier re-run belongs: after the mobile enrichment of
-/// an entry's metadata was written or removed, its unreviewed slots should be
-/// re-decided so the phone's category / given name reach Classify Bank.
-fn reclassify_after_enrichment(_conn: &Connection, _entry_id: i64) {
-    // TODO(phase 6): re-classify entry after enrichment
+/// After the mobile enrichment of an entry's metadata was written or removed,
+/// re-decide its unreviewed slots so the phone's category / given name /
+/// on-behalf-of reach Classify Bank (values land as `auto`, a type change as a
+/// proposal; reviewed slots stay untouched — `classify_entries` never
+/// touches them). Never fails what it hangs off: an error is logged and its
+/// writes undone. Deliberately teaches the learner nothing (no
+/// `db::learn::record`): only the accountant's review does.
+fn reclassify_after_enrichment(conn: &Connection, entry_id: i64) {
+    let run = || -> Result<()> {
+        conn.execute_batch("SAVEPOINT mobile_reclassify")?;
+        match crate::commands::bank_classify::classify_entries(conn, &[entry_id], true) {
+            Ok(_) => Ok(conn.execute_batch("RELEASE mobile_reclassify")?),
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK TO mobile_reclassify; RELEASE mobile_reclassify");
+                Err(e)
+            }
+        }
+    };
+    if let Err(e) = run() {
+        eprintln!("re-classifying entry {entry_id} after mobile enrichment failed: {e}");
+    }
 }
 
 /// Write a plan onto the entry's metadata. Returns whether anything changed.
@@ -1135,5 +1151,92 @@ mod tests {
         assert!(store::active_entries_for_match(&c, &[LED.to_string()]).unwrap().is_empty());
         let _ = facts();
         let _ = input();
+    }
+
+    // --- re-classification after enrichment -----------------------------------------
+
+    fn slot_state(c: &Connection, entry: i64, slot: &str) -> Option<(String, Option<String>)> {
+        crate::db::learn::assignment(c, "daybook", entry, slot).unwrap().map(|a| (a.state, a.label_id))
+    }
+
+    /// Company B, linked to the card's company by a family-loan pair, and an
+    /// expense head named like the phone's category.
+    fn with_link_and_head(c: &Connection) {
+        c.execute("INSERT INTO tally_companies (guid, name) VALUES ('co-2', 'Trust')", []).unwrap();
+        for (g, co, n, lg) in [
+            ("co-1-fam", CO, "Loan to Trust", Some("familyLoan")),
+            ("co-2-fam", "co-2", "Loan from Family", Some("familyLoan")),
+            ("co-1-food", CO, "Food", None),
+        ] {
+            c.execute(
+                "INSERT INTO tally_ledgers (guid, company, name, link_group) VALUES (?1, ?2, ?3, ?4)",
+                params![g, co, n, lg],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "INSERT INTO intercompany_links (company_a, ledger_a_guid, ledger_a_name, group_kind_a,
+                company_b, ledger_b_guid, ledger_b_name, group_kind_b)
+             VALUES ('co-1', 'co-1-fam', 'Loan to Trust', 'familyLoan', 'co-2', 'co-2-fam', 'Loan from Family', 'familyLoan')",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn enrichment_reclassifies_unreviewed_slots_only() {
+        let c = db();
+        with_link_and_head(&c);
+        let d = pair(&c, 1);
+        let st = stmt(&c, LED, "2026-11-01", "2026-11-30");
+        let e = entry(&c, st, LED, "2026-11-11", 54900, false, "BUNDL TECH");
+        // The accountant already reviewed the narration (keep the statement's).
+        crate::db::learn::upsert_assignment(
+            &c,
+            "daybook",
+            &crate::models::SlotAssignment {
+                entity_id: e,
+                slot: "narration".into(),
+                field: "narration".into(),
+                label_id: Some("stmt".into()),
+                label_name: Some("(statement narration)".into()),
+                state: "reviewed".into(),
+                confidence: 1.0,
+                suggestions: vec![],
+                reason: None,
+                updated_at: None,
+            },
+        )
+        .unwrap();
+        let before: i64 = c.query_row("SELECT COUNT(*) FROM learn_examples", [], |r| r.get(0)).unwrap();
+
+        let mut x = t(U1, 1);
+        x.input.on_behalf_of = Some("co-2".into());
+        assert_eq!(push(&c, &d, x), AckStatus::Accepted);
+        assert_eq!(state(&c, U1).2, Some(e));
+
+        // Re-classified on enrichment: the unreviewed rows now have verdicts…
+        assert!(slot_state(&c, e, "counterLedger").is_some());
+        // …and the direct proposal is waiting on the type row, never applied.
+        let ty = slot_state(&c, e, "type").unwrap();
+        assert_eq!(ty, ("conflict".into(), Some("crossPosting".into())));
+        assert_eq!(store::get_entry(&c, e).unwrap().unwrap().entry_type, "normal");
+        // The reviewed narration is untouched, and nothing was taught.
+        assert_eq!(slot_state(&c, e, "narration").unwrap().0, "reviewed");
+        let after: i64 = c.query_row("SELECT COUNT(*) FROM learn_examples", [], |r| r.get(0)).unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn on_behalf_of_own_company_proposes_nothing() {
+        let c = db();
+        with_link_and_head(&c);
+        let d = pair(&c, 1);
+        let st = stmt(&c, LED, "2026-11-01", "2026-11-30");
+        let e = entry(&c, st, LED, "2026-11-11", 54900, false, "BUNDL TECH");
+        let mut x = t(U1, 1);
+        x.input.on_behalf_of = Some(CO.into());
+        push(&c, &d, x);
+        assert_eq!(slot_state(&c, e, "type").unwrap().0, "auto");
     }
 }

@@ -330,6 +330,38 @@ fn decide(conn: &Connection, cache: &mut Cache, l: &Loaded, def: &SlotDef, scope
             let q = dc::query(field, &l.ctx, &under);
             let examples = cache.history(conn, field)?.to_vec();
             let mut d = learn::classify(&q, &opts, &examples, &cfg);
+            // The phone said this was paid on behalf of another company: the
+            // user's own statement, so cross-posting is proposed at once
+            // (still only applied through `convert_bank_entry` on accept).
+            if def.master == Master::Type {
+                let feas = dbd::feasibility(conn, &l.row)?;
+                let feasible = dc::feasible_types(&l.facts.kind, &feas);
+                let linked: Vec<String> =
+                    dbd::links_for(conn, &l.facts.company, None)?.into_iter().map(|k| k.other_company).collect();
+                if let Some(target) = dc::direct_cross_post(&l.ctx, &l.facts.kind, &feasible, &linked) {
+                    let name = cache.company_name(conn, &target)?;
+                    let pick = opts.iter().find(|o| o.id == "crossPosting").cloned();
+                    if let Some(c) = pick {
+                        let top = scored(&c, 1.0);
+                        d.suggestions.retain(|s| s.id != c.id);
+                        d.suggestions.insert(0, top.clone());
+                        d.assigned = Some(top);
+                        d.confidence = 0.9;
+                        d.reason = format!("the phone says this was paid on behalf of {name}");
+                    }
+                }
+            } else if def.field == "crossPostCompany" {
+                if let Some(target) = l.ctx.on_behalf_of_other() {
+                    if let Some(c) = opts.iter().find(|o| o.id == target) {
+                        let top = scored(c, 1.0);
+                        d.suggestions.retain(|s| s.id != c.id);
+                        d.suggestions.insert(0, top.clone());
+                        d.assigned = Some(top);
+                        d.confidence = 0.9;
+                        d.reason = "the phone says this was paid on behalf of this company".into();
+                    }
+                }
+            }
             // A slot with a single possible value (one linked pair, one cash
             // ledger) proposes it — still to be accepted.
             if d.assigned.is_none() && opts.len() == 1 && def.master != Master::Type {
@@ -353,7 +385,7 @@ fn decide(conn: &Connection, cache: &mut Cache, l: &Loaded, def: &SlotDef, scope
 }
 
 /// Write a slot's value into the entry through the Day Book's store mutators.
-fn apply(conn: &mut Connection, l: &Loaded, def: &SlotDef, value: Option<&Candidate>) -> Result<()> {
+fn apply(conn: &Connection, l: &Loaded, def: &SlotDef, value: Option<&Candidate>) -> Result<()> {
     let id = l.row.id;
     match def.field {
         "counterLedger" | "cashLedger" => match value {
@@ -414,7 +446,7 @@ fn upsert(conn: &Connection, id: i64, def: &SlotDef, state: &str, label: Option<
 /// verdict unless `rerun`. A confident verdict fills an empty slot (to
 /// review); one that disagrees with a stored value is a conflict, never an
 /// overwrite. The type is only ever *proposed*.
-fn classify_entry(conn: &mut Connection, cache: &mut Cache, id: i64, rerun: bool, out: &mut TradeClassifyResult) -> Result<()> {
+fn classify_entry(conn: &Connection, cache: &mut Cache, id: i64, rerun: bool, out: &mut TradeClassifyResult) -> Result<()> {
     let mut l = load(conn, id)?;
     if read_only(&l) {
         return Ok(());
@@ -717,13 +749,21 @@ pub async fn classify_bank_entries(
                 all.into_iter().filter(|id| rerun || !done.contains(id)).collect()
             }
         };
-        let mut cache = Cache::default();
-        let mut out = TradeClassifyResult::default();
-        for id in ids {
-            classify_entry(conn, &mut cache, id, rerun, &mut out)?;
-        }
-        Ok(out)
+        classify_entries(conn, &ids, rerun)
     })
+}
+
+/// Run the classifier over `ids` — the body of [`classify_bank_entries`], with
+/// no Tally I/O (ledgers / companies come from the masters cache), callable
+/// from any DB path (the mobile enrichment re-runs it). Reviewed slots are
+/// never touched; with `rerun` every other slot is re-decided.
+pub fn classify_entries(conn: &Connection, ids: &[i64], rerun: bool) -> Result<TradeClassifyResult> {
+    let mut cache = Cache::default();
+    let mut out = TradeClassifyResult::default();
+    for &id in ids {
+        classify_entry(conn, &mut cache, id, rerun, &mut out)?;
+    }
+    Ok(out)
 }
 
 /// One page of the Classify Bank list: the Day Book query, then the review
@@ -1780,7 +1820,7 @@ mod tests {
         // The third one: the classifier now proposes the change.
         let mut cache = Cache::default();
         let mut out = TradeClassifyResult::default();
-        classify_entry(&mut conn, &mut cache, ids[2], true, &mut out).unwrap();
+        classify_entry(&conn, &mut cache, ids[2], true, &mut out).unwrap();
         let r = review(&conn, ids[2]);
         let t = slot(&r, "type");
         assert_eq!((t.state.as_deref(), t.assigned_id.as_deref()), (Some("conflict"), Some("crossPosting")));

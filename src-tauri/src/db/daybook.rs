@@ -152,6 +152,7 @@ pub fn context(conn: &Connection, e: &LedgerEntryRow) -> Result<Context> {
         columns: detail.expense_columns.iter().map(|f| (f.key.clone(), f.value.clone())).collect(),
     });
     let (recurring, recurring_same_amount) = recurrence(conn, e, &account, parsed.counterparty.as_deref())?;
+    let (given_name, on_behalf_of) = mobile_inputs(conn, e.id)?;
     Ok(Context {
         company: e.company.clone(),
         account,
@@ -167,7 +168,23 @@ pub fn context(conn: &Connection, e: &LedgerEntryRow) -> Result<Context> {
         detection: e.transfer_detection.as_ref().map(|d| (d.kind.clone(), d.cleared_by_user)),
         recurring,
         recurring_same_amount,
+        given_name,
+        on_behalf_of,
     })
+}
+
+/// What the phone said about an entry: `metadata.mobile.givenName` and
+/// `.onBehalfOf` (a company GUID), blank ones as `None`.
+fn mobile_inputs(conn: &Connection, entry_id: i64) -> Result<(Option<String>, Option<String>)> {
+    let meta = store::entry_metadata(conn, entry_id)?;
+    let get = |k: &str| {
+        meta.pointer(&format!("/mobile/{k}"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(String::from)
+    };
+    Ok((get("givenName"), get("onBehalfOf")))
 }
 
 /// Was the same counterparty seen on this account at least ~3 weeks earlier

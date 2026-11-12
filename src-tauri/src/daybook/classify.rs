@@ -373,6 +373,25 @@ pub fn feasible_types(current: &str, f: &Feasibility) -> Vec<&'static str> {
         .collect()
 }
 
+/// The direct cross-posting proposal: the phone said the spend was made on
+/// behalf of another company (`ctx.on_behalf_of`). When the entry is a plain
+/// one, cross-posting is feasible and the entry's company is linked to that
+/// company, returns it — the `type` slot then proposes "Cross-posting →
+/// company" at once, without two consistent past decisions. Only ever a
+/// proposal (applied through `convert_bank_entry` on accept).
+pub fn direct_cross_post(
+    ctx: &Context,
+    current: &str,
+    feasible: &[&str],
+    linked_companies: &[String],
+) -> Option<String> {
+    let target = ctx.on_behalf_of_other()?;
+    (current == "normal"
+        && feasible.contains(&"crossPosting")
+        && linked_companies.iter().any(|c| c == target))
+    .then(|| target.to_string())
+}
+
 /// The type slot decides from history alone, and only proposes a change when
 /// clearly sure (a wrong type creates mirrors and links): at least two
 /// consistent past decisions in a near-identical context (score ≥ 1.5) and a
@@ -408,6 +427,11 @@ pub struct Context {
     /// earlier month.
     pub recurring: bool,
     pub recurring_same_amount: bool,
+    /// The phone's "given name" for the payee (`metadata.mobile.givenName`).
+    pub given_name: Option<String>,
+    /// The company the phone says the spend was made on behalf of
+    /// (`metadata.mobile.onBehalfOf`, a company GUID) — may be the entry's own.
+    pub on_behalf_of: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -433,6 +457,20 @@ impl Context {
                 !v.trim().is_empty() && (h.contains("addon") || h.contains("add-on") || h.contains("holder"))
             })
             .map(|(_, v)| v.split(['[', '(']).next().unwrap_or(v).trim())
+    }
+
+    /// The phone's given name, trimmed and non-blank.
+    pub fn given_name(&self) -> Option<&str> {
+        self.given_name.as_deref().map(str::trim).filter(|g| !g.is_empty())
+    }
+
+    /// The company the spend was made on behalf of, when it is *another*
+    /// company than the entry's own (on behalf of oneself says nothing).
+    pub fn on_behalf_of_other(&self) -> Option<&str> {
+        self.on_behalf_of
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty() && *c != self.company)
     }
 
     fn amount_bucket(&self) -> String {
@@ -483,9 +521,28 @@ pub fn query(field: &str, ctx: &Context, under: &Under) -> Query {
     };
     let [w_cp, w_handle, w_chan, w_dir, w_acc, w_acck, w_cat, w_tag, w_cmt, w_rest, w_holder, w_small, w_type, w_tco, w_co] =
         w;
+    // The phone's given name weighs like the statement counterparty where
+    // that decides the ledger, and in narration candidates; the "on behalf
+    // of" company is the user's own statement, an exact feature for the type
+    // and the cross-posted company.
+    let w_given = match field {
+        "counterLedger" | "crossPostHead" | "narration" => w_cp,
+        _ => 0.0,
+    };
+    let w_obo = match field {
+        "type" => 0.6,
+        "crossPostCompany" => 0.9,
+        _ => 0.0,
+    };
     let p = &ctx.parsed;
     if let Some(cp) = &p.counterparty {
         bag.text("cp", cp, w_cp);
+    }
+    if let Some(g) = ctx.given_name() {
+        bag.text("given", g, w_given);
+    }
+    if let Some(c) = ctx.on_behalf_of_other() {
+        bag.exact("obo", c, w_obo);
     }
     if let Some(v) = &p.vpa {
         bag.exact("vpa", v, w_handle);
@@ -568,6 +625,11 @@ pub fn query(field: &str, ctx: &Context, under: &Under) -> Query {
             if let Some(cp) = &p.counterparty {
                 push(cp);
             }
+            if field != "cashLedger" {
+                if let Some(g) = ctx.given_name() {
+                    push(g);
+                }
+            }
             if let Some(e) = &ctx.expense {
                 push(e.category.as_deref().unwrap_or(""));
                 push(e.tags.as_deref().unwrap_or(""));
@@ -607,6 +669,9 @@ pub fn derived_fields(ctx: &Context) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     if let Some(cp) = &ctx.parsed.counterparty {
         out.push(("counterparty", cp.clone()));
+    }
+    if let Some(g) = ctx.given_name() {
+        out.push(("payee", g.to_string()));
     }
     out.push(("month", ctx.date.format("%B %Y").to_string()));
     let fy_start = if ctx.date.month() >= 4 { ctx.date.year() } else { ctx.date.year() - 1 };
@@ -802,5 +867,72 @@ mod tests {
         assert!(f.contains(&("counterparty", "Mehta Properties".into())));
         assert!(f.contains(&("month", "May 2026".into())));
         assert!(f.contains(&("fy", "2026-27".into())));
+    }
+
+    fn weight_of(q: &Query, prefix: &str) -> f32 {
+        q.features.0.iter().filter(|(k, _)| k.starts_with(prefix)).map(|(_, w)| *w).sum()
+    }
+
+    #[test]
+    fn given_name_is_a_feature_where_it_decides_the_ledger_and_narration() {
+        let plain = ctx("POS 411111XXXX1111 BUNDL TECH", None);
+        let mut named = plain.clone();
+        named.given_name = Some("Swiggy".into());
+        let u = Under { kind: "normal", target_company: None };
+        for f in ["counterLedger", "crossPostHead", "narration"] {
+            let (a, b) = (query(f, &plain, &u), query(f, &named, &u));
+            assert_eq!(weight_of(&a, "given"), 0.0, "{f}");
+            assert!(weight_of(&b, "given") > 0.0, "{f}");
+        }
+        // Same weight as the statement counterparty on the ledger rows.
+        let mut both = named.clone();
+        both.parsed.counterparty = Some("Bundl".into());
+        let q = query("counterLedger", &both, &u);
+        assert!((weight_of(&q, "given") - weight_of(&q, "cp")).abs() < 1e-6);
+        // Name keywords reach the candidate match too.
+        assert!(query("counterLedger", &named, &u).keywords.iter().any(|k| k == "swiggy"));
+        // Not a feature of the type row.
+        assert_eq!(weight_of(&query("type", &named, &Under::default()), "given"), 0.0);
+        // @Payee is a template field.
+        assert!(derived_fields(&named).contains(&("payee", "Swiggy".into())));
+        assert!(!derived_fields(&plain).iter().any(|(k, _)| *k == "payee"));
+    }
+
+    #[test]
+    fn on_behalf_of_is_an_exact_feature_for_type_and_company_only_when_another() {
+        let plain = ctx("UPI/1/SWIGGY/x@ybl/p", None);
+        let mut other = plain.clone();
+        other.on_behalf_of = Some("co-b".into());
+        let mut own = plain.clone();
+        own.on_behalf_of = Some("co-a".into());
+        let u = Under::default();
+        for f in ["type", "crossPostCompany"] {
+            assert!(weight_of(&query(f, &other, &u), "obo") > 0.0, "{f}");
+            assert_eq!(weight_of(&query(f, &plain, &u), "obo"), 0.0, "{f}");
+            // On behalf of oneself says nothing.
+            assert_eq!(weight_of(&query(f, &own, &u), "obo"), 0.0, "{f}");
+        }
+        assert_eq!(weight_of(&query("counterLedger", &other, &u), "obo"), 0.0);
+        assert_ne!(query("type", &other, &u).features, query("type", &plain, &u).features);
+    }
+
+    #[test]
+    fn direct_cross_posting_proposal_needs_another_linked_company_and_feasibility() {
+        let mut c = ctx("UPI/1/SWIGGY/x@ybl/p", None);
+        let all = Feasibility { links: true, ..Default::default() };
+        let feasible = feasible_types("normal", &all);
+        let linked = vec!["co-b".to_string()];
+        // No on-behalf-of: nothing.
+        assert_eq!(direct_cross_post(&c, "normal", &feasible, &linked), None);
+        c.on_behalf_of = Some("co-b".into());
+        assert_eq!(direct_cross_post(&c, "normal", &feasible, &linked).as_deref(), Some("co-b"));
+        // Cross-posting not feasible, or the company isn't linked: nothing.
+        assert_eq!(direct_cross_post(&c, "normal", &feasible_types("normal", &Feasibility::default()), &linked), None);
+        assert_eq!(direct_cross_post(&c, "normal", &feasible, &["co-z".to_string()]), None);
+        // Already cross-posted / not a plain entry: nothing to propose.
+        assert_eq!(direct_cross_post(&c, "crossPosting", &feasible, &linked), None);
+        // The entry's own company: nothing.
+        c.on_behalf_of = Some("co-a".into());
+        assert_eq!(direct_cross_post(&c, "normal", &feasible, &linked), None);
     }
 }
