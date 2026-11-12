@@ -151,9 +151,10 @@ If `request.protocol != desktop protocol`, or `appVersion < minAppVersion`:
 
 ### 3.3 POST /v1/txns
 
-Request `{ "txns": [Txn, ...] }`. `txns` has 1 to 200 elements; more is
-`400 badRequest`. The device is identified by its client certificate, not by a
-body field.
+Request `{ "txns": [Txn, ...], "accounts": [AccountProposal, ...] }`. `txns`
+has 1 to 200 elements; more is `400 badRequest`. `accounts` is optional (absent
+= empty) and carries the phone's account-binding proposals (below). The device
+is identified by its client certificate, not by a body field.
 
 Two outcomes, by desktop state:
 
@@ -162,9 +163,10 @@ Two outcomes, by desktop state:
   (`400 badRequest` otherwise), seals the raw request body into an on-disk
   spool and answers `202 Accepted` with `{"status": "spooled", "spooledCount": n}`
   (`n` = number of txns in the request). There is no per-row ack: the rows are
-  delivered but **not applied**. On the next unlock the desktop replays the spool
-  in arrival order through the normal processing below (idempotent by
-  uuid+rev), then deletes it. If the spool would exceed its cap (64 MB total)
+  delivered but **not applied**. `accounts` rides in the spooled body like
+  everything else; its `accountAcks` are never delivered in this path. On the
+  next unlock the desktop replays the spool in arrival order through the normal
+  processing below (idempotent by uuid+rev), then deletes it. If the spool would exceed its cap (64 MB total)
   the answer is `507 spoolFull` and nothing from that request is stored.
 
 Phone delivery state per txn: `pending` (rev > everything the desktop has
@@ -196,6 +198,7 @@ Facts (written by the phone's parser, never edited by the user):
 | accountKind | string | yes | `bank`, `creditCard`, `debitCard`, `prepaid`, `wallet`, `upi`, `unknown`. |
 | amountPaise | integer > 0 | yes | Absolute amount, paise. |
 | direction | string | yes | `cr` (money in) or `dr` (money out). |
+| directionSource | string | no | How `direction` was decided: `table` (listed `transactionType` or income flag, or the user for manual rows), `keyword` (inferred from exactly one side's keywords in the SMS body), `fallback` (no or conflicting keywords, `dr` assumed). Default `table` when absent. Section 9. |
 | currency | string | no | ISO 4217; default `INR`. A non-INR value routes the transaction to the desktop work list (never auto-matched). |
 | txnDate | string | yes | Local calendar date `YYYY-MM-DD`. |
 | txnAt | integer | yes | Epoch ms of the transaction (SMS-stated time if parsed, else SMS received time, else entry time). |
@@ -205,7 +208,6 @@ Facts (written by the phone's parser, never edited by the user):
 | refType | string | nullable | Engine's `network_reference_type` (e.g. `upi`, `imps`, `neft`); free text, informational. |
 | balancePaise | integer | nullable | Balance after the transaction, if the SMS stated one. Signed. |
 | patternUid | string | nullable | Engine pattern id that parsed the SMS. |
-| proposedLedgerGuid | string | no | Phone proposal: the Tally ledger GUID for this (institution, accountTail, accountKind) when the desktop has no binding. The desktop accepts it only if no binding exists and the ledger belongs to the device's company. |
 | sms | object | no | Raw SMS. Present only if the per-device switch allows it (default on). Absent/null for manual rows. |
 
 `facts.sms`: `{ "sender": string, "body": string, "receivedAt": integer }`.
@@ -213,10 +215,37 @@ Facts (written by the phone's parser, never edited by the user):
 Facts are written only by the phone's parser, never by the user, but they may
 change when the phone re-parses a stored SMS (e.g. after an app update ships
 fixed rules). The phone then bumps `rev` like any other change. On an accepted
-rev whose `facts` differ from the stored ones, the desktop replaces them and,
-if the linked entry is not pushed, releases the link and runs binding and
-matching again. If the linked entry is pushed, the push is `locked` /
-`voucherPushed` and the stored facts stay.
+rev whose `facts` differ from the stored ones, the desktop **always replaces
+the stored facts**, but releases the link and re-matches **only when a fact the
+matcher reads changed**: the account (`institution`, `accountTail`,
+`accountKind`), `amountPaise`, `txnDate`, `direction`, or `reference`. A change
+to any other fact (counterparty, merchantKey, balance, sms, patternUid,
+directionSource, ...) leaves the link in place. Releasing a link removes the
+mobile enrichment (`metadata.expense` where `source = "mobile"`, and
+`metadata.mobile`) but never undoes a slot the user already reviewed on
+Classify Bank. If the linked entry is pushed, the push is `locked` /
+`voucherPushed` and nothing changes, facts included.
+
+AccountProposal (top-level `accounts` element; one per distinct account in the
+request, keyed by `accountKind:accountTail`):
+
+| Field | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| accountKey | string | yes | `accountKind + ":" + accountTail`, e.g. `creditCard:4321`. Must equal the two fields below. |
+| institution | string | nullable | Issuer display name, as in the txns' `facts.institution`. |
+| accountKind | string | yes | accountKind enum (section 7). |
+| accountTail | string | yes | Last 4 or more digits. |
+| proposedLedgerGuid | string | yes | The Tally ledger GUID the phone proposes for this account. |
+
+The desktop **auto-accepts** a proposal (creating a `mobile_accounts` binding
+with `source = "phone"`) only when all of these hold: no binding exists for
+the account yet; the ledger exists and belongs to the device's company; and the
+ledger's cached bank account number agrees with `accountTail` on at least 4
+trailing digits (the same mask-aware rule as `ingest::entity`). Anything else
+goes to the Devices work list as a pending binding for the user to resolve; the
+phone's rows for that account stay `unbound` until then. A proposal never
+changes an existing binding. Processing order within a request: `accounts` first,
+then `txns`, so a row can match in the same request that binds its account.
 
 Input (owned by the phone; the desktop treats it as read-only):
 
@@ -247,6 +276,7 @@ Response 200 (desktop unlocked):
 | Field | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | acks | Ack[] | yes | One per request element, same order. |
+| accountAcks | AccountAck[] | yes | One per request `accounts` element, same order; empty when the request had none. |
 | seq | integer | yes | Desktop sequence after processing this page. |
 | serverTime | integer | yes | Epoch ms. |
 
@@ -260,6 +290,20 @@ Ack:
 | reason | string | nullable | Machine reason. Null for `accepted`. For `stale`: `alreadyHaveRev`. For `locked`: `voucherPushed`. For `rejected`: one of `invalidField`, `unknownCategory`, `unknownCompany`, `unknownLedger`, `uuidConflict`, `deviceMismatch`. |
 | message | string | nullable | Human text for logs and the Needs-attention list. |
 | categoryId | integer | nullable | For `accepted` rows whose input carried `proposedCategory`: the id assigned. Otherwise null. |
+
+AccountAck:
+
+| Field | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| accountKey | string | yes | Echo of the proposal's key. |
+| status | string | yes | `bound` (proposal auto-accepted, binding created); `pendingReview` (not auto-acceptable, sent to the desktop work list); `alreadyBound` (a binding already exists and is kept; `ledgerGuid` is the existing one); `rejected` (proposal malformed, ignored). |
+| ledgerGuid | string | nullable | The ledger now bound (`bound`, `alreadyBound`); null otherwise. |
+| reason | string | nullable | Null for `bound` and `alreadyBound`. For `pendingReview`: `tailMismatch` (the ledger's bank account number disagrees with, or does not show, 4 trailing digits of the tail), `ledgerNotInCompany`, `unknownLedger`. For `rejected`: `invalidField` (bad enum, `accountKey` not matching kind:tail, missing field). |
+
+The phone treats `bound` / `alreadyBound` as final (the binding also arrives in
+`/v1/reference` `accounts`), `pendingReview` as "waiting for the desktop user"
+and `rejected` as a bug to surface. It stops re-proposing an account once it
+has any ack other than `rejected`.
 
 Response 202 (desktop locked): `{ "status": "spooled", "spooledCount": integer }`.
 See `fixtures/txns.response.spooled.json`.
@@ -374,11 +418,11 @@ authentication (`unknownDevice`, `revoked`; identical while locked), then
 ## 5. Idempotency and conflicts
 
 - Single writer per field: phone writes `facts` (its parser) and `input` (its user); desktop
-  writes match state. Nothing has two writers, so there is no merge and no
+  writes match state and the account bindings (the phone only proposes). Nothing has two writers, so there is no merge and no
   clock comparison. Each txn has one integer `rev`, bumped by the phone on
   every change to its facts or input.
 - The desktop keeps, per `uuid`, the highest `rev` it has accepted. A push
-  with `rev` greater than stored is `accepted` and replaces the stored input.
+  with `rev` greater than stored is `accepted` and replaces the stored input and facts (facts: see the re-match rule in section 3.3).
   `rev` lower than or equal to stored is `stale`: acknowledged, ignored, and the
   ack reports the stored `rev`. If a request contains the same `uuid` twice,
   they are processed in order of `rev`; the lower is `stale`.
@@ -389,7 +433,10 @@ authentication (`unknownDevice`, `revoked`; identical while locked), then
 - Re-pushing the same page is always safe, including a page already spooled.
 - Spool replay on unlock uses the same rules; rows refused at replay are visible
   only through `/v1/changes` (`matchReason: "rejected"`).
-- Matching depends on `facts` only; enrichment depends on `input`. A row is
+- Matching depends on `facts` only (the account, `amountPaise`, `txnDate`,
+  `direction`, `reference`; section 3.3); enrichment depends on `input`.
+  When `facts.directionSource` is `fallback` the matcher tries the stated
+  direction first and then the opposite one. A row is
   matched and linked whatever its `reviewState`, so the phone can show the
   match badge before the user has added details.
 - Effect of `reviewState`/`deleted` on a linked entry: confirmed input is
@@ -418,6 +465,8 @@ authentication (`unknownDevice`, `revoked`; identical while locked), then
 | Enum | Values |
 | --- | --- |
 | direction | `cr`, `dr` |
+| directionSource | `table`, `keyword`, `fallback` |
+| account ack status | `bound`, `pendingReview`, `alreadyBound`, `rejected` |
 | reviewState | `needsDetails`, `autoFilled`, `confirmed`, `notExpense` |
 | kind | `expense`, `income`, `ownTransfer`, `cashWithdrawal`, `notMine` |
 | matchStatus | `unbound`, `pending`, `ambiguous`, `matched`, `unmatched`, `duplicate`, `ignored` |
@@ -450,7 +499,12 @@ Reference vectors: `merchant_key_cases.json`. Algorithm:
    c. strip a trailing country token `IN` or `IND`;
    d. strip one trailing city: NAVI MUMBAI, NEW DELHI, MUMBAI, DELHI, BANGALORE,
       BENGALURU, GURGAON, GURUGRAM, NOIDA, HYDERABAD, PUNE, CHENNAI, KOLKATA,
-      AHMEDABAD, JAIPUR, THANE;
+      AHMEDABAD, JAIPUR, THANE. The city is stripped only when it is the
+      **last token(s)** and **at least one other token remains**: `DOMINOS
+      MUMBAI` -> `DOMINOS`, but `DELHI DARBAR`, a lone `MUMBAI` and
+      `MUMBAI TIFFIN CENTRE` keep their city. Try the longest city phrase that
+      ends the text; if it would leave nothing, strip no city at all (so a
+      lone `NEW DELHI` is not reduced to `NEW`);
    e. strip one trailing company-suffix token: PVT, LTD, PRIVATE, LIMITED, INDIA.
 4. Collapse whitespace; trim.
 5. If the result is empty the key is `accountKind + ":" + accountTail`, with
@@ -466,18 +520,39 @@ expected; the user maps it once and merchant memory handles it.
 ## 9. Direction (phone-side, fixture-tested)
 
 `facts.direction` is derived from the engine's `ParsedExpenseMessage.transactionType`
-and `flags["income"]` by `direction_table.json`: `credit` -> `cr`, `balance` ->
-not a transaction (never pushed), others -> `dr`, and `flags["income"] == true`
-overrides a transaction to `cr`.
+and `flags["income"]` by `direction_table.json`, which also carries test cases.
+
+1. A **listed** `transactionType` maps through the table: `credit` -> `cr`,
+   `balance` -> not a transaction (never pushed), others (including
+   `credit_atm`, a cash withdrawal on a credit card, and `default`) -> `dr`.
+   `flags["income"] == true` overrides a transaction to `cr`. Result
+   `directionSource: "table"`.
+2. A **null or unlisted** `transactionType` (and no income flag) is never
+   silently `dr`. The phone infers from the SMS body with the keyword lists in
+   `direction_table.json` `inference` (case-insensitive whole-word match; cr:
+   credited, received, deposited, refund, refunded, reversal; dr: debited,
+   withdrawn, spent, paid):
+   - only cr keywords -> `cr`, `directionSource: "keyword"`;
+   - only dr keywords -> `dr`, `directionSource: "keyword"`;
+   - neither, or both sides present -> `dr`, `directionSource: "fallback"`.
+     The row also goes to the phone's review queue with a direction toggle.
+     Toggling it is a user fix: the phone then sets `directionSource: "table"`
+     (the stated direction is now authoritative) and bumps `rev`.
+3. Manual rows state the direction themselves: `directionSource: "table"`.
+
+`directionSource` is optional on the wire (default `table`); the desktop stores
+it and, for `fallback`, the matcher tries the stated direction first and then
+the opposite one. A change of `directionSource` alone does not release a link
+(section 3.3); a change of `direction` does.
 
 ## 10. Field ownership
 
 | Data | Writer | Reader / notes |
 | --- | --- | --- |
-| facts (amount, direction, dates, account tail/kind, institution, reference, counterparty, merchantKey, sms) | Phone (parser; re-parse bumps rev) | Desktop read-only; stored in `mobile_txns`; shown in RowDetail |
+| facts (amount, direction, directionSource, dates, account tail/kind, institution, reference, counterparty, merchantKey, sms) | Phone (parser; re-parse bumps rev) | Desktop read-only; stored in `mobile_txns`; shown in RowDetail |
 | input (givenName, category, onBehalfOf, notes, tags, kind, reviewState, deleted) | Phone, bumping `rev` | Desktop read-only. Applied to `metadata.expense`/`metadata.mobile` only when `reviewState = confirmed` |
 | matchStatus, matchReason, entryRef, locked, appliedRev, duplicateOf | Desktop | Phone read-only (via `/v1/changes`) |
-| Account binding (institution+tail+kind -> ledger) | Desktop is the store; the phone MAY propose via `facts.proposedLedgerGuid` | Accepted only if none exists; synced down in `/v1/reference` `accounts` |
+| Account binding (institution+tail+kind -> ledger) | Desktop is the store; the phone MAY propose via the `POST /v1/txns` top-level `accounts` array (not via facts) | Auto-accepted only if none exists, the ledger is in the device's company and its bank account number agrees on 4+ trailing digits; otherwise the Devices work list. Result in `accountAcks`; synced down in `/v1/reference` `accounts` |
 | Categories | Desktop manages; phone MAY add via `input.proposedCategory` (auto-accepted) | Synced down in `/v1/reference` `categories` |
 | Companies | Desktop (Tally) | Synced down, read-only on phone |
 | Merchant memory / similar entries | Phones write (via confirmed input); desktop stores and redistributes | `/v1/reference` `examples`; latest confirmed entry per key wins |

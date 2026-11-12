@@ -192,6 +192,43 @@
     "note": "Multi-word city suffix"
   },
   {
+    "input": "DELHI DARBAR",
+    "expected": "DELHI DARBAR",
+    "note": "City at the start is part of the name; the city is only stripped when it is the LAST token and another token remains"
+  },
+  {
+    "input": "DOMINOS MUMBAI",
+    "expected": "DOMINOS",
+    "note": "Trailing city with another token remaining is stripped"
+  },
+  {
+    "input": "MUMBAI",
+    "accountKind": "bank",
+    "accountTail": "1234",
+    "expected": "MUMBAI",
+    "note": "A lone city name stays: stripping it would leave nothing"
+  },
+  {
+    "input": "MUMBAI TIFFIN CENTRE",
+    "expected": "MUMBAI TIFFIN CENTRE",
+    "note": "A city in the middle (or first) stays"
+  },
+  {
+    "input": "DELHI DARBAR DELHI",
+    "expected": "DELHI DARBAR",
+    "note": "Only the trailing city goes; the leading one stays"
+  },
+  {
+    "input": "NEW DELHI",
+    "expected": "NEW DELHI",
+    "note": "Multi-word city phrase alone: nothing would remain so it stays (no fallback to stripping just DELHI)"
+  },
+  {
+    "input": "DELHI IN",
+    "expected": "DELHI",
+    "note": "Country token goes first, then DELHI is the lone remaining token and stays"
+  },
+  {
     "input": "STARBUCKS COFFEE INDIA PVT. LTD",
     "expected": "STARBUCKS COFFEE",
     "note": "Mixed suffixes with punctuation"

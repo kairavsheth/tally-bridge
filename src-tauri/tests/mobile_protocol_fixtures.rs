@@ -41,13 +41,30 @@ fn route_fixtures_have_required_keys() {
 fn txns_fixtures_are_consistent() {
     let req = load("fixtures/txns.request.json");
     let txns = req["txns"].as_array().expect("txns array");
-    assert_eq!(txns.len(), 3);
+    assert_eq!(txns.len(), 4);
     for t in txns {
         has(t, &["uuid", "rev", "facts", "input"], "txn");
         has(&t["facts"], &["source", "accountKind", "amountPaise", "direction", "txnDate", "txnAt", "merchantKey"], "facts");
         has(&t["input"], &["reviewState", "tags", "deleted"], "input");
         assert!(matches!(t["facts"]["direction"].as_str(), Some("cr" | "dr")));
         assert!(t["facts"]["amountPaise"].as_i64().unwrap() > 0);
+        assert!(t["facts"].get("proposedLedgerGuid").is_none(), "proposals live in top-level accounts");
+        if let Some(src) = t["facts"].get("directionSource") {
+            assert!(matches!(src.as_str(), Some("table" | "keyword" | "fallback")));
+        }
+    }
+    assert!(
+        txns.iter().any(|t| t["facts"]["directionSource"] == "fallback"),
+        "one fixture txn must exercise directionSource fallback"
+    );
+    let accounts = req["accounts"].as_array().expect("accounts array");
+    assert!(!accounts.is_empty());
+    for a in accounts {
+        has(a, &["accountKey", "institution", "accountKind", "accountTail", "proposedLedgerGuid"], "account proposal");
+        assert_eq!(
+            a["accountKey"].as_str().unwrap(),
+            format!("{}:{}", a["accountKind"].as_str().unwrap(), a["accountTail"].as_str().unwrap())
+        );
     }
     let resp = load("fixtures/txns.response.json");
     let acks = resp["acks"].as_array().expect("acks");
@@ -57,7 +74,16 @@ fn txns_fixtures_are_consistent() {
         assert_eq!(a["uuid"], t["uuid"]);
         assert!(matches!(a["status"].as_str(), Some("accepted" | "stale" | "locked" | "rejected")));
     }
-    has(&resp, &["seq", "serverTime"], "txns.response");
+    has(&resp, &["accountAcks", "seq", "serverTime"], "txns.response");
+    let aacks = resp["accountAcks"].as_array().expect("accountAcks");
+    assert_eq!(aacks.len(), accounts.len());
+    for (a, p) in aacks.iter().zip(accounts) {
+        has(a, &["accountKey", "status", "ledgerGuid", "reason"], "accountAck");
+        assert_eq!(a["accountKey"], p["accountKey"]);
+        let st = a["status"].as_str().unwrap();
+        assert!(matches!(st, "bound" | "pendingReview" | "alreadyBound" | "rejected"));
+        assert_eq!(a["ledgerGuid"].is_null(), !matches!(st, "bound" | "alreadyBound"), "ledgerGuid set iff bound/alreadyBound");
+    }
 }
 
 #[test]
@@ -79,7 +105,41 @@ fn direction_table_parses() {
     for (_, d) in types {
         assert!(matches!(d.as_str(), Some("cr" | "dr" | "notTransaction")));
     }
-    has(&v, &["incomeFlagRule", "engineFields"], "direction_table");
+    has(&v, &["incomeFlagRule", "engineFields", "inference", "directionSource"], "direction_table");
+    assert_eq!(types["credit_atm"], "dr");
+    assert!(v.get("nullType").is_none(), "null type goes through inference, not a table default");
+    let words = |side: &str| -> Vec<String> {
+        v["inference"][side].as_array().expect(side).iter().map(|w| w.as_str().unwrap().to_string()).collect()
+    };
+    let (cr, dr) = (words("cr"), words("dr"));
+    assert!(!cr.is_empty() && !dr.is_empty());
+    assert!(cr.iter().all(|w| !dr.contains(w)), "keyword lists overlap");
+    // Replay the cases through the documented algorithm.
+    let has_word = |body: &str, list: &[String]| {
+        let lower = body.to_lowercase();
+        lower.split(|c: char| !c.is_alphabetic()).any(|t| list.iter().any(|w| w == t))
+    };
+    for c in v["cases"].as_array().expect("cases") {
+        let tt = c["transactionType"].as_str();
+        let income = c["income"].as_bool() == Some(true);
+        let listed = tt.and_then(|t| types.get(t)).and_then(|d| d.as_str());
+        let (dir, src) = match listed {
+            Some("notTransaction") => ("notTransaction", "table"),
+            Some(_) if income => ("cr", "table"),
+            Some(d) => (d, "table"),
+            None if income => ("cr", "table"),
+            None => {
+                let body = c["body"].as_str().unwrap_or("");
+                match (has_word(body, &cr), has_word(body, &dr)) {
+                    (true, false) => ("cr", "keyword"),
+                    (false, true) => ("dr", "keyword"),
+                    _ => ("dr", "fallback"),
+                }
+            }
+        };
+        assert_eq!(c["expected"], dir, "case {c}");
+        assert_eq!(c["directionSource"], src, "case {c}");
+    }
 }
 
 #[test]
