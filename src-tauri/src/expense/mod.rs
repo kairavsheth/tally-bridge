@@ -13,6 +13,7 @@
 
 pub mod columns;
 pub mod matching;
+pub mod routing;
 
 use chrono::NaiveDate;
 

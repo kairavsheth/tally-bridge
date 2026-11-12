@@ -7,6 +7,10 @@
 // Consumed by db::mobile (and later the daemon).
 #![allow(dead_code)]
 
+pub mod binding;
+pub mod dedupe;
+pub mod enrich;
+pub mod matching;
 pub mod pairing;
 
 use chrono::NaiveDate;
