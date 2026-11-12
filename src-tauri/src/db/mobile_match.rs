@@ -217,7 +217,7 @@ fn apply_state(conn: &Connection, row: &Row, new: &NewState, now: i64) -> Result
 fn reclassify_after_enrichment(conn: &Connection, entry_id: i64) {
     let run = || -> Result<()> {
         conn.execute_batch("SAVEPOINT mobile_reclassify")?;
-        match crate::commands::bank_classify::classify_entries(conn, &[entry_id], true) {
+        match crate::db::bank_classify::classify_entries(conn, &[entry_id], true) {
             Ok(_) => Ok(conn.execute_batch("RELEASE mobile_reclassify")?),
             Err(e) => {
                 let _ = conn.execute_batch("ROLLBACK TO mobile_reclassify; RELEASE mobile_reclassify");

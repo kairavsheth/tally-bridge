@@ -7,6 +7,7 @@
 
 pub mod cache;
 pub mod corporate_actions;
+pub mod bank_classify;
 pub mod daybook;
 pub mod intercompany;
 pub mod ipo;
