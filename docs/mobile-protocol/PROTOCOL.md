@@ -474,7 +474,7 @@ overrides a transaction to `cr`.
 
 | Data | Writer | Reader / notes |
 | --- | --- | --- |
-| facts (amount, direction, dates, account tail/kind, institution, reference, counterparty, merchantKey, sms) | Phone, once | Desktop read-only; stored in `mobile_txns`; shown in RowDetail |
+| facts (amount, direction, dates, account tail/kind, institution, reference, counterparty, merchantKey, sms) | Phone (parser; re-parse bumps rev) | Desktop read-only; stored in `mobile_txns`; shown in RowDetail |
 | input (givenName, category, onBehalfOf, notes, tags, kind, reviewState, deleted) | Phone, bumping `rev` | Desktop read-only. Applied to `metadata.expense`/`metadata.mobile` only when `reviewState = confirmed` |
 | matchStatus, matchReason, entryRef, locked, appliedRev, duplicateOf | Desktop | Phone read-only (via `/v1/changes`) |
 | Account binding (institution+tail+kind -> ledger) | Desktop is the store; the phone MAY propose via `facts.proposedLedgerGuid` | Accepted only if none exists; synced down in `/v1/reference` `accounts` |
