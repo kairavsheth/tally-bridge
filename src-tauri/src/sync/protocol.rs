@@ -1,0 +1,542 @@
+//! Wire types of `docs/mobile-protocol/PROTOCOL.md` (version 1). Pure serde;
+//! unknown fields are tolerated (no `deny_unknown_fields`). Optional fields the
+//! protocol calls "no" (may be absent) skip serialization when `None`; nullable
+//! ones serialize as `null`, matching the fixtures byte for byte.
+
+use serde::{Deserialize, Serialize};
+
+pub const PROTOCOL_VERSION: i64 = 1;
+
+// --- Enums -------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Direction {
+    Cr,
+    Dr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReviewState {
+    NeedsDetails,
+    AutoFilled,
+    Confirmed,
+    NotExpense,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Kind {
+    Expense,
+    Income,
+    OwnTransfer,
+    CashWithdrawal,
+    NotMine,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MatchStatus {
+    Unbound,
+    Pending,
+    Ambiguous,
+    Matched,
+    Unmatched,
+    Duplicate,
+    Ignored,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AccountKind {
+    Bank,
+    CreditCard,
+    DebitCard,
+    Prepaid,
+    Wallet,
+    Upi,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TxnSource {
+    Sms,
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DirectionSource {
+    Table,
+    Keyword,
+    Fallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BindingSource {
+    Auto,
+    Phone,
+    Desktop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AckStatus {
+    Accepted,
+    Stale,
+    Locked,
+    Rejected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AckReason {
+    AlreadyHaveRev,
+    VoucherPushed,
+    InvalidField,
+    UnknownCategory,
+    UnknownCompany,
+    UnknownLedger,
+    UuidConflict,
+    DeviceMismatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MatchReason {
+    AwaitingStatement,
+    NoCandidate,
+    Tie,
+    ForeignCurrency,
+    NoBankSide,
+    AccountUnbound,
+    Voided,
+    Rejected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DesktopState {
+    Unlocked,
+    Locked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeviceStatus {
+    Active,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AccountAckStatus {
+    Bound,
+    PendingReview,
+    AlreadyBound,
+    Rejected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ErrorCode {
+    Locked,
+    SpoolFull,
+    UnknownDevice,
+    Revoked,
+    ProtocolMismatch,
+    BadRequest,
+    TokenInvalid,
+    TokenExpired,
+    TokenUsed,
+    RateLimited,
+    Internal,
+}
+
+// --- Shared objects ------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyRef {
+    pub guid: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmsBody {
+    pub sender: String,
+    pub body: String,
+    pub received_at: i64,
+}
+
+/// Parsed facts, written only by the phone's parser.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Facts {
+    pub source: TxnSource,
+    pub institution: Option<String>,
+    pub account_tail: Option<String>,
+    pub account_kind: AccountKind,
+    pub amount_paise: i64,
+    pub direction: Direction,
+    /// ISO 4217; absent means `INR`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    pub txn_date: String,
+    pub txn_at: i64,
+    pub counterparty_raw: Option<String>,
+    pub merchant_key: String,
+    pub reference: Option<String>,
+    pub ref_type: Option<String>,
+    pub balance_paise: Option<i64>,
+    pub pattern_uid: Option<String>,
+    /// How the direction was derived; absent means `table`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction_source: Option<DirectionSource>,
+    pub sms: Option<SmsBody>,
+}
+
+impl Facts {
+    pub fn currency_or_default(&self) -> &str {
+        self.currency.as_deref().unwrap_or("INR")
+    }
+}
+
+/// User input, owned by the phone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Input {
+    pub review_state: ReviewState,
+    pub given_name: Option<String>,
+    pub category_id: Option<i64>,
+    pub proposed_category: Option<String>,
+    pub on_behalf_of: Option<String>,
+    pub notes: Option<String>,
+    pub tags: Vec<String>,
+    pub kind: Option<Kind>,
+    pub deleted: bool,
+    pub deleted_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Txn {
+    pub uuid: String,
+    pub rev: i64,
+    pub facts: Facts,
+    pub input: Input,
+}
+
+// --- POST /v1/pair ---------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairRequest {
+    pub protocol: i64,
+    pub token: String,
+    pub device_name: String,
+    pub app_version: String,
+    pub cert_der_base64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairResponse {
+    pub protocol: i64,
+    pub device_id: String,
+    pub desktop_name: String,
+    pub company: CompanyRef,
+    pub person: String,
+    pub min_app_version: String,
+    pub server_time: i64,
+}
+
+// --- POST /v1/hello --------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelloRequest {
+    pub protocol: i64,
+    pub app_version: String,
+    pub rules_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sms_body_sync: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelloResponse {
+    pub protocol: i64,
+    pub min_app_version: String,
+    pub device_id: String,
+    pub desktop_state: DesktopState,
+    pub device_status: DeviceStatus,
+    pub desktop_name: String,
+    /// Absent while locked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company: Option<CompanyRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    pub server_time: i64,
+}
+
+// --- POST /v1/txns ---------------------------------------------------------------
+
+/// Phone proposal for an account binding (top-level `accounts` of the push).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountProposal {
+    /// `"{accountKind}:{accountTail}"`, e.g. `creditCard:4321`.
+    pub account_key: String,
+    pub institution: String,
+    pub account_kind: AccountKind,
+    pub account_tail: String,
+    pub proposed_ledger_guid: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TxnsRequest {
+    pub txns: Vec<Txn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<Vec<AccountProposal>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ack {
+    pub uuid: String,
+    pub rev: i64,
+    pub status: AckStatus,
+    pub reason: Option<AckReason>,
+    pub message: Option<String>,
+    pub category_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountAck {
+    pub account_key: String,
+    pub status: AccountAckStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_guid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TxnsResponse {
+    pub acks: Vec<Ack>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_acks: Option<Vec<AccountAck>>,
+    pub seq: i64,
+    pub server_time: i64,
+}
+
+/// 202 body while the desktop is locked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpooledResponse {
+    pub status: String,
+    pub spooled_count: i64,
+}
+
+// --- GET /v1/changes ---------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryRef {
+    pub entry_id: i64,
+    pub date: String,
+    pub amount_paise: i64,
+    pub direction: Direction,
+    pub account_tail: Option<String>,
+    pub ledger_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Change {
+    pub uuid: String,
+    pub seq: i64,
+    pub match_status: MatchStatus,
+    pub match_reason: Option<MatchReason>,
+    pub entry_ref: Option<EntryRef>,
+    pub locked: bool,
+    pub received_rev: i64,
+    pub applied_rev: Option<i64>,
+    pub ledger_guid: Option<String>,
+    pub duplicate_of: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangesResponse {
+    pub changes: Vec<Change>,
+    pub next_since: i64,
+    pub has_more: bool,
+    pub server_time: i64,
+}
+
+// --- GET /v1/reference -------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefAccount {
+    pub seq: i64,
+    pub id: i64,
+    pub institution: String,
+    pub tail: String,
+    pub kind: AccountKind,
+    pub ledger_guid: String,
+    pub ledger_name: String,
+    pub source: BindingSource,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefCategory {
+    pub seq: i64,
+    pub id: i64,
+    pub name: String,
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefCompany {
+    pub seq: i64,
+    pub guid: String,
+    pub name: String,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefExample {
+    pub seq: i64,
+    pub merchant_key: String,
+    pub given_name: Option<String>,
+    pub category_id: Option<i64>,
+    pub on_behalf_of: Option<String>,
+    pub tags: Vec<String>,
+    pub account_tail: Option<String>,
+    pub amount_paise: i64,
+    pub confirmed_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceResponse {
+    pub accounts: Vec<RefAccount>,
+    pub categories: Vec<RefCategory>,
+    pub companies: Vec<RefCompany>,
+    pub examples: Vec<RefExample>,
+    pub next_since: i64,
+    pub has_more: bool,
+    pub server_time: i64,
+}
+
+// --- Errors ------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorBody {
+    pub code: ErrorCode,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_app_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_protocol: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorEnvelope {
+    pub error: ErrorBody,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::de::DeserializeOwned;
+    use serde_json::Value;
+
+    fn roundtrip<T: DeserializeOwned + Serialize>(name: &str, raw: &str) {
+        let original: Value = serde_json::from_str(raw).unwrap();
+        let typed: T = serde_json::from_str(raw).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let back = serde_json::to_value(&typed).unwrap();
+        assert_eq!(back, original, "{name} did not round-trip");
+    }
+
+    macro_rules! fixture {
+        ($f:literal) => {
+            include_str!(concat!("../../../docs/mobile-protocol/fixtures/", $f))
+        };
+    }
+
+    #[test]
+    fn protocol_version_is_one() {
+        assert_eq!(PROTOCOL_VERSION, 1);
+    }
+
+    #[test]
+    fn fixtures_roundtrip() {
+        roundtrip::<PairRequest>("pair.request", fixture!("pair.request.json"));
+        roundtrip::<PairResponse>("pair.response", fixture!("pair.response.json"));
+        roundtrip::<HelloRequest>("hello.request", fixture!("hello.request.json"));
+        roundtrip::<HelloResponse>("hello.response", fixture!("hello.response.json"));
+        roundtrip::<HelloResponse>("hello.response.locked", fixture!("hello.response.locked.json"));
+        roundtrip::<TxnsResponse>("txns.response", fixture!("txns.response.json"));
+        roundtrip::<SpooledResponse>("txns.response.spooled", fixture!("txns.response.spooled.json"));
+        roundtrip::<ChangesResponse>("changes.response", fixture!("changes.response.json"));
+        roundtrip::<ReferenceResponse>("reference.response", fixture!("reference.response.json"));
+        roundtrip::<ErrorEnvelope>("error.locked", fixture!("error.locked.json"));
+        roundtrip::<ErrorEnvelope>("error.protocolMismatch", fixture!("error.protocolMismatch.json"));
+        roundtrip::<ErrorEnvelope>("error.spoolFull", fixture!("error.spoolFull.json"));
+    }
+
+    /// The branch's `txns.request.json` still carries the removed
+    /// `facts.proposedLedgerGuid`, so a strict round-trip cannot hold yet.
+    /// TODO(coordinator): re-enable once the PR #17 fixtures are synced in.
+    #[test]
+    #[ignore = "fixture predates accounts[]/directionSource; re-enable after PR #17 sync"]
+    fn txns_request_fixture_roundtrip() {
+        roundtrip::<TxnsRequest>("txns.request", fixture!("txns.request.json"));
+    }
+
+    #[test]
+    fn txns_request_fixture_parses() {
+        let r: TxnsRequest = serde_json::from_str(fixture!("txns.request.json")).unwrap();
+        assert_eq!(r.txns.len(), 3);
+        assert!(r.accounts.is_none());
+        assert_eq!(r.txns[0].facts.direction_source, None);
+    }
+
+    #[test]
+    fn new_fields_roundtrip() {
+        let raw = r#"{"txns":[],"accounts":[{"accountKey":"creditCard:4321","institution":"HDFC Bank","accountKind":"creditCard","accountTail":"4321","proposedLedgerGuid":"g-1"}]}"#;
+        roundtrip::<TxnsRequest>("accounts", raw);
+        let resp = r#"{"acks":[],"accountAcks":[{"accountKey":"creditCard:4321","status":"pendingReview","reason":"tailMismatch"},{"accountKey":"bank:1","status":"bound","ledgerGuid":"g"}],"seq":1,"serverTime":2}"#;
+        roundtrip::<TxnsResponse>("accountAcks", resp);
+    }
+
+    #[test]
+    fn unknown_enum_in_request_is_an_error() {
+        let bad = fixture!("txns.request.json").replace("\"creditCard\"", "\"zzz\"");
+        assert!(serde_json::from_str::<TxnsRequest>(&bad).is_err());
+    }
+}
