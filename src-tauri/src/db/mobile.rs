@@ -78,6 +78,29 @@ pub fn next_seq(conn: &Connection) -> Result<i64> {
     Ok(n)
 }
 
+/// An entry's lock state changed (a voucher was pushed): stamp a fresh seq on
+/// the mobile txns linked to it or to its contra / transfer / cross-posting
+/// partner (whose lock is shared), so `Change.locked` reaches the phones.
+/// Call inside the write that stamped the voucher.
+pub fn touch_linked(conn: &Connection, entry_id: i64) -> Result<()> {
+    let uuids: Vec<String> = conn
+        .prepare(
+            "SELECT uuid FROM mobile_txns
+              WHERE matched_entry_id IN (SELECT ?1
+                          UNION SELECT contra_partner_id FROM ledger_entries WHERE id = ?1
+                          UNION SELECT fund_transfer_partner_id FROM ledger_entries WHERE id = ?1
+                          UNION SELECT cross_post_partner_id FROM ledger_entries WHERE id = ?1)
+              ORDER BY rowid",
+        )?
+        .query_map([entry_id], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    for u in uuids {
+        let seq = next_seq(conn)?;
+        conn.execute("UPDATE mobile_txns SET seq = ?2 WHERE uuid = ?1", params![u, seq])?;
+    }
+    Ok(())
+}
+
 // --- pairing tokens ------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -538,6 +561,8 @@ struct Existing {
     applied_rev: Option<i64>,
     duplicate_of: Option<String>,
     status_reason: Option<String>,
+    /// The ledger matching routes through (the parent card for an add-on card).
+    match_ledger_guid: Option<String>,
     created_at: i64,
 }
 
@@ -545,7 +570,7 @@ fn load_existing(conn: &Connection, uuid: &str) -> Result<Option<Existing>> {
     let row = conn
         .query_row(
             "SELECT device_id, rev, facts, input, sms, status, status_reason, matched_entry_id,
-                    applied_rev, duplicate_of, created_at
+                    applied_rev, duplicate_of, created_at, match_ledger_guid
                FROM mobile_txns WHERE uuid = ?1",
             [uuid],
             |r| {
@@ -554,11 +579,12 @@ fn load_existing(conn: &Connection, uuid: &str) -> Result<Option<Existing>> {
                     r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, String>(5)?,
                     r.get::<_, Option<String>>(6)?, r.get::<_, Option<i64>>(7)?,
                     r.get::<_, Option<i64>>(8)?, r.get::<_, Option<String>>(9)?, r.get::<_, i64>(10)?,
+                    r.get::<_, Option<String>>(11)?,
                 ))
             },
         )
         .optional()?;
-    let Some((device_id, rev, facts, input, sms, status, status_reason, matched, applied, dup, created_at)) = row
+    let Some((device_id, rev, facts, input, sms, status, status_reason, matched, applied, dup, created_at, match_ledger)) = row
     else {
         return Ok(None);
     };
@@ -575,16 +601,19 @@ fn load_existing(conn: &Connection, uuid: &str) -> Result<Option<Existing>> {
         applied_rev: applied,
         duplicate_of: dup,
         status_reason,
+        match_ledger_guid: match_ledger,
         created_at,
     }))
 }
 
+/// Whether the matched entry — or its contra / transfer / cross-posting
+/// partner — is already a voucher in Tally (the same rule as every `store`
+/// mutator's `ensure_not_pushed`).
 fn entry_is_pushed(conn: &Connection, entry_id: Option<i64>) -> Result<bool> {
-    let Some(id) = entry_id else { return Ok(false) };
-    let v: Option<Option<String>> = conn
-        .query_row("SELECT tally_voucher_id FROM ledger_entries WHERE id = ?1", [id], |r| r.get(0))
-        .optional()?;
-    Ok(matches!(v, Some(Some(s)) if !s.is_empty()))
+    match entry_id {
+        Some(id) => super::store::entry_push_locked(conn, id),
+        None => Ok(false),
+    }
 }
 
 /// Status decided by the facts and input alone (before any matching).
@@ -630,6 +659,11 @@ fn write_row(
     let mut stored_facts = f.clone();
     stored_facts.sms = None;
     let sms = f.sms.as_ref().map(serde_json::to_string).transpose().map_err(json_err)?;
+    // A row that keeps its desktop-owned link keeps the ledger matching routed
+    // it through (an add-on card matches in its parent card's ledger).
+    let match_ledger: Option<String> = keep
+        .and_then(|k| k.match_ledger_guid.clone())
+        .or_else(|| ledger.map(str::to_string));
     let (matched, applied, dup) = match keep {
         Some(k) => (k.matched_entry_id, k.applied_rev, k.duplicate_of.clone()),
         None => (None, None, None),
@@ -640,7 +674,7 @@ fn write_row(
             counterparty, merchant_key, reference, ref_type, balance, currency, pattern_uid,
             facts, input, review_state, sms, status, status_reason, matched_entry_id,
             applied_rev, duplicate_of, deleted, deleted_comment, seq, created_at, updated_at)
-         VALUES (?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,
+         VALUES (?1,?2,?3,?4,?5,?33,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,
                  ?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?32)
          ON CONFLICT(uuid) DO UPDATE SET
             rev=excluded.rev, ledger_guid=excluded.ledger_guid,
@@ -666,7 +700,7 @@ fn write_row(
             serde_json::to_string(input).map_err(json_err)?,
             enum_str(&input.review_state), sms, status, reason, matched, applied, dup,
             input.deleted as i64, input.deleted_reason, seq,
-            now,
+            now, match_ledger,
         ],
     )?;
     Ok(())
@@ -846,7 +880,6 @@ pub fn changes_since(conn: &Connection, device: &Device, since: i64, limit: usiz
             let entry_id: Option<i64> = r.get(10)?;
             let match_guid: Option<String> = r.get(9)?;
             let debit_guid: Option<String> = r.get(13)?;
-            let voucher: Option<String> = r.get(14)?;
             let entry_ref = match entry_id {
                 Some(id) => {
                     let credit_side = debit_guid.is_some() && debit_guid == match_guid;
@@ -878,7 +911,7 @@ pub fn changes_since(conn: &Connection, device: &Device, since: i64, limit: usiz
                 match_status,
                 match_reason,
                 entry_ref,
-                locked: matches!(&voucher, Some(v) if !v.is_empty()),
+                locked: false,
                 received_rev: r.get(4)?,
                 applied_rev: r.get(5)?,
                 ledger_guid: r.get(6)?,
@@ -888,6 +921,12 @@ pub fn changes_since(conn: &Connection, device: &Device, since: i64, limit: usiz
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let has_more = rows.len() > limit;
     rows.truncate(limit);
+    // Locked is partner-aware: an entry whose transfer partner is pushed is read-only too.
+    for c in rows.iter_mut() {
+        if let Some(er) = &c.entry_ref {
+            c.locked = super::store::entry_push_locked(conn, er.entry_id)?;
+        }
+    }
     let next_since = rows.last().map(|c| c.seq).unwrap_or(since);
     Ok(ChangesResponse { changes: rows, next_since, has_more, server_time: server_now() })
 }
@@ -1502,6 +1541,38 @@ mod tests {
         let ch = changes_since(&c, &d, 0, 200).unwrap();
         assert!(ch.changes[0].locked);
         assert_eq!(ch.changes[0].entry_ref.as_ref().unwrap().direction, Direction::Cr);
+    }
+
+    #[test]
+    fn partner_pushed_locks_the_push_and_voucher_push_reaches_changes() {
+        let c = db();
+        let d = pair(&c, 1);
+        let u = uuid_n(1);
+        apply_txn_page(&c, &d, &[txn_n(&u, 1)], &[], NOW).unwrap();
+        c.execute("INSERT INTO statements (file_name, file_hash, company, bank_ledger_guid) VALUES ('f','h',?1,?2)", params![CO, LEDGER]).unwrap();
+        for (id, k) in [(1, "k1"), (2, "k2")] {
+            c.execute(
+                "INSERT INTO ledger_entries (id, statement_id, entry_date, debit_ledger_guid, amount, narration, dedupe_key)
+                 VALUES (?1, 1, '2026-11-10', ?2, 54900, '', ?3)",
+                params![id, LEDGER, k],
+            )
+            .unwrap();
+        }
+        c.execute("UPDATE ledger_entries SET fund_transfer_partner_id = 2 WHERE id = 1", []).unwrap();
+        c.execute("UPDATE ledger_entries SET fund_transfer_partner_id = 1 WHERE id = 2", []).unwrap();
+        c.execute("UPDATE mobile_txns SET status='matched', matched_entry_id=1, match_ledger_guid=?2 WHERE uuid=?1", params![u, LEDGER]).unwrap();
+        let before = current_seq(&c).unwrap();
+        // Pushing the partner locks the linked txn for the phone, with a fresh seq.
+        crate::db::store::mark_voucher_pushed(&c, 2, "V-2").unwrap();
+        assert!(current_seq(&c).unwrap() > before);
+        let ch = changes_since(&c, &d, before, 200).unwrap();
+        assert_eq!(ch.changes.len(), 1);
+        assert!(ch.changes[0].locked);
+        let mut t = txn_n(&u, 2);
+        t.facts.amount_paise = 5;
+        let r = apply_txn_page(&c, &d, &[t], &[], NOW).unwrap();
+        assert_eq!(r.acks[0].status, AckStatus::Locked);
+        assert_eq!(r.acks[0].reason, Some(AckReason::VoucherPushed));
     }
 
     #[test]

@@ -2147,6 +2147,8 @@ fn unmerge_contra_tx(tx: &Connection, survivor_id: i64) -> Result<()> {
          WHERE id = ?1",
         params![partner_id, survivor_id],
     )?;
+    // Mobile txns that followed the merge but belong to the revived side go back.
+    crate::db::mobile_match::on_entry_unmerged(tx, survivor_id)?;
     Ok(())
 }
 
@@ -3217,6 +3219,8 @@ pub fn mark_voucher_pushed(conn: &Connection, entry_id: i64, voucher_id: &str) -
         "UPDATE ledger_entries SET tally_voucher_id = ?2 WHERE id = ?1",
         params![entry_id, voucher_id],
     )?;
+    // The phones learn the entry (and its partner) is now locked.
+    crate::db::mobile::touch_linked(conn, entry_id)?;
     Ok(())
 }
 

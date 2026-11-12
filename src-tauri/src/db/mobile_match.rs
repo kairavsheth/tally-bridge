@@ -214,10 +214,45 @@ fn apply_state(conn: &Connection, row: &Row, new: &NewState, now: i64) -> Result
 /// touches them). Never fails what it hangs off: an error is logged and its
 /// writes undone. Deliberately teaches the learner nothing (no
 /// `db::learn::record`): only the accountant's review does.
+///
+/// Inside [`run_matching`] the entry is only noted (see `PENDING_RECLASSIFY`)
+/// and the whole batch is classified once, with one shared `Cache`, when the
+/// run ends.
 fn reclassify_after_enrichment(conn: &Connection, entry_id: i64) {
+    let deferred = PENDING_RECLASSIFY.with(|p| match p.borrow_mut().as_mut() {
+        Some(set) => {
+            set.insert(entry_id);
+            true
+        }
+        None => false,
+    });
+    if !deferred {
+        reclassify_entries(conn, &[entry_id]);
+    }
+}
+
+thread_local! {
+    /// Entries whose enrichment changed during the running `run_matching`
+    /// (`None` outside one).
+    static PENDING_RECLASSIFY: std::cell::RefCell<Option<std::collections::BTreeSet<i64>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECLASSIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One `classify_entries` call over `ids`, in its own savepoint.
+fn reclassify_entries(conn: &Connection, ids: &[i64]) {
+    if ids.is_empty() {
+        return;
+    }
+    #[cfg(test)]
+    RECLASSIFY_CALLS.with(|n| n.set(n.get() + 1));
     let run = || -> Result<()> {
         conn.execute_batch("SAVEPOINT mobile_reclassify")?;
-        match crate::db::bank_classify::classify_entries(conn, &[entry_id], true) {
+        match crate::db::bank_classify::classify_entries(conn, ids, true) {
             Ok(_) => Ok(conn.execute_batch("RELEASE mobile_reclassify")?),
             Err(e) => {
                 let _ = conn.execute_batch("ROLLBACK TO mobile_reclassify; RELEASE mobile_reclassify");
@@ -226,7 +261,7 @@ fn reclassify_after_enrichment(conn: &Connection, entry_id: i64) {
         }
     };
     if let Err(e) = run() {
-        eprintln!("re-classifying entry {entry_id} after mobile enrichment failed: {e}");
+        eprintln!("re-classifying entries {ids:?} after mobile enrichment failed: {e}");
     }
 }
 
@@ -537,6 +572,30 @@ fn process_row(conn: &Connection, uuid: &str, now: i64, rebound: &mut Vec<(Strin
 
 /// Match every eligible row in `scope`. See the module docs.
 pub fn run_matching(conn: &Connection, scope: &Scope, now: i64) -> Result<MatchReport> {
+    // The outermost run collects the entries it enriched and classifies them once.
+    let outermost = PENDING_RECLASSIFY.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.is_none() {
+            *p = Some(Default::default());
+            true
+        } else {
+            false
+        }
+    });
+    let result = run_matching_inner(conn, scope, now);
+    if outermost {
+        let ids: Vec<i64> = PENDING_RECLASSIFY
+            .with(|p| p.borrow_mut().take())
+            .map(|s| s.into_iter().collect())
+            .unwrap_or_default();
+        if result.is_ok() {
+            reclassify_entries(conn, &ids);
+        }
+    }
+    result
+}
+
+fn run_matching_inner(conn: &Connection, scope: &Scope, now: i64) -> Result<MatchReport> {
     in_savepoint(conn, || {
         let mut report = MatchReport::default();
         let mut rebound = Vec::new();
@@ -597,7 +656,7 @@ pub fn after_statement_import(conn: &Connection, statement_id: i64) {
     let (Some(from), Some(to)) = (from.as_deref().and_then(parse_date), to.as_deref().and_then(parse_date)) else {
         return;
     };
-    let pad = Duration::days(crate::expense::matching::DATE_WINDOW_DAYS);
+    let pad = Duration::days(CANDIDATE_DAYS);
     run_matching_logged(conn, &Scope::LedgerRange { ledger_guid: &ledger, from: from - pad, to: to + pad });
 }
 
@@ -629,6 +688,37 @@ pub(crate) fn on_entry_superseded(conn: &Connection, from: i64, to: i64) -> Resu
     Ok(())
 }
 
+/// A contra merge was undone: `survivor` is a plain statement entry again and
+/// `revived` its old partner is back. Txns that [`on_entry_superseded`] moved
+/// onto the survivor but that were matched through the *revived* entry's
+/// ledger are released (their enrichment leaves the survivor) and matched
+/// again, so they re-link to the revived entry. Called after the revive.
+pub(crate) fn on_entry_unmerged(conn: &Connection, survivor: i64) -> Result<()> {
+    let now = now_ms();
+    let banks: Vec<String> = {
+        let (d, dl, c, cl): (Option<String>, i64, Option<String>, i64) = conn.query_row(
+            "SELECT debit_ledger_guid, debit_locked, credit_ledger_guid, credit_locked
+               FROM ledger_entries WHERE id = ?1",
+            [survivor],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        [d.filter(|_| dl != 0), c.filter(|_| cl != 0)].into_iter().flatten().collect()
+    };
+    let mut released = Vec::new();
+    for uuid in linked_uuids(conn, survivor)? {
+        let Some(row) = load_row(conn, &uuid)? else { continue };
+        if row.match_ledger_guid.as_ref().is_some_and(|g| banks.contains(g)) {
+            continue;
+        }
+        release_link(conn, &uuid, "pending", Some("awaitingStatement"), now)?;
+        released.push(uuid);
+    }
+    if !released.is_empty() {
+        run_matching(conn, &Scope::Uuids(&released), now)?;
+    }
+    Ok(())
+}
+
 /// A deleted entry came back: rows released from it (and any other waiting
 /// row of its ledger / date) are matched again. Never fails the restore.
 pub(crate) fn on_entry_restored(conn: &Connection, entry_id: i64) {
@@ -641,7 +731,7 @@ pub(crate) fn on_entry_restored(conn: &Connection, entry_id: i64) {
     );
     let Ok((date, debit, dl, credit, cl)) = sides else { return };
     let Some(date) = parse_date(&date) else { return };
-    let pad = Duration::days(crate::expense::matching::DATE_WINDOW_DAYS);
+    let pad = Duration::days(CANDIDATE_DAYS);
     for g in [debit.filter(|_| dl != 0), credit.filter(|_| cl != 0)].into_iter().flatten() {
         run_matching_logged(conn, &Scope::LedgerRange { ledger_guid: &g, from: date - pad, to: date + pad });
     }
@@ -1088,9 +1178,69 @@ mod tests {
         assert_eq!(state(&c, U2), ("matched".into(), None, Some(x), None));
         assert_eq!(meta(&c, x)["mobile"]["uuid"], U1);
         assert!(meta(&c, y).get("mobile").is_none());
-        // Unmerge leaves the links where they are.
+        // Unmerge sends B back to the revived entry, taking its enrichment along.
         store::unmerge_contra(&mut c, x).unwrap();
-        assert_eq!(state(&c, U2).2, Some(x));
+        assert_eq!(state(&c, U2).0, "matched");
+        assert_eq!(state(&c, U2).2, Some(y));
+        assert_eq!(meta(&c, y)["mobile"]["uuid"], U2);
+        // A stays on its own entry, enrichment intact.
+        assert_eq!(state(&c, U1).2, Some(x));
+        assert_eq!(meta(&c, x)["mobile"]["uuid"], U1);
+    }
+
+    #[test]
+    fn new_rev_keeps_the_routed_match_ledger() {
+        let c = db();
+        let d = pair(&c, 1);
+        let st = stmt(&c, LED, "2026-11-01", "2026-11-30");
+        entry(&c, st, LED, "2026-11-10", 54900, false, "A");
+        push(&c, &d, t(U1, 1));
+        assert_eq!(state(&c, U1).0, "matched");
+        // Simulate an add-on card routed through its parent card's ledger.
+        c.execute("UPDATE mobile_txns SET match_ledger_guid = ?2 WHERE uuid = ?1", params![U1, LED]).unwrap();
+        c.execute("UPDATE mobile_txns SET match_ledger_guid = 'parent-card' WHERE uuid = ?1", [U1]).unwrap();
+        let mut r2 = t(U1, 2);
+        r2.input.notes = Some("lunch".into());
+        assert_eq!(push(&c, &d, r2), AckStatus::Accepted);
+        let ml: Option<String> =
+            c.query_row("SELECT match_ledger_guid FROM mobile_txns WHERE uuid=?1", [U1], |r| r.get(0)).unwrap();
+        assert_eq!(ml.as_deref(), Some("parent-card"));
+        assert_eq!(state(&c, U1).0, "matched");
+    }
+
+    #[test]
+    fn matching_classifies_enriched_entries_once() {
+        let c = db();
+        let d = pair(&c, 1);
+        let st = stmt(&c, LED, "2026-11-01", "2026-11-30");
+        entry(&c, st, LED, "2026-11-10", 54900, false, "A");
+        entry(&c, st, LED, "2026-11-12", 11100, false, "B");
+        let mut b = t(U2, 1);
+        b.facts.amount_paise = 11100;
+        b.facts.txn_date = "2026-11-12".into();
+        b.facts.txn_at += 2 * 86_400_000;
+        RECLASSIFY_CALLS.with(|n| n.set(0));
+        apply_txn_page(&c, &d, &[t(U1, 1), b], &[], NOW).unwrap();
+        assert_eq!(state(&c, U1).0, "matched");
+        assert_eq!(state(&c, U2).0, "matched");
+        assert_eq!(RECLASSIFY_CALLS.with(|n| n.get()), 1, "one classify_entries call for the whole run");
+    }
+
+    #[test]
+    fn statement_import_rescan_reaches_the_candidate_window() {
+        let c = db();
+        let d = pair(&c, 1);
+        let mut x = t(U1, 1);
+        x.facts.reference = Some("558812340011".into());
+        x.facts.ref_type = Some("utr".into());
+        push(&c, &d, x);
+        assert_eq!(state(&c, U1).0, "pending");
+        // The statement starts 5 days after the txn: beyond the 3-day date window
+        // but inside the 7-day candidate window the reference tier accepts.
+        let st = stmt(&c, LED, "2026-11-15", "2026-11-30");
+        let e = entry(&c, st, LED, "2026-11-15", 54900, false, "UPI 558812340011 BUNDL");
+        after_statement_import(&c, st);
+        assert_eq!(state(&c, U1).2, Some(e));
     }
 
     #[test]
