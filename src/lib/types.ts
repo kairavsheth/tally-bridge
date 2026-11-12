@@ -1750,3 +1750,27 @@ export interface MobileUnboundAccount {
   /** Transactions waiting for the binding. */
   txnCount: number;
 }
+
+/** A phone transaction the desktop user has to resolve (tied or unmatched). */
+export interface MobileMatchItem {
+  uuid: string;
+  deviceName: string;
+  person: string;
+  company: string;
+  /** YYYY-MM-DD */
+  entryDate: string;
+  /** Absolute paise. */
+  amount: number;
+  deposit: boolean;
+  counterparty: string | null;
+  reference: string | null;
+  currency: string;
+  accountTail: string | null;
+  ledgerName: string | null;
+  /** ambiguous | unmatched */
+  status: string;
+  /** tie | noCandidate | foreignCurrency */
+  reason: string | null;
+  /** The tied entries (ambiguous rows only). */
+  candidates: EntryRef[];
+}

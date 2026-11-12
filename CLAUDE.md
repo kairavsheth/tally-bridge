@@ -1142,11 +1142,40 @@ wire contract in `docs/mobile-protocol/PROTOCOL.md`. Pieces: `sync/` (daemon),
 - **Revoke** (`mobile_revoke_device`, reason required, stored in
   `devices.revoked_comment`) rewrites the allowlist at once. The device table
   shows per-device counts by `mobile_txns.status` (pending / unbound / unmatched
-  / tied); tied-match and unmatched resolution come with the matcher (later).
+  / tied).
 - **Work list**: unbound accounts (stored phone proposals whose tail didn't match
   the proposed ledger, plus tails with `unbound` transactions) are bound to one of
   the company's bank / bank-OD / add-on-card ledgers (`mobile_bind_account`,
   validated server-side) — which moves its transactions to `pending`.
+- **Matching** (`db/mobile_match.rs`, over the pure `mobile::{matching, dedupe,
+  enrich, binding}` + `expense::routing`): `run_matching(scope)` — scope = uuids |
+  ledger + date range | account — runs inside the page's transaction at the end of
+  every pushed / spooled `/v1/txns` page, after `bind_account`, and at the end of
+  `confirm_import` (statement period ± 3 days; failures are logged, never fail the
+  caller). Per eligible row (unbound / pending / ambiguous / unmatched /
+  duplicate): auto-bind when `rank_ledgers` has exactly one hit (never over a
+  removed binding or a phone proposal), route add-on cards to the parent ledger
+  (holder check = device person + company + add-on ledger), dedupe across devices
+  (arrival order = rowid), load **free** candidates in SQL
+  (`store::entries_for_match(.., MatchFor::Mobile)`: not deleted / pushed /
+  mirror, no non-mobile `metadata.expense`, side not already linked; a merged
+  contra offers both sides), `match_txn` → `matched` (+ enrichment of confirmed
+  input onto `metadata.expense`/`metadata.mobile`, `applied_rev`), `ambiguous`
+  (tie), `pending` or `unmatched` (statement coverage ≥ 3 days past), foreign
+  currency `unmatched`. A changed row gets a new `seq`. A later rev: matcher facts
+  changed → release (strip enrichment) then re-match; input only → re-sync
+  enrichment (un-confirmed removes it, link stays); notExpense / deleted → release,
+  `ignored`. Re-classifying after enrichment is a stub (`TODO(phase 6)`).
+- **Lifecycle** (hooks inside `store.rs` transactions): soft delete / void →
+  linked txns back to `pending` (`awaitingStatement` / `voided`, enrichment
+  removed); contra merge → links follow the superseded entry to the survivor
+  (unenriched when the survivor already carries another txn's); unmerge leaves
+  links; restore re-matches the ledger/date.
+- **Match work list** (Devices): tied matches (pick one of the candidate entries)
+  and unmatched / foreign-currency rows (link by hand from the free entries of that
+  ledger ±7 days, or **Dismiss…** with a required comment → `ignored`, reason
+  `dismissed`, `dismissed_comment`) — `mobile_match_work_list`,
+  `mobile_txn_candidates`, `mobile_link_manual`, `mobile_dismiss_txn`.
 
 ## Intercompany accounts (Settings → Intercompany Accounts)
 

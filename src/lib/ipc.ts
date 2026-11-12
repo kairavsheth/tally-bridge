@@ -72,7 +72,9 @@ import type {
   InstrumentClass,
   TradeVoucherResult,
   VoucherResult,
+  EntryRef,
   MobileDevice,
+  MobileMatchItem,
   MobilePairStart,
   MobilePairStatus,
   MobileSyncStatus,
@@ -788,4 +790,23 @@ export function mobileBindAccount(
   ledgerGuid: string
 ): Promise<void> {
   return invoke("mobile_bind_account", { company, institution, kind, tail, ledgerGuid });
+}
+
+/** Tied matches and unmatched / foreign-currency phone transactions. */
+export function mobileMatchWorkList(): Promise<MobileMatchItem[]> {
+  return invoke("mobile_match_work_list");
+}
+
+/** Free statement entries a transaction can be linked to by hand (its account, ±7 days). */
+export function mobileTxnCandidates(uuid: string): Promise<EntryRef[]> {
+  return invoke("mobile_txn_candidates", { uuid });
+}
+
+export function mobileLinkManual(uuid: string, entryId: number): Promise<void> {
+  return invoke("mobile_link_manual", { uuid, entryId });
+}
+
+/** Dismiss from the work list (status ignored, reason dismissed); a comment is required. */
+export function mobileDismissTxn(uuid: string, comment: string): Promise<void> {
+  return invoke("mobile_dismiss_txn", { uuid, comment });
 }

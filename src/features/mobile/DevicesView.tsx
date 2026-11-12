@@ -2,12 +2,17 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { Combobox, type ComboOption } from "../../components/Combobox";
 import { Modal } from "../../components/Modal";
 import { useDialogs } from "../../components/dialogs";
+import { TxnRef, txnRefText } from "../../components/TxnRef";
 import { useCompanyNames } from "../../lib/companies";
 import {
   fetchCompanies,
   fetchLedgers,
   mobileBindAccount,
   mobileDevices,
+  mobileDismissTxn,
+  mobileLinkManual,
+  mobileMatchWorkList,
+  mobileTxnCandidates,
   mobilePairStart,
   mobilePairStatus,
   mobileRevokeDevice,
@@ -15,7 +20,9 @@ import {
   mobileUnboundAccounts,
 } from "../../lib/ipc";
 import type {
+  EntryRef,
   MobileDevice,
+  MobileMatchItem,
   MobilePairStart,
   MobileSyncStatus,
   MobileUnboundAccount,
@@ -67,16 +74,23 @@ export function DevicesView() {
   const [status, setStatus] = useState<MobileSyncStatus | null>(null);
   const [devices, setDevices] = useState<MobileDevice[]>([]);
   const [work, setWork] = useState<MobileUnboundAccount[]>([]);
+  const [matches, setMatches] = useState<MobileMatchItem[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [pairing, setPairing] = useState(false);
 
   const reload = async () => {
     try {
-      const [s, d, w] = await Promise.all([mobileSyncStatus(), mobileDevices(), mobileUnboundAccounts()]);
+      const [s, d, w, m] = await Promise.all([
+        mobileSyncStatus(),
+        mobileDevices(),
+        mobileUnboundAccounts(),
+        mobileMatchWorkList(),
+      ]);
       setStatus(s);
       setDevices(d);
       setWork(w);
+      setMatches(m);
       setError(null);
     } catch (e) {
       setError(String(e));
@@ -190,6 +204,12 @@ export function DevicesView() {
       <h3>Work list — accounts to bind</h3>
       {loaded && work.length === 0 && <p class="placeholder">Nothing waiting. Accounts the phones report show up here until each is bound to a ledger.</p>}
       {work.length > 0 && <WorkList work={work} onBound={reload} onError={setError} />}
+
+      <h3>Work list — transactions to match</h3>
+      {loaded && matches.length === 0 && (
+        <p class="placeholder">No tied or unmatched phone transactions.</p>
+      )}
+      {matches.length > 0 && <MatchWorkList items={matches} onChanged={reload} onError={setError} />}
 
       <PairModal open={pairing} onClose={() => setPairing(false)} onPaired={reload} />
     </section>
@@ -318,6 +338,128 @@ function WorkList(props: {
                 <button class="primary" disabled={!value || busy === k} onClick={() => bind(a)}>
                   Bind
                 </button>
+              </td>
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
+  );
+}
+
+function fmtMoney(paise: number, currency: string): string {
+  const n = (paise / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return currency === "INR" ? `₹${n}` : `${n} ${currency}`;
+}
+
+const REASON_LABELS: Record<string, string> = {
+  tie: "Several statement rows fit",
+  noCandidate: "No statement row found",
+  foreignCurrency: "Foreign currency — match by hand",
+};
+
+/** Tied matches (pick the entry) and unmatched rows (link by hand or dismiss). */
+function MatchWorkList(props: {
+  items: MobileMatchItem[];
+  onChanged: () => void;
+  onError: (e: string) => void;
+}) {
+  const { prompt } = useDialogs();
+  const [busy, setBusy] = useState<string | null>(null);
+  // Free candidates loaded on demand for an unmatched row.
+  const [open, setOpen] = useState<Record<string, EntryRef[]>>({});
+
+  const run = async (uuid: string, f: () => Promise<void>) => {
+    setBusy(uuid);
+    try {
+      await f();
+      setOpen((o) => {
+        const { [uuid]: _gone, ...rest } = o;
+        return rest;
+      });
+      props.onChanged();
+    } catch (e) {
+      props.onError(String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const showCandidates = async (uuid: string) => {
+    try {
+      setOpen((o) => ({ ...o, [uuid]: [] }));
+      const c = await mobileTxnCandidates(uuid);
+      setOpen((o) => ({ ...o, [uuid]: c }));
+    } catch (e) {
+      props.onError(String(e));
+    }
+  };
+
+  const dismiss = async (it: MobileMatchItem) => {
+    const comment = await prompt({
+      title: "Dismiss transaction",
+      message: `${it.counterparty ?? "Transaction"} · ${fmtMoney(it.amount, it.currency)} · ${it.entryDate} will leave the work list and stay unlinked. Why?`,
+      placeholder: "e.g. cash refund, not in this statement",
+      confirmLabel: "Dismiss",
+      required: true,
+    });
+    if (comment == null) return;
+    run(it.uuid, () => mobileDismissTxn(it.uuid, comment.trim()));
+  };
+
+  const link = (it: MobileMatchItem, e: EntryRef) => run(it.uuid, () => mobileLinkManual(it.uuid, e.id));
+
+  return (
+    <table class="txn-table">
+      <thead>
+        <tr>
+          <th>Transaction</th>
+          <th>Device</th>
+          <th>Why</th>
+          <th>Statement entries</th>
+        </tr>
+      </thead>
+      <tbody>
+        {props.items.map((it) => {
+          const loaded = open[it.uuid];
+          const choices = it.status === "ambiguous" ? it.candidates : loaded;
+          return (
+            <tr key={it.uuid}>
+              <td>
+                <div>
+                  {it.counterparty ?? "—"} · {fmtMoney(it.amount, it.currency)} {it.deposit ? "Cr" : "Dr"}
+                </div>
+                <div class="muted small">
+                  {it.entryDate} · {it.ledgerName ?? "?"}
+                  {it.accountTail ? ` ····${it.accountTail}` : ""}
+                  {it.reference ? ` · ref ${it.reference}` : ""}
+                </div>
+              </td>
+              <td>
+                {it.deviceName}
+                <div class="muted small">{it.person}</div>
+              </td>
+              <td>{REASON_LABELS[it.reason ?? ""] ?? it.reason ?? it.status}</td>
+              <td>
+                {choices && choices.length === 0 && loaded && <span class="muted">No free entries within 7 days.</span>}
+                {choices?.map((e) => (
+                  <div key={e.id} class="btn-row">
+                    <TxnRef r={e} />
+                    <button class="link-btn" disabled={busy === it.uuid} title={txnRefText(e)} onClick={() => link(it, e)}>
+                      Link this
+                    </button>
+                  </div>
+                ))}
+                <div class="btn-row">
+                  {it.status !== "ambiguous" && !loaded && (
+                    <button class="link-btn" onClick={() => showCandidates(it.uuid)}>
+                      Link to an entry…
+                    </button>
+                  )}
+                  <button class="link-btn" disabled={busy === it.uuid} onClick={() => dismiss(it)}>
+                    Dismiss…
+                  </button>
+                </div>
               </td>
             </tr>
           );
