@@ -93,15 +93,15 @@ pub fn plan_txn_push(
 }
 
 /// Order in which a page's txns are processed: request order, except that rows
-/// sharing a uuid are grouped at the uuid's first position and sorted by rev
-/// (the lower is then `stale`). Returns indices into `txns`.
+/// sharing a uuid are grouped at the uuid's first position, highest rev first,
+/// so the lower ones come out `stale` (PROTOCOL.md section 5: "the lower is stale"). Returns indices into `txns`.
 pub fn processing_order(txns: &[Txn]) -> Vec<usize> {
     let mut first: std::collections::HashMap<&str, usize> = Default::default();
     for (i, t) in txns.iter().enumerate() {
         first.entry(t.uuid.as_str()).or_insert(i);
     }
     let mut idx: Vec<usize> = (0..txns.len()).collect();
-    idx.sort_by_key(|&i| (first[txns[i].uuid.as_str()], txns[i].rev, i));
+    idx.sort_by_key(|&i| (first[txns[i].uuid.as_str()], std::cmp::Reverse(txns[i].rev), i));
     idx
 }
 
@@ -365,10 +365,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn duplicate_uuids_in_page_sort_by_rev_at_first_position() {
+    fn duplicate_uuids_in_page_highest_rev_first_at_first_position() {
         let mut other = txn(1);
         other.uuid = "0e5c8d73-2a9b-4f16-8c4e-6b1d7f2a9c35".into();
         let page = vec![txn(3), other, txn(2)];
-        assert_eq!(processing_order(&page), vec![2, 0, 1]);
+        assert_eq!(processing_order(&page), vec![0, 2, 1]);
     }
 }

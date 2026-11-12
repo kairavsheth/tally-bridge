@@ -11,6 +11,7 @@ pub mod daybook;
 pub mod intercompany;
 pub mod ipo;
 pub mod learn;
+pub mod mobile;
 mod migrations;
 pub mod store;
 pub mod trades;
