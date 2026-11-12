@@ -1,0 +1,43 @@
+{
+  "description": "Maps the SMS engine's ParsedExpenseMessage.transactionType to a transaction direction. Source: com.expenseengine.sms.model.ParsedExpenseMessage (field `transactionType`, from rules.json `data_fields.transaction_type` or a `transaction_type_rule` discriminator option) and ParsedExpenseMessage.flags (a Map<String,Boolean>; key `income`, set from rules.json `pos_type_rules[].income_flag_override`).",
+  "engineFields": {
+    "transactionType": "ParsedExpenseMessage.transactionType (String, may be null)",
+    "incomeFlag": "ParsedExpenseMessage.flags[\"income\"] (Boolean, absent unless a pos_type_rules option sets income_flag_override)"
+  },
+  "directions": ["cr", "dr", "notTransaction"],
+  "types": {
+    "credit": "cr",
+    "credit_atm": "cr",
+    "net_banking": "dr",
+    "upi": "dr",
+    "credit_card": "dr",
+    "debit_card": "dr",
+    "debit_atm": "dr",
+    "debit_prepaid": "dr",
+    "cheque": "dr",
+    "bill_pay": "dr",
+    "ecs": "dr",
+    "balance": "notTransaction",
+    "default": "dr"
+  },
+  "nullType": "dr",
+  "incomeFlagRule": "If flags[\"income\"] is true and the table result is not notTransaction, the direction is cr regardless of transactionType. flags[\"income\"] == false or absent changes nothing. A balance message stays notTransaction even with the income flag.",
+  "unknownTypeRule": "A transactionType not listed here is treated like `default` (dr) and should be logged by the phone for review.",
+  "notes": [
+    "credit_atm appears in rules.json (5 patterns) but is not in the plan's list; it is a cash deposit, so cr. Judgment call, review.",
+    "A null transactionType (patterns that rely on transaction_type_rule discriminators that did not match) falls back to nullType.",
+    "credit_card means a card spend (debit of the card account), not a credit to it; the direction is dr. Card refunds are expected to arrive as `credit` or via the income flag.",
+    "Verify against the owner's real SMS corpus in phase 2 before trusting this table."
+  ],
+  "cases": [
+    {"transactionType": "credit", "income": null, "expected": "cr"},
+    {"transactionType": "upi", "income": null, "expected": "dr"},
+    {"transactionType": "upi", "income": true, "expected": "cr"},
+    {"transactionType": "credit_card", "income": false, "expected": "dr"},
+    {"transactionType": "balance", "income": null, "expected": "notTransaction"},
+    {"transactionType": "balance", "income": true, "expected": "notTransaction"},
+    {"transactionType": null, "income": null, "expected": "dr"},
+    {"transactionType": "default", "income": null, "expected": "dr"},
+    {"transactionType": "something_new", "income": null, "expected": "dr"}
+  ]
+}
