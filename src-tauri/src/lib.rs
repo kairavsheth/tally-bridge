@@ -45,6 +45,15 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(state::AppState::new())
+        .setup(|app| {
+            use tauri::Manager;
+            // Mobile sync listener: only when a sync identity already exists.
+            if let Ok(dir) = app.path().app_data_dir() {
+                let state = app.state::<state::AppState>();
+                sync::start_if_enabled(&state.sync, &dir, &state.db);
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::auth::auth_status,
             commands::auth::list_fido_devices,

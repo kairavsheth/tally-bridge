@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use zeroize::Zeroizing;
 
@@ -11,7 +11,9 @@ use crate::tally::TallyClient;
 pub struct AppState {
     /// Encrypted database connection. `None` until the user authenticates
     /// (the passkey ceremony releases the SQLCipher key and opens the DB).
-    pub db: Mutex<Option<rusqlite::Connection>>,
+    pub db: Arc<Mutex<Option<rusqlite::Connection>>>,
+    /// Mobile-sync listener (runs locked or unlocked; see `sync`).
+    pub sync: crate::sync::SyncHandle,
     /// Unwrapped master key, kept only while unlocked so additional
     /// authenticators can be enrolled (wrapping a new copy needs the
     /// plaintext key). Zeroized when dropped on lock.
@@ -40,7 +42,8 @@ pub struct PendingTradeFile {
 impl AppState {
     pub fn new() -> Self {
         Self {
-            db: Mutex::new(None),
+            db: Arc::new(Mutex::new(None)),
+            sync: crate::sync::SyncHandle::default(),
             master: Mutex::new(None),
             tally: TallyClient::new(TallyClient::DEFAULT_ENDPOINT),
             pending_trade_files: Mutex::new(HashMap::new()),
