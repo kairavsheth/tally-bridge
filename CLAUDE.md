@@ -6,8 +6,8 @@ vouchers, and push them to Tally through its local XML API (default
 `http://localhost:9000`; the host/port are configurable in **Settings → Tally
 connection**, persisted as `tally.host`/`tally.port` and applied to the live
 `TallyClient` on save and on unlock — see `TallyClient::build_endpoint` /
-`commands::tally::apply_tally_endpoint`). Offline except for explicit,
-user-triggered calls: **Fetch corporate actions** (Import Trades) reads NSE's
+`commands::tally::apply_tally_endpoint`). Offline except for the **mobile-sync LAN listener** (paired phones on the
+local network only — see *Mobile sync*) and explicit, user-triggered calls: **Fetch corporate actions** (Import Trades) reads NSE's
 public corporate-actions feed + security lists, BSE's bhavcopy, and the
 BharatStock API for BSE-only stocks; **Create stock item** reads the same
 exchange lists (see *Corporate actions module*). Bank-side classification
@@ -101,7 +101,8 @@ edit screen; it replaced the Day Book, Alt+D, removed),
 **Alt+A** Corporate Actions (`CorporateActionsView` — fetched corporate actions + their inputs, and the Stock mapping list),
 **Alt+P** Push to Tally (the home/summary + voucher-push screen, `VouchersView`),
 **Alt+U** Push Trades to Tally (the trade-voucher push screen,
-`TradeVouchersView`), **Alt+G** Settings, **Alt+L** Lock.
+`TradeVouchersView`), **Alt+M** Devices (`DevicesView`, Config group — mobile
+pairing + work list), **Alt+G** Settings, **Alt+L** Lock.
 Switching screens remounts the
 view; each screen autofocuses its first control on mount (ImportView focuses
 the Statement file button) — replicate this for new screens.
@@ -1116,6 +1117,36 @@ wired** to it (planned once it proves itself).
 - **Reused for bank entries** by Classify Bank (`daybook::classify`, see
   *Classify Bank (bank auto-classifier)*): same engine, store, chips, slot rows
   and layout.
+
+## Mobile sync (Settings-adjacent: **Alt+M Devices**)
+
+The txnTracker Android app pushes its transactions to the desktop over the LAN;
+wire contract in `docs/mobile-protocol/PROTOCOL.md`. Pieces: `sync/` (daemon),
+`db/mobile.rs` (devices, pairing tokens, `mobile_txns`, account bindings),
+`mobile/` (pure rules; `mobile::pairing` = LAN address filter + QR payload/SVG),
+`commands/mobile.rs` + `features/mobile/DevicesView.tsx`.
+
+- **Daemon**: an HTTPS listener (self-signed cert pinned by the phone, port
+  47563 + up to 10 fallbacks) started at launch whenever `sync_identity.json`
+  exists, and by the first pairing; it runs locked or unlocked. The identity file
+  (beside `vault.json`) holds the cert + key, the device allowlist and the spool
+  **public** key, so the daemon needs no database key. While locked, pushes are
+  sealed into a **spool** (X25519 to the DB-held private key) and replayed on
+  unlock (`sync::install_connection`). mDNS advertises `_tallybridge._tcp`.
+- **Pairing** (`mobile_pair_start(company GUID, person, label)`): ensures the
+  identity, creates a one-time 5-minute token (only its SHA-256 stored) and
+  returns the PROTOCOL §2.1 QR payload (every non-loopback, non-link-local IPv4
+  address) + a server-rendered SVG. The modal polls `mobile_pair_status(pairingId
+  = token hash)` every 2 s (pending / paired / expired). The person is the card
+  holder name used for add-on card checks.
+- **Revoke** (`mobile_revoke_device`, reason required, stored in
+  `devices.revoked_comment`) rewrites the allowlist at once. The device table
+  shows per-device counts by `mobile_txns.status` (pending / unbound / unmatched
+  / tied); tied-match and unmatched resolution come with the matcher (later).
+- **Work list**: unbound accounts (stored phone proposals whose tail didn't match
+  the proposed ledger, plus tails with `unbound` transactions) are bound to one of
+  the company's bank / bank-OD / add-on-card ledgers (`mobile_bind_account`,
+  validated server-side) — which moves its transactions to `pending`.
 
 ## Intercompany accounts (Settings → Intercompany Accounts)
 
