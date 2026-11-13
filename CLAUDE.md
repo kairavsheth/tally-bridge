@@ -1165,12 +1165,21 @@ wire contract in `docs/mobile-protocol/PROTOCOL.md`. Pieces: `sync/` (daemon),
   currency `unmatched`. A changed row gets a new `seq`. A later rev: matcher facts
   changed → release (strip enrichment) then re-match; input only → re-sync
   enrichment (un-confirmed removes it, link stays); notExpense / deleted → release,
-  `ignored`. Re-classifying after enrichment is a stub (`TODO(phase 6)`).
+  `ignored`. Re-classifying after enrichment is implemented
+  (`db::mobile_match::reclassify_after_enrichment`, see *Classify Bank*): inside
+  `run_matching` the enriched entry ids are collected and classified **once** at the
+  end of the outermost run (one `classify_entries` call, one shared `Cache`).
+  The row's `match_ledger_guid` (the parent card for an add-on) survives a newer
+  rev that keeps its link; the push lock and `Change.locked` are partner-aware
+  (`store::entry_push_locked`), and `mark_voucher_pushed` stamps a seq on the
+  linked txns (`db::mobile::touch_linked`) so `locked` reaches the phones.
 - **Lifecycle** (hooks inside `store.rs` transactions): soft delete / void →
   linked txns back to `pending` (`awaitingStatement` / `voided`, enrichment
   removed); contra merge → links follow the superseded entry to the survivor
-  (unenriched when the survivor already carries another txn's); unmerge leaves
-  links; restore re-matches the ledger/date.
+  (unenriched when the survivor already carries another txn's); unmerge releases
+  the survivor's txns matched through the revived entry's ledger and re-matches
+  them (they re-link to the revived entry); restore / statement import re-match the
+  ledger over the date range padded by `CANDIDATE_DAYS` (7).
 - **Match work list** (Devices): tied matches (pick one of the candidate entries)
   and unmatched / foreign-currency rows (link by hand from the free entries of that
   ledger ±7 days, or **Dismiss…** with a required comment → `ignored`, reason
@@ -1844,7 +1853,7 @@ import assign nothing — the expense import will become pure matching).
   Company B" at once (and `crossPostCompany` pre-picks it) — never applied
   except through `convert_bank_entry` on accept. After every enrichment write
   or removal `db::mobile_match::reclassify_after_enrichment` runs
-  `commands::bank_classify::classify_entries(conn, ids, rerun = true)` (the
+  `db::bank_classify::classify_entries(conn, ids, rerun = true)` (the
   reusable, Tally-free body of `classify_bank_entries`; errors are logged and
   undone, never fail matching) — reviewed slots are untouched, values land as
   `auto`. The phone teaches the learner nothing (no `db::learn::record` in the
