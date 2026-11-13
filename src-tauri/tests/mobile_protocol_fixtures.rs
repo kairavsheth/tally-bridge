@@ -149,6 +149,6 @@ fn merchant_key_cases_parse() {
     assert!(cases.len() >= 25);
     for c in cases {
         has(c, &["input", "expected", "note"], "case");
-        assert!(c["expected"].as_str().map_or(false, |s| !s.is_empty()));
+        assert!(c["expected"].as_str().is_some_and(|s| !s.is_empty()));
     }
 }

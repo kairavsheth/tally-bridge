@@ -270,7 +270,8 @@ pub(crate) mod tests {
     #[test]
     fn each_matcher_fact_triggers_rematch() {
         let h = head("d1", 1);
-        let muts: Vec<Box<dyn Fn(&mut Facts)>> = vec![
+        type Mutation = Box<dyn Fn(&mut Facts)>;
+        let muts: Vec<Mutation> = vec![
             Box::new(|f| f.institution = Some("ICICI".into())),
             Box::new(|f| f.account_tail = Some("9999".into())),
             Box::new(|f| f.account_kind = AccountKind::Bank),

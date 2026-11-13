@@ -43,7 +43,7 @@ pub fn find_transaction_region(rows: &[Vec<String>]) -> Option<Region> {
     // The trailing summary block is likewise excluded (it carries no date).
     let mut indices = (0..rows.len()).filter(|&i| rows[i].len() == width && transaction_like(&rows[i]));
     let start = indices.next()?;
-    let end = indices.last().unwrap_or(start) + 1;
+    let end = indices.next_back().unwrap_or(start) + 1;
 
     // Header: nearest header-looking row just above the body.
     let header = (start.saturating_sub(6)..start)
