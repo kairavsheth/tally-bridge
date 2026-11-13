@@ -480,6 +480,8 @@ function PairModal(props: { open: boolean; onClose: () => void; onPaired: () => 
   const [started, setStarted] = useState<MobilePairStart | null>(null);
   const [now, setNow] = useState(Date.now());
   const done = useRef(false);
+  const openRef = useRef(props.open);
+  openRef.current = props.open;
 
   const loadCompanies = async (refresh: boolean) => {
     try {
@@ -493,7 +495,12 @@ function PairModal(props: { open: boolean; onClose: () => void; onPaired: () => 
 
   // Fresh form each time the dialog opens.
   useEffect(() => {
-    if (!props.open) return;
+    if (!props.open) {
+      // Closed (cancelled or paired): drop the code so no poll outlives the dialog.
+      done.current = true;
+      setStarted(null);
+      return;
+    }
     setStarted(null);
     setError(null);
     setBusy(false);
@@ -503,12 +510,15 @@ function PairModal(props: { open: boolean; onClose: () => void; onPaired: () => 
 
   // Countdown + status polling while a code is showing.
   useEffect(() => {
-    if (!started) return;
+    if (!started || !props.open) return;
+    let cancelled = false;
     const tick = setInterval(() => setNow(Date.now()), 1000);
     const poll = setInterval(async () => {
-      if (done.current) return;
+      if (done.current || cancelled) return;
       try {
         const s = await mobilePairStatus(started.pairingId);
+        // The dialog may have closed while the request was in flight.
+        if (cancelled || done.current || !openRef.current) return;
         if (s.status === "paired") {
           done.current = true;
           props.onClose();
@@ -522,10 +532,11 @@ function PairModal(props: { open: boolean; onClose: () => void; onPaired: () => 
       }
     }, POLL_MS);
     return () => {
+      cancelled = true;
       clearInterval(tick);
       clearInterval(poll);
     };
-  }, [started]);
+  }, [started, props.open]);
 
   const start = async () => {
     if (!company) return setError("Choose the company this phone belongs to.");
@@ -534,6 +545,7 @@ function PairModal(props: { open: boolean; onClose: () => void; onPaired: () => 
     setError(null);
     try {
       const s = await mobilePairStart(company, person.trim(), label.trim() || null);
+      if (!openRef.current) return; // cancelled while the code was being made
       done.current = false;
       setNow(Date.now());
       setStarted(s);
