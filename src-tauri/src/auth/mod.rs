@@ -469,52 +469,31 @@ mod tests {
     }
 
     #[test]
-    fn initialize_then_unlock_roundtrip() {
+    fn initialize_then_unlock_roundtrip_and_only_once() {
         let dir = tempfile::tempdir().unwrap();
         let outcome = init_with_dev_secret(dir.path());
         assert!(is_initialized(dir.path()));
         let again = unlock(dir.path(), &UnlockOptions::default(), None).unwrap();
         assert_eq!(*outcome.master, *again);
-    }
-
-    #[test]
-    fn initialize_twice_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        init_with_dev_secret(dir.path());
         let dev = source::DevSecretSource::ensure(dir.path()).unwrap();
-        assert!(initialize_with_primary(dir.path(), &dev).is_err());
+        assert!(initialize_with_primary(dir.path(), &dev).is_err(), "a second setup is refused");
     }
 
     #[test]
-    fn recovery_code_unlocks_even_with_messy_formatting() {
+    fn a_lost_device_key_needs_the_recovery_code() {
         let dir = tempfile::tempdir().unwrap();
         let outcome = init_with_dev_secret(dir.path());
         // Break the primary so only the recovery path can succeed.
         std::fs::write(dir.path().join(source::DEV_SECRET_FILE), [7u8; 32]).unwrap();
-
-        let messy = outcome.recovery_code.to_lowercase().replace('-', " ");
-        let opts = UnlockOptions { pin: None, recovery_code: Some(messy) };
-        let master = unlock(dir.path(), &opts, None).unwrap();
-        assert_eq!(*outcome.master, *master);
-    }
-
-    #[test]
-    fn wrong_recovery_code_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        init_with_dev_secret(dir.path());
-        let opts = UnlockOptions {
-            pin: None,
-            recovery_code: Some("ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ23-4567".into()),
-        };
-        assert!(unlock(dir.path(), &opts, None).is_err());
-    }
-
-    #[test]
-    fn unlock_fails_with_wrong_device_secret() {
-        let dir = tempfile::tempdir().unwrap();
-        init_with_dev_secret(dir.path());
-        std::fs::write(dir.path().join(source::DEV_SECRET_FILE), [7u8; 32]).unwrap();
         assert!(unlock(dir.path(), &UnlockOptions::default(), None).is_err());
+
+        let with_code = |code: String| UnlockOptions { pin: None, recovery_code: Some(code) };
+        let wrong = with_code("ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ23-4567".into());
+        assert!(unlock(dir.path(), &wrong, None).is_err());
+        // The right code works even with messy formatting.
+        let messy = with_code(outcome.recovery_code.to_lowercase().replace('-', " "));
+        let master = unlock(dir.path(), &messy, None).unwrap();
+        assert_eq!(*outcome.master, *master);
     }
 
     #[test]

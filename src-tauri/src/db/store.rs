@@ -3148,54 +3148,39 @@ pub(crate) mod tests {
         }
     }
 
-    fn cache_two_bank_ledgers(conn: &Connection) {
-        let led = |guid: &str, name: &str, acct: &str| crate::models::TallyLedger {
+    /// A cached ledger under `parent`; the bank / cash flags follow the parent.
+    fn ledger(guid: &str, name: &str, parent: &str) -> crate::models::TallyLedger {
+        crate::models::TallyLedger {
             guid: guid.into(),
             name: name.into(),
-            parent: Some("Bank Accounts".into()),
-            is_bank: true,
-            is_cash: false,
-            is_od: false,
-            roles: vec![],
-            bank_account_no: Some(acct.into()),
-            opening_balance: None,
-            closing_balance: None,
-            link_group: None,
-            linked_company_guid: None,
-            linked_ledger_guid: None,
-            parent_card_ledger_guid: None,
-        };
+            parent: Some(parent.into()),
+            is_bank: parent.starts_with("Bank"),
+            is_cash: parent == "Cash-in-Hand",
+            ..Default::default()
+        }
+    }
+
+    /// A bank ledger with an account number.
+    fn bank(guid: &str, name: &str, acct: &str) -> crate::models::TallyLedger {
+        crate::models::TallyLedger { bank_account_no: Some(acct.into()), ..ledger(guid, name, "Bank Accounts") }
+    }
+
+    fn cache_two_bank_ledgers(conn: &Connection) {
         crate::db::cache::upsert_ledgers(
             conn,
             "Demo Co",
-            &[led("bank-guid-1", "A Bank", "1000000001111"), led("bank-guid-2", "B Bank", "2000000002222")],
+            &[bank("bank-guid-1", "A Bank", "1000000001111"), bank("bank-guid-2", "B Bank", "2000000002222")],
         )
         .unwrap();
     }
 
     /// Cache an extra bank ledger in another company (for fund-transfer tests).
     fn cache_other_company_bank(conn: &Connection) {
-        crate::db::cache::upsert_ledgers(
-            conn,
-            "Company B",
-            &[crate::models::TallyLedger {
-                guid: "co-b-od".into(),
-                name: "B OD A/c".into(),
-                parent: Some("Bank OD A/c".into()),
-                is_bank: true,
-                is_cash: false,
-                is_od: false,
-                roles: vec![],
-                bank_account_no: Some("9988776655443322".into()),
-                opening_balance: None,
-                closing_balance: None,
-                link_group: None,
-                linked_company_guid: None,
-                linked_ledger_guid: None,
-                parent_card_ledger_guid: None,
-            }],
-        )
-        .unwrap();
+        let od = crate::models::TallyLedger {
+            bank_account_no: Some("9988776655443322".into()),
+            ..ledger("co-b-od", "B OD A/c", "Bank OD A/c")
+        };
+        crate::db::cache::upsert_ledgers(conn, "Company B", &[od]).unwrap();
     }
 
     fn co_args(company: &str, guid: &str, name: &str, hash: &str, rows: Vec<ConfirmRow>) -> ConfirmImportArgs {
@@ -3242,7 +3227,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn bank_side_is_locked_on_correct_side() {
+    fn bank_side_is_locked_and_the_open_side_is_set_and_cleared() {
         let mut conn = crate::db::open_in_memory().unwrap();
         let r = save_import(
             &mut conn,
@@ -3252,18 +3237,25 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(r.saved, 2);
 
-        let (dg, dl, cg, cl): (Option<String>, i64, Option<String>, i64) = conn
-            .query_row(
-                "SELECT debit_ledger_guid, debit_locked, credit_ledger_guid, credit_locked
-                 FROM ledger_entries WHERE json_extract(metadata,'$.statementNarration')='SALARY'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .unwrap();
-        assert_eq!(dg.as_deref(), Some("bank-guid-1"));
-        assert_eq!(dl, 1); // bank (debit) locked
-        assert_eq!(cg, None);
-        assert_eq!(cl, 0);
+        // Deposit: the bank is the locked debit; the credit is open.
+        let salary = get_entry(&conn, id_of(&conn, "SALARY")).unwrap().unwrap();
+        assert_eq!(salary.debit_ledger_guid.as_deref(), Some("bank-guid-1"));
+        assert!(salary.debit_locked && !salary.credit_locked);
+        assert_eq!(salary.credit_ledger_guid, None);
+        // Import starts the editable narration blank and keeps the original.
+        assert_eq!(salary.narration, "");
+        assert_eq!(salary.statement_narration.as_deref(), Some("SALARY"));
+        set_counterpart(&conn, salary.id, "led-rev", "Some Income").unwrap();
+        let salary = get_entry(&conn, salary.id).unwrap().unwrap();
+        assert_eq!((salary.credit_ledger_guid.as_deref(), salary.status.as_str()), (Some("led-rev"), "valid"));
+
+        // Withdrawal: the open side is the debit; clearing it reopens the entry.
+        let atm = id_of(&conn, "ATM");
+        set_counterpart(&conn, atm, "led-x", "Cash").unwrap();
+        assert_eq!(get_entry(&conn, atm).unwrap().unwrap().status, "valid");
+        clear_counterpart(&conn, atm).unwrap();
+        let e = get_entry(&conn, atm).unwrap().unwrap();
+        assert_eq!((e.status.as_str(), e.debit_ledger_guid), ("incomplete", None));
     }
 
     #[test]
@@ -3380,66 +3372,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn idempotency_blocks_a_second_active_copy() {
+    fn one_active_copy_per_identity_unless_overridden() {
         let mut conn = crate::db::open_in_memory().unwrap();
-        save_import(&mut conn, &args(vec![row(100, "X", "dup")]), &[]).unwrap();
-        let mut a = args(vec![row(100, "X", "dup")]);
+        let key = "bank-guid-1|H|dup";
+        save_import(&mut conn, &args(vec![row(100, "X", key)]), &[]).unwrap();
+        // The preview sees the overlap through the account's active keys.
+        assert!(active_dedupe_keys(&conn, "bank-guid-1").unwrap().contains_key(key));
+        let mut a = args(vec![row(100, "X", key)]);
         a.file_hash = "hash-2".into();
         // Same active dedupe_key -> unique index violation.
         assert!(save_import(&mut conn, &a, &[]).is_err());
-    }
-
-    #[test]
-    fn overlap_is_visible_via_active_dedupe_keys() {
-        let mut conn = crate::db::open_in_memory().unwrap();
-        save_import(&mut conn, &args(vec![row(100, "X", "bank-guid-1|H|k")]), &[]).unwrap();
-        let keys = active_dedupe_keys(&conn, "bank-guid-1").unwrap();
-        assert!(keys.contains_key("bank-guid-1|H|k"));
-    }
-
-    #[test]
-    fn override_duplicate_imports_active_without_collision() {
-        let mut conn = crate::db::open_in_memory().unwrap();
-        save_import(&mut conn, &args(vec![row(100, "X", "dup")]), &[]).unwrap();
-        let mut a = args(vec![row(100, "X", "dup")]);
-        a.file_hash = "hash-2".into();
+        // A duplicate kept on purpose imports active, without colliding.
         a.rows[0].override_duplicate = true;
         a.rows[0].comment = Some("genuinely a second payment".into());
-        let r = save_import(&mut conn, &a, &[]).unwrap();
-        assert_eq!(r.saved, 1);
+        assert_eq!(save_import(&mut conn, &a, &[]).unwrap().saved, 1);
     }
 
     #[test]
-    fn set_counterpart_refused_on_locked_side() {
-        let mut conn = crate::db::open_in_memory().unwrap();
-        save_import(&mut conn, &args(vec![row(50_000, "DEP", "k1")]), &[]).unwrap();
-        let id: i64 = conn.query_row("SELECT id FROM ledger_entries", [], |r| r.get(0)).unwrap();
-        // Deposit: debit side is the locked bank; credit is open and settable.
-        set_counterpart(&conn, id, "led-rev", "Some Income").unwrap();
-        let (cg, status): (Option<String>, String) = conn
-            .query_row("SELECT credit_ledger_guid, status FROM ledger_entries", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .unwrap();
-        assert_eq!(cg.as_deref(), Some("led-rev"));
-        assert_eq!(status, "valid");
-    }
-
-    #[test]
-    fn soft_delete_requires_comment() {
-        let mut conn = crate::db::open_in_memory().unwrap();
-        save_import(&mut conn, &args(vec![row(100, "X", "k1")]), &[]).unwrap();
-        let id: i64 = conn.query_row("SELECT id FROM ledger_entries", [], |r| r.get(0)).unwrap();
-        assert!(soft_delete(&conn, id, "  ").is_err());
-        soft_delete(&conn, id, "entered twice").unwrap();
-        let deleted: i64 = conn
-            .query_row("SELECT deleted FROM ledger_entries WHERE id=?1", [id], |r| r.get(0))
-            .unwrap();
-        assert_eq!(deleted, 1);
-    }
-
-    #[test]
-    fn contra_partner_matched_across_accounts() {
+    fn contra_partner_matched_across_accounts_on_the_same_amount() {
         let mut conn = crate::db::open_in_memory().unwrap();
         cache_two_bank_ledgers(&conn);
 
@@ -3458,6 +3408,10 @@ pub(crate) mod tests {
         .unwrap();
         assert!(partner.is_some());
         assert_eq!(partner.unwrap().1, "B Bank");
+        // A different amount is not the opposite side.
+        let none = find_contra_partner(&conn, "bank-guid-2", NaiveDate::from_ymd_opt(2026, 5, 1).unwrap(), -99_999)
+            .unwrap();
+        assert!(none.is_none());
     }
 
     #[test]
@@ -3522,23 +3476,7 @@ pub(crate) mod tests {
     fn known_external_accounts_excludes_current_company() {
         let conn = crate::db::open_in_memory().unwrap();
         cache_two_bank_ledgers(&conn); // both in "Demo Co"
-        let led = crate::models::TallyLedger {
-            guid: "co-b-od".into(),
-            name: "B OD A/c".into(),
-            parent: Some("Bank OD A/c".into()),
-            is_bank: true,
-            is_cash: false,
-            is_od: false,
-            roles: vec![],
-            bank_account_no: Some("9988776655443322".into()),
-            opening_balance: None,
-            closing_balance: None,
-            link_group: None,
-            linked_company_guid: None,
-            linked_ledger_guid: None,
-            parent_card_ledger_guid: None,
-        };
-        crate::db::cache::upsert_ledgers(&conn, "Company B", &[led]).unwrap();
+        cache_other_company_bank(&conn);
 
         // From Demo Co's perspective, only Company B's account is external.
         let ext = known_external_accounts(&conn, "Demo Co").unwrap();
@@ -3554,24 +3492,6 @@ pub(crate) mod tests {
         );
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].ledger_guid, "co-b-od");
-    }
-
-    #[test]
-    fn no_contra_partner_when_amount_differs() {
-        let mut conn = crate::db::open_in_memory().unwrap();
-        cache_two_bank_ledgers(&conn);
-        let mut b_in = row(50_000, "NEFT FROM A/C XXXX1111", "k-b");
-        b_in.txn_date = NaiveDate::from_ymd_opt(2026, 5, 1).unwrap();
-        save_import(&mut conn, &bank_args("bank-guid-2", "B Bank", "h-b", vec![b_in]), &[]).unwrap();
-        // Different amount -> no match.
-        let none = find_contra_partner(
-            &conn,
-            "bank-guid-2",
-            NaiveDate::from_ymd_opt(2026, 5, 1).unwrap(),
-            -99_999,
-        )
-        .unwrap();
-        assert!(none.is_none());
     }
 
     #[test]
@@ -3612,10 +3532,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn potential_contra_leaves_a_signature() {
+    fn signature_auto_merges_when_other_side_imported_later() {
         let mut conn = crate::db::open_in_memory().unwrap();
         cache_two_bank_ledgers(&conn);
-        // A pays B; B not imported yet.
+        // A pays B and names B; B not present yet -> a potential contra that
+        // leaves a signature.
         let t = transfer("contra", "bank-guid-2", "Demo Co", None);
         let r = save_import(
             &mut conn,
@@ -3623,24 +3544,9 @@ pub(crate) mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(r.contra_flagged, 1);
-        assert_eq!(r.merged, 0);
+        assert_eq!((r.contra_flagged, r.merged), (1, 0));
         assert_eq!(sig_count(&conn), 1);
         assert_eq!(status_of(&conn, "TFR TO B").0, "potential");
-    }
-
-    #[test]
-    fn signature_auto_merges_when_other_side_imported_later() {
-        let mut conn = crate::db::open_in_memory().unwrap();
-        cache_two_bank_ledgers(&conn);
-        // A pays B and names B; B not present yet -> signature.
-        let t = transfer("contra", "bank-guid-2", "Demo Co", None);
-        save_import(
-            &mut conn,
-            &bank_args("bank-guid-1", "A Bank", "h-a", vec![row_t(-50_000, "TFR TO B", "k-a", t)]),
-            &[],
-        )
-        .unwrap();
         // B's deposit does NOT name A, yet the signature links them.
         let r = save_import(
             &mut conn,
@@ -3669,29 +3575,13 @@ pub(crate) mod tests {
         // has left a waiting signature for A. Narration must win: A links to B,
         // NOT to C (which the old signature-first path would have cross-linked).
         let mut conn = crate::db::open_in_memory().unwrap();
-        let led = |guid: &str, name: &str, acct: &str| crate::models::TallyLedger {
-            guid: guid.into(),
-            name: name.into(),
-            parent: Some("Bank Accounts".into()),
-            is_bank: true,
-            is_cash: false,
-            is_od: false,
-            roles: vec![],
-            bank_account_no: Some(acct.into()),
-            opening_balance: None,
-            closing_balance: None,
-            link_group: None,
-            linked_company_guid: None,
-            linked_ledger_guid: None,
-            parent_card_ledger_guid: None,
-        };
         crate::db::cache::upsert_ledgers(
             &conn,
             "Demo Co",
             &[
-                led("bank-guid-1", "A Bank", "1000000001111"),
-                led("bank-guid-2", "B Bank", "2000000002222"),
-                led("bank-guid-3", "C Bank", "3000000003333"),
+                bank("bank-guid-1", "A Bank", "1000000001111"),
+                bank("bank-guid-2", "B Bank", "2000000002222"),
+                bank("bank-guid-3", "C Bank", "3000000003333"),
             ],
         )
         .unwrap();
@@ -3836,84 +3726,20 @@ pub(crate) mod tests {
         crate::db::cache::upsert_ledgers(
             conn,
             "Demo Co",
-            &[
-                crate::models::TallyLedger {
-                    guid: "bank-guid-1".into(),
-                    name: "A Bank".into(),
-                    parent: Some("Bank Accounts".into()),
-                    is_bank: true,
-                    is_cash: false,
-                    is_od: false,
-                    roles: vec![],
-                    bank_account_no: Some("1000000001111".into()),
-                    opening_balance: None,
-                    closing_balance: None,
-                    link_group: None,
-                    linked_company_guid: None,
-                    linked_ledger_guid: None,
-                    parent_card_ledger_guid: None,
-                },
-                crate::models::TallyLedger {
-                    guid: "cash-1".into(),
-                    name: "Cash".into(),
-                    parent: Some("Cash-in-Hand".into()),
-                    is_bank: false,
-                    is_cash: true,
-                    is_od: false,
-                    roles: vec![],
-                    bank_account_no: None,
-                    opening_balance: None,
-                    closing_balance: None,
-                    link_group: None,
-                    linked_company_guid: None,
-                    linked_ledger_guid: None,
-                    parent_card_ledger_guid: None,
-                },
-            ],
+            &[bank("bank-guid-1", "A Bank", "1000000001111"), ledger("cash-1", "Cash", "Cash-in-Hand")],
         )
         .unwrap();
     }
 
     /// Seed a bank ledger plus two Cash-in-Hand ledgers in one company.
     fn cache_bank_and_two_cash(conn: &Connection) {
-        let cash = |guid: &str, name: &str| crate::models::TallyLedger {
-            guid: guid.into(),
-            name: name.into(),
-            parent: Some("Cash-in-Hand".into()),
-            is_bank: false,
-            is_cash: true,
-            is_od: false,
-            roles: vec![],
-            bank_account_no: None,
-            opening_balance: None,
-            closing_balance: None,
-            link_group: None,
-            linked_company_guid: None,
-            linked_ledger_guid: None,
-            parent_card_ledger_guid: None,
-        };
         crate::db::cache::upsert_ledgers(
             conn,
             "Demo Co",
             &[
-                crate::models::TallyLedger {
-                    guid: "bank-guid-1".into(),
-                    name: "A Bank".into(),
-                    parent: Some("Bank Accounts".into()),
-                    is_bank: true,
-                    is_cash: false,
-                    is_od: false,
-                    roles: vec![],
-                    bank_account_no: Some("1000000001111".into()),
-                    opening_balance: None,
-                    closing_balance: None,
-                    link_group: None,
-                    linked_company_guid: None,
-                    linked_ledger_guid: None,
-                    parent_card_ledger_guid: None,
-                },
-                cash("cash-1", "Cash"),
-                cash("cash-2", "Petty Cash"),
+                bank("bank-guid-1", "A Bank", "1000000001111"),
+                ledger("cash-1", "Cash", "Cash-in-Hand"),
+                ledger("cash-2", "Petty Cash", "Cash-in-Hand"),
             ],
         )
         .unwrap();
@@ -3939,18 +3765,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn cash_ledger_lookup_finds_cash_in_hand() {
-        let conn = crate::db::open_in_memory().unwrap();
+    fn cash_contra_confirm_single_ledger_auto_assigns_and_reverts() {
+        let mut conn = crate::db::open_in_memory().unwrap();
         cache_bank_and_cash(&conn);
         let cash = cash_ledgers_for_company(&conn, "Demo Co").unwrap();
         assert_eq!(cash, vec![("cash-1".into(), "Cash".into())]);
         assert_eq!(cash_ledger_for_company(&conn, "Demo Co").unwrap(), Some(("cash-1".into(), "Cash".into())));
-    }
-
-    #[test]
-    fn cash_contra_confirm_single_ledger_auto_assigns_and_reverts() {
-        let mut conn = crate::db::open_in_memory().unwrap();
-        cache_bank_and_cash(&conn);
         let id = import_potential_cash(&mut conn, "h-cash");
 
         // Detected → potential contra, no signature (nothing to wait for).
@@ -4042,40 +3862,23 @@ pub(crate) mod tests {
     /// of a company must be seeded in one call.
     fn seed_intercompany(conn: &Connection) -> i64 {
         use crate::models::{LinkGroupKind, TallyLedger};
-        let led = |guid: &str, name: &str, parent: &str, is_bank: bool, group: Option<LinkGroupKind>| {
-            TallyLedger {
-                guid: guid.into(),
-                name: name.into(),
-                parent: Some(parent.into()),
-                is_bank,
-                is_cash: false,
-                is_od: false,
-                roles: vec![],
-                bank_account_no: None,
-                opening_balance: None,
-                closing_balance: None,
-                link_group: group,
-                linked_company_guid: None,
-                linked_ledger_guid: None,
-                parent_card_ledger_guid: None,
-            }
+        let family = |guid: &str, name: &str| TallyLedger {
+            link_group: Some(LinkGroupKind::FamilyLoan),
+            ..ledger(guid, name, "Family Loans")
         };
         crate::db::cache::upsert_ledgers(
             conn,
             "Demo Co",
-            &[
-                led("bank-guid-1", "A Bank", "Bank Accounts", true, None),
-                led("fam-a", "Loan to B", "Family Loans", false, Some(LinkGroupKind::FamilyLoan)),
-            ],
+            &[ledger("bank-guid-1", "A Bank", "Bank Accounts"), family("fam-a", "Loan to B")],
         )
         .unwrap();
         crate::db::cache::upsert_ledgers(
             conn,
             "Company B",
             &[
-                led("co-b-bank", "B Bank", "Bank Accounts", true, None),
-                led("fam-b", "Loan from A", "Family Loans", false, Some(LinkGroupKind::FamilyLoan)),
-                led("exp-b", "Office Expenses", "Indirect Expenses", false, None),
+                ledger("co-b-bank", "B Bank", "Bank Accounts"),
+                family("fam-b", "Loan from A"),
+                ledger("exp-b", "Office Expenses", "Indirect Expenses"),
             ],
         )
         .unwrap();
@@ -4229,17 +4032,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn import_blank_narration_preserves_original() {
-        let mut conn = crate::db::open_in_memory().unwrap();
-        cache_two_bank_ledgers(&conn);
-        save_import(&mut conn, &args(vec![row(100, "VENDOR PMT", "k1")]), &[]).unwrap();
-        let id = id_of(&conn, "VENDOR PMT");
-        let e = get_entry(&conn, id).unwrap().unwrap();
-        assert_eq!(e.narration, ""); // editable narration starts blank
-        assert_eq!(e.statement_narration.as_deref(), Some("VENDOR PMT")); // original preserved
-    }
-
-    #[test]
     fn entry_detail_zips_headers_with_raw_and_expense() {
         let mut conn = crate::db::open_in_memory().unwrap();
         cache_two_bank_ledgers(&conn);
@@ -4256,20 +4048,6 @@ pub(crate) mod tests {
         assert_eq!(d.statement_columns.len(), 3);
         assert_eq!(d.statement_columns[1].key, "Particulars");
         assert_eq!(d.statement_columns[1].value, "VENDOR PMT");
-    }
-
-    #[test]
-    fn clear_counterpart_resets_open_side() {
-        let mut conn = crate::db::open_in_memory().unwrap();
-        cache_two_bank_ledgers(&conn);
-        save_import(&mut conn, &args(vec![row(-100, "ATM", "k1")]), &[]).unwrap();
-        let id = id_of(&conn, "ATM");
-        set_counterpart(&conn, id, "led-x", "Cash").unwrap();
-        assert_eq!(get_entry(&conn, id).unwrap().unwrap().status, "valid");
-        clear_counterpart(&conn, id).unwrap();
-        let e = get_entry(&conn, id).unwrap().unwrap();
-        assert_eq!(e.status, "incomplete");
-        assert_eq!(e.debit_ledger_guid, None); // withdrawal: open side is debit
     }
 
     fn fc(field: &str, op: &str, value: &str) -> FilterClause {
@@ -4522,29 +4300,13 @@ pub(crate) mod tests {
         let mut conn = crate::db::open_in_memory().unwrap();
         // Two bank ledgers + a non-bank counterpart, in one cache (upsert
         // replaces a company's ledgers wholesale).
-        let led = |guid: &str, name: &str, parent: &str, is_bank: bool| crate::models::TallyLedger {
-            guid: guid.into(),
-            name: name.into(),
-            parent: Some(parent.into()),
-            is_bank,
-            is_cash: crate::group_roles::guess_cash(parent),
-            is_od: false,
-            roles: vec![],
-            bank_account_no: is_bank.then(|| "1000000001111".to_string()),
-            opening_balance: None,
-            closing_balance: None,
-            link_group: None,
-            linked_company_guid: None,
-            linked_ledger_guid: None,
-            parent_card_ledger_guid: None,
-        };
         crate::db::cache::upsert_ledgers(
             &conn,
             "Demo Co",
             &[
-                led("bank-guid-1", "A Bank", "Bank Accounts", true),
-                led("bank-guid-2", "B Bank", "Bank Accounts", true),
-                led("exp-1", "Office Expenses", "Indirect Expenses", false),
+                bank("bank-guid-1", "A Bank", "1000000001111"),
+                bank("bank-guid-2", "B Bank", "1000000001111"),
+                ledger("exp-1", "Office Expenses", "Indirect Expenses"),
             ],
         )
         .unwrap();
@@ -4621,6 +4383,7 @@ pub(crate) mod tests {
         // Restoring an active entry is rejected.
         assert!(restore_entry(&conn, id).is_err());
 
+        assert!(soft_delete(&conn, id, "  ").is_err(), "a deletion needs a reason");
         soft_delete(&conn, id, "oops").unwrap();
         assert!(get_entry(&conn, id).unwrap().unwrap().deleted);
         restore_entry(&conn, id).unwrap();

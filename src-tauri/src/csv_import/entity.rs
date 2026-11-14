@@ -87,13 +87,9 @@ mod tests {
     }
 
     #[test]
-    fn masked_card_number() {
+    fn masked_card_numbers_dashed_or_space_grouped() {
         let r = rows(&["Card Number: 4111-XXXX-XXXX-1111"]);
         assert_eq!(extract(&r).as_deref(), Some("4111-XXXX-XXXX-1111"));
-    }
-
-    #[test]
-    fn space_grouped_masked_card_number() {
         let r = rows(&["Card No: 4375 46XX XXXX 8164"]);
         assert_eq!(extract(&r).as_deref(), Some("4375 46XX XXXX 8164"));
     }

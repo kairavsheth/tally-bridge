@@ -1399,21 +1399,10 @@ mod tests {
 
     fn line(symbol: &str, isin: &str, action: &str, qty: i64, amount: i64) -> TradeLine {
         TradeLine {
-            id: 0,
             isin: Some(isin.into()),
-            symbol: symbol.into(),
-            security_name: None,
-            action: action.into(),
-            corporate_action: None,
-            quantity: qty,
-            rate: 1_000_000,
             amount,
             exchange: Some("NSE".into()),
-            order_no: None,
-            trade_ref: None,
-            stock_item_guid: None,
-            stock_item: symbol.into(),
-            dedupe_key: String::new(),
+            ..crate::test_support::trade_line(0, symbol, action, qty, 1_000_000)
         }
     }
 
@@ -1457,23 +1446,6 @@ mod tests {
     }
 
     #[test]
-    fn a_credit_charge_amount_round_trips_negative() {
-        // A rounding/rebate charge can be a credit (negative amount) rather
-        // than a cost — the trade_charges.amount column must accept it (the
-        // original `CHECK (amount >= 0)` would have rejected this insert).
-        let mut conn = crate::db::open_in_memory().unwrap();
-        let mut g = group("NAVIN", "2024-10-16", vec![
-            line("ASIANPAINT", "INE021A01026", "sell", 5, 1_538_450),
-        ]);
-        g.charges.push(charge("other", "Rounding", -24));
-        save_file(&mut conn, &file("a.xlsx", "hash-credit", vec![g])).unwrap();
-
-        let saved = &list_groups(&conn, false).unwrap()[0];
-        let rounding = saved.charges.iter().find(|c| c.name == "Rounding").unwrap();
-        assert_eq!(rounding.amount, -24);
-    }
-
-    #[test]
     fn save_list_roundtrip_and_file_idempotency() {
         let mut conn = crate::db::open_in_memory().unwrap();
         let mut f = file(
@@ -1484,6 +1456,9 @@ mod tests {
                 line("JSWINFRA", "INE880J01026", "buy", 50, 1_618_750),
             ])],
         );
+        // A rounding/rebate charge can be a credit (negative amount) rather
+        // than a cost — the trade_charges.amount column must accept it.
+        f.groups[0].charges.push(charge("other", "Rounding", -24));
         f.source = Some(("xlsx".into(), b"doc".to_vec()));
         let out = save_file(&mut conn, &f).unwrap();
         assert_eq!(out.saved_groups, 1);
@@ -1495,7 +1470,10 @@ mod tests {
         assert_eq!(g.file_name, "a.xlsx");
         assert_eq!(g.import_id, out.import_id);
         assert_eq!(g.trades.len(), 2);
-        assert_eq!(g.charges.len(), 1);
+        assert_eq!(g.charges.iter().map(|c| (c.name.as_str(), c.amount)).collect::<Vec<_>>(), vec![
+            ("STT", 3400),
+            ("Rounding", -24)
+        ]);
         assert!(g.trades[0].dedupe_key.starts_with("zerodha|gx6889|ine021a01026|2024-10-16|"));
         assert_eq!(source_bytes(&conn, g.id).unwrap(), b"doc", "source kept at save");
 

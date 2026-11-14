@@ -214,21 +214,9 @@ mod tests {
 
     fn line(action: &str, qty: i64, rate: i64, amount: i64) -> TradeLine {
         TradeLine {
-            id: 0,
             isin: Some("INE021A01026".into()),
-            symbol: "ASIANPAINT".into(),
-            security_name: None,
-            action: action.into(),
-            corporate_action: None,
-            quantity: qty,
-            rate,
             amount,
-            exchange: None,
-            order_no: None,
-            trade_ref: None,
-            stock_item_guid: None,
-            stock_item: "ASIANPAINT".into(),
-            dedupe_key: String::new(),
+            ..crate::test_support::trade_line(0, "ASIANPAINT", action, qty, rate)
         }
     }
 
@@ -274,9 +262,19 @@ mod tests {
     }
 
     #[test]
-    fn net_mismatch_is_caught() {
+    fn net_mismatch_is_caught_even_for_a_sub_rupee_charge() {
         let mut g = good();
         g.charges[1].amount = -332; // mis-signed
+        let issues = check_as_of(&file(g), today());
+        assert!(issues.iter().any(|i| i.figures && i.message.contains("net amount")), "{issues:?}");
+
+        // A 0.24 rounding credit read as a cost (as `.abs()` used to do): the
+        // trades-vs-obligation check can't see it, the net check must.
+        let mut g = good();
+        g.charges.push(charge(-24));
+        g.net_obligation = Some(-83_832 + 24);
+        assert_eq!(check_as_of(&file(g.clone()), today()), vec![]);
+        g.charges.last_mut().unwrap().amount = 24;
         let issues = check_as_of(&file(g), today());
         assert!(issues.iter().any(|i| i.figures && i.message.contains("net amount")), "{issues:?}");
     }

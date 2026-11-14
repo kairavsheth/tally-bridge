@@ -494,6 +494,11 @@ mod tests {
 
         let one = ledger_by_guid(&conn, "g1").unwrap().unwrap();
         assert_eq!(one.bank_account_no.as_deref(), Some("50100123456789"));
+
+        // An upsert replaces the company's ledgers wholesale.
+        upsert_ledgers(&conn, "Acme", &[ledger("g4", "B", "Bank Accounts", None)]).unwrap();
+        let (all, _) = read_ledgers(&conn, "Acme", false).unwrap();
+        assert_eq!(all.iter().map(|l| l.guid.as_str()).collect::<Vec<_>>(), vec!["g4"]);
     }
 
     #[test]
@@ -550,16 +555,6 @@ mod tests {
             .query_row("SELECT debit_ledger_name FROM ledger_entries", [], |r| r.get(0))
             .unwrap();
         assert_eq!(shown, "HDFC Bank A/c");
-    }
-
-    #[test]
-    fn upsert_replaces_company_ledgers() {
-        let conn = crate::db::open_in_memory().unwrap();
-        upsert_ledgers(&conn, "Acme", &[ledger("g1", "A", "Bank Accounts", None)]).unwrap();
-        upsert_ledgers(&conn, "Acme", &[ledger("g2", "B", "Bank Accounts", None)]).unwrap();
-        let (all, _) = read_ledgers(&conn, "Acme", false).unwrap();
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].guid, "g2");
     }
 
     #[test]

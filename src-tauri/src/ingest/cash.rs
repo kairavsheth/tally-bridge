@@ -39,15 +39,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_withdrawal_variants() {
+    fn detects_withdrawal_and_deposit_variants() {
         assert!(is_cash_transaction("ATM WDL 12/05 HDFC ATM ANDHERI"));
         assert!(is_cash_transaction("NWD-1234-MUMBAI"));
         assert!(is_cash_transaction("CASH WITHDRAWAL"));
         assert!(is_cash_transaction("Self WD at branch"));
-    }
-
-    #[test]
-    fn detects_deposit_variants() {
         assert!(is_cash_transaction("CASH DEPOSIT BY SELF"));
         assert!(is_cash_transaction("CDM DEP 9988"));
     }

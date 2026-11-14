@@ -33,6 +33,8 @@ mod learn;
 mod models;
 mod state;
 mod tally;
+#[cfg(test)]
+mod test_support;
 mod trades;
 mod vouchers;
 

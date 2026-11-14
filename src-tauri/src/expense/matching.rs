@@ -233,13 +233,6 @@ mod tests {
     }
 
     #[test]
-    fn unbound_account_never_matches() {
-        let cands = vec![cand(7, "g1", "2026-05-01", 50_000, "X")];
-        let rows = vec![row(None, "2026-05-01", 50_000, None)];
-        assert_eq!(match_rows(&rows, &cands)[0].entry_id, None);
-    }
-
-    #[test]
     fn greedy_one_to_one_assignment() {
         // Two identical expenses, one bank line -> only the first binds.
         let cands = vec![cand(7, "g1", "2026-05-01", 50_000, "X")];
@@ -278,8 +271,9 @@ mod tests {
     }
 
     #[test]
-    fn wrong_amount_or_account_does_not_match() {
+    fn wrong_amount_or_account_or_an_unbound_one_does_not_match() {
         let cands = vec![cand(7, "g1", "2026-05-01", 50_000, "X")];
+        assert_eq!(match_rows(&[row(None, "2026-05-01", 50_000, None)], &cands)[0].entry_id, None);
         assert_eq!(match_rows(&[row(Some("g1"), "2026-05-01", 49_999, None)], &cands)[0].entry_id, None);
         assert_eq!(match_rows(&[row(Some("g2"), "2026-05-01", 50_000, None)], &cands)[0].entry_id, None);
     }

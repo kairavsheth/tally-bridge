@@ -52,36 +52,16 @@ mod tests {
         }
     }
 
+    // The account-number signal itself (masked tail, full number, a UTR that
+    // only shares the last four) is `contra::account_in_runs`, tested there.
     #[test]
-    fn detects_masked_other_company_account_tail() {
+    fn reports_each_referenced_other_company_account_once_with_its_company() {
         let accounts = vec![
             acct("g-b-od", "B OD A/c", "Company B", "9876500000008164"),
             acct("g-c", "C Bank", "Company C", "50100000003582"),
         ];
-        let hits = referenced("NEFT TRANSFER TO A/C XXXX8164 FUNDING", &accounts);
+        let hits = referenced("TFR TO A/C XXXX8164 AND AGAIN 8164", &accounts);
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].ledger_guid, "g-b-od");
-        assert_eq!(hits[0].company, "Company B");
-    }
-
-    #[test]
-    fn detects_full_other_company_account_number() {
-        let accounts = vec![acct("g-b-od", "B OD A/c", "Company B", "9876500000008164")];
-        let hits = referenced("RTGS TO 9876500000008164 INTERCO", &accounts);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].ledger_guid, "g-b-od");
-    }
-
-    #[test]
-    fn coincidental_tail_does_not_match() {
-        let accounts = vec![acct("g", "B Bank", "Company B", "9876500000008164")];
-        assert!(referenced("UPI REF 123458164 PAYMENT", &accounts).is_empty());
-    }
-
-    #[test]
-    fn each_account_reported_once() {
-        let accounts = vec![acct("g", "B Bank", "Company B", "9876500000008164")];
-        let hits = referenced("TFR 8164 AND AGAIN 8164", &accounts);
-        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].ledger_guid.as_str(), hits[0].company.as_str()), ("g-b-od", "Company B"));
     }
 }

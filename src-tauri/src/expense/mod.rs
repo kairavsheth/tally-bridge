@@ -218,14 +218,6 @@ Date,Account,Amount,Type,Note
 2026-05-03,HDFC Savings,50000.00,Cr,Salary
 ";
 
-    #[test]
-    fn separate_drcr_column_drives_the_sign() {
-        let (_, rows, cols) = parse(REPORT_DRCR);
-        assert!(cols.drcr.is_some());
-        assert_eq!(rows[0].amount, Some(-25_000)); // Dr -> expense
-        assert_eq!(rows[1].amount, Some(5_000_000)); // Cr -> income
-    }
-
     // Only "Cr" is ever spelled; a blank indicator therefore means Dr.
     const REPORT_DRCR_BLANK: &str = "\
 Date,Account,Amount,Dr/Cr,Note
@@ -234,11 +226,13 @@ Date,Account,Amount,Dr/Cr,Note
 ";
 
     #[test]
-    fn blank_indicator_meaning_is_inferred() {
-        let (_, rows, cols) = parse(REPORT_DRCR_BLANK);
-        assert!(cols.drcr.is_some());
-        assert_eq!(rows[0].amount, Some(-25_000)); // blank -> Dr
-        assert_eq!(rows[1].amount, Some(5_000_000)); // Cr
+    fn a_drcr_column_drives_the_sign_and_a_blank_one_is_inferred() {
+        for report in [REPORT_DRCR, REPORT_DRCR_BLANK] {
+            let (_, rows, cols) = parse(report);
+            assert!(cols.drcr.is_some());
+            assert_eq!(rows[0].amount, Some(-25_000)); // Dr (or blank) -> expense
+            assert_eq!(rows[1].amount, Some(5_000_000)); // Cr -> income
+        }
     }
 
     fn ledger(guid: &str, name: &str, acct: Option<&str>) -> crate::models::TallyLedger {
@@ -247,42 +241,21 @@ Date,Account,Amount,Dr/Cr,Note
             name: name.into(),
             parent: Some("Bank Accounts".into()),
             is_bank: true,
-            is_cash: false,
-            is_od: false,
-            roles: vec![],
             bank_account_no: acct.map(Into::into),
-            opening_balance: None,
-            closing_balance: None,
-            link_group: None,
-            linked_company_guid: None,
-            linked_ledger_guid: None,
-            parent_card_ledger_guid: None,
+            ..Default::default()
         }
     }
 
     #[test]
-    fn suggest_prefers_last4_over_name() {
-        let ledgers = vec![
+    fn suggest_prefers_last4_then_a_unique_name_and_never_guesses() {
+        let hdfc = vec![
             ledger("g1", "HDFC Current", Some("50100111111234")),
             ledger("g2", "HDFC Savings", Some("50100229999999")),
         ];
         // Same bank word in both names, but the tail picks the right one.
-        let hit = suggest_ledger("HDFC ...1234", &ledgers).unwrap();
-        assert_eq!(hit.guid, "g1");
-    }
-
-    #[test]
-    fn suggest_does_not_guess_on_a_shared_word() {
-        let ledgers = vec![
-            ledger("g1", "HDFC Current", Some("1111")),
-            ledger("g2", "HDFC Savings", Some("2222")),
-        ];
+        assert_eq!(suggest_ledger("HDFC ...1234", &hdfc).unwrap().guid, "g1");
         // No digits in the name and two "HDFC …" ledgers -> ambiguous -> none.
-        assert!(suggest_ledger("HDFC Wallet", &ledgers).is_none());
-    }
-
-    #[test]
-    fn suggest_exact_name_when_unique() {
+        assert!(suggest_ledger("HDFC Wallet", &hdfc).is_none());
         let ledgers = vec![ledger("g1", "Kotak 811", Some("9999")), ledger("g2", "Cash", None)];
         assert_eq!(suggest_ledger("Kotak 811", &ledgers).unwrap().guid, "g1");
     }

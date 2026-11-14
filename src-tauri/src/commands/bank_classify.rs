@@ -1488,16 +1488,8 @@ mod tests {
                 _ => "Indirect Expenses",
             }.into()),
             is_bank: bank,
-            is_cash: false,
-            is_od: false,
-            roles: vec![],
-            bank_account_no: None,
-            opening_balance: None,
-            closing_balance: None,
             link_group: group,
-            linked_company_guid: None,
-            linked_ledger_guid: None,
-            parent_card_ledger_guid: None,
+            ..Default::default()
         }
     }
 

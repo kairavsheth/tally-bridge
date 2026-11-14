@@ -62,15 +62,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn masked_card_matches_full_account() {
-        let m = match_account(Some("4375 46XX XXXX 8164"), Some("4375460000008164"));
-        assert_eq!(m.status, "matched");
-    }
-
-    #[test]
-    fn masked_account_matches_on_last_four() {
-        let m = match_account(Some("xxxxxxxx3582"), Some("50100000003582"));
-        assert_eq!(m.status, "matched");
+    fn a_masked_number_matches_on_the_digits_it_shows() {
+        assert_eq!(match_account(Some("4375 46XX XXXX 8164"), Some("4375460000008164")).status, "matched");
+        assert_eq!(match_account(Some("xxxxxxxx3582"), Some("50100000003582")).status, "matched");
     }
 
     #[test]

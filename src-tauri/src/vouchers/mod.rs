@@ -145,42 +145,20 @@ mod tests {
     }
 
     #[test]
-    fn deposit_into_bank_is_receipt() {
-        let e = base_entry(); // debit = bank, credit = external head
-        let v = render_tally_message(&e, true, false).unwrap();
-        assert_eq!(v.remote_id, "TALLYBRIDGE-7");
-        assert_eq!(
-            voucher_type_of(&e, Some("Bank Accounts"), Some("Indirect Incomes")),
-            "Receipt"
-        );
-    }
-
-    #[test]
-    fn withdrawal_from_bank_is_payment() {
-        let e = base_entry(); // debit = external head, credit = bank
-        assert_eq!(
-            voucher_type_of(&e, Some("Indirect Expenses"), Some("Bank Accounts")),
-            "Payment"
-        );
-    }
-
-    #[test]
-    fn bank_to_cash_is_contra() {
+    fn voucher_type_follows_both_ledgers_groups() {
         let e = base_entry();
-        assert_eq!(voucher_type_of(&e, Some("Bank Accounts"), Some("Cash-in-Hand")), "Contra");
-    }
-
-    #[test]
-    fn od_against_external_is_journal() {
-        let e = base_entry();
-        // An OD account is not "money": OD vs an external head is a Journal.
-        assert_eq!(voucher_type_of(&e, Some("Bank OD A/c"), Some("Indirect Expenses")), "Journal");
-    }
-
-    #[test]
-    fn mirror_loan_to_external_is_journal() {
-        let e = base_entry();
-        assert_eq!(voucher_type_of(&e, Some("Family Loans"), Some("Indirect Expenses")), "Journal");
+        assert_eq!(render_tally_message(&e, true, false).unwrap().remote_id, "TALLYBRIDGE-7");
+        for (debit, credit, want) in [
+            ("Bank Accounts", "Indirect Incomes", "Receipt"), // deposit
+            ("Indirect Expenses", "Bank Accounts", "Payment"), // withdrawal
+            ("Bank Accounts", "Cash-in-Hand", "Contra"),
+            // An OD account is not "money": OD vs an external head is a Journal.
+            ("Bank OD A/c", "Indirect Expenses", "Journal"),
+            // A cross-posting mirror: loan against an external head.
+            ("Family Loans", "Indirect Expenses", "Journal"),
+        ] {
+            assert_eq!(voucher_type_of(&e, Some(debit), Some(credit)), want, "{debit} / {credit}");
+        }
     }
 
     #[test]

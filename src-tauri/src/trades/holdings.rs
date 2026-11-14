@@ -667,7 +667,7 @@ pub fn fifo_allocate(snapshot: &[StockBatchBalance], groups: &[TradeGroupRow]) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{TradeCharge, TradeLine};
+    use crate::models::TradeLine;
 
     fn d(s: &str) -> NaiveDate {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
@@ -693,76 +693,17 @@ mod tests {
         TradeLine { action: "corporateAction".into(), corporate_action: Some(ca.into()), ..line(id, item, "buy", qty) }
     }
 
+    /// `qty` @ ₹100.
     fn line(id: i64, item: &str, action: &str, qty: i64) -> TradeLine {
-        TradeLine {
-            id,
-            isin: None,
-            symbol: item.into(),
-            security_name: None,
-            action: action.into(),
-            corporate_action: None,
-            quantity: qty,
-            rate: 1_000_000,
-            amount: qty * 10_000, // rate=100.0000 -> amount paise
-            exchange: None,
-            order_no: None,
-            trade_ref: None,
-            stock_item_guid: None,
-            stock_item: item.into(),
-            dedupe_key: String::new(),
-        }
+        priced(id, item, action, qty, 1_000_000)
     }
 
     fn priced(id: i64, item: &str, action: &str, qty: i64, rate: i64) -> TradeLine {
-        TradeLine { rate, amount: (qty * rate + 50) / 100, ..line(id, item, action, qty) }
+        crate::test_support::trade_line(id, item, action, qty, rate)
     }
 
     fn group(id: i64, date: &str, godown: Option<&str>, trades: Vec<TradeLine>) -> TradeGroupRow {
-        TradeGroupRow {
-            import_id: 0,
-            id,
-            broker: "nj".into(),
-            investor: "X".into(),
-            demat: None,
-            trade_date: d(date),
-            contract_no: None,
-            source_kind: "contractNote".into(),
-            company: Some("Co".into()),
-            broker_ledger_guid: None,
-            broker_ledger_name: None,
-            shares_ledger_guid: None,
-            shares_ledger_name: None,
-            etf_ledger_guid: None,
-            etf_ledger_name: None,
-            capital_ledger_guid: None,
-            capital_ledger_name: None,
-            parent_stock_item: None,
-            demerger_cost_bps: None,
-            split_ratio_from: None,
-            split_ratio_to: None,
-            right_issue_rate: None,
-            suspense_ledger_guid: None,
-            suspense_ledger_name: None,
-            stcg_ledger_guid: None,
-            stcg_ledger_name: None,
-            ltcg_ledger_guid: None,
-            ltcg_ledger_name: None,
-            dividend_ledger_guid: None,
-            dividend_ledger_name: None,
-            godown_guid: None,
-            parent_stock_item_guid: None,
-            godown: godown.map(Into::into),
-            net_obligation: None,
-            narration: None,
-            tally_voucher_id: None,
-            push_override_comment: None,
-            deleted: false,
-            deleted_comment: None,
-            file_name: "f".into(),
-            imported_at: chrono::Utc::now().naive_utc(),
-            trades,
-            charges: Vec::<TradeCharge>::new(),
-        }
+        TradeGroupRow { godown: godown.map(Into::into), trades, ..crate::test_support::trade_group(id, date) }
     }
 
     fn all(_: i64) -> bool {
@@ -810,17 +751,17 @@ mod tests {
     }
 
     #[test]
-    fn fifo_depletes_oldest_first_across_lots() {
+    fn fifo_depletes_oldest_first_across_lots_and_undated_last() {
         let tally = vec![
-            bal("SBIN", "NJ", "new", Some("2022-01-01"), 100),
+            bal("SBIN", "NJ", "undated", None, 100),
+            bal("SBIN", "NJ", "new", Some("2022-01-01"), 10),
             bal("SBIN", "NJ", "old", Some("2020-01-01"), 30),
         ];
         let groups = vec![group(1, "2025-05-26", Some("NJ"), vec![line(10, "SBIN", "sell", 50)])];
         let plan = fifo_allocate(&tally, &groups);
         assert!(!plan.is_short(1));
-        let draws = plan.line_draws(1, 10);
-        assert_eq!((draws[0].batch.as_str(), draws[0].qty), ("old", 30));
-        assert_eq!((draws[1].batch.as_str(), draws[1].qty), ("new", 20));
+        let draws: Vec<(&str, i64)> = plan.line_draws(1, 10).iter().map(|d| (d.batch.as_str(), d.qty)).collect();
+        assert_eq!(draws, vec![("old", 30), ("new", 10), ("undated", 10)]);
     }
 
     #[test]
@@ -909,6 +850,8 @@ mod tests {
 
     #[test]
     fn fifo_orders_by_the_original_date_in_the_batch_name() {
+        assert_eq!(acquisition_date("20261017a Pur", None), Some(d("2026-10-17")));
+        assert_eq!(acquisition_date("Primary Batch", Some(d("2020-01-01"))), Some(d("2020-01-01")));
         // Two demerged lots share the demerge-date mfdon; the older original
         // date in the name goes first.
         let tally = vec![
@@ -979,24 +922,18 @@ mod tests {
     }
 
     #[test]
-    fn a_sell_after_a_rights_issue_draws_its_batch() {
-        let mut ri = group(1, "2025-05-26", Some("NJ"), vec![ca_line(1, "SBIN", 40, "RIGHT ISSUE")]);
-        ri.right_issue_rate = Some(1_500_000);
-        let sell = group(2, "2025-06-01", Some("NJ"), vec![line(2, "SBIN", "sell", 30)]);
-        let plan = fifo_allocate(&[], &[ri, sell]);
-        let draws = plan.line_draws(2, 2);
-        assert_eq!(draws[0].batch, "20250526 Right Issue");
-        assert_eq!(draws.iter().map(|d| d.cost).sum::<i64>(), 450_000);
-    }
-
-    #[test]
-    fn a_sell_after_an_ipo_allotment_draws_its_batch() {
-        let mut ipo = group(1, "2025-05-26", Some("NJ"), vec![ca_line(1, "NEWCO", 50, "IPO")]);
-        ipo.right_issue_rate = Some(720_000);
-        let sell = group(2, "2025-06-01", Some("NJ"), vec![line(2, "NEWCO", "sell", 50)]);
-        let plan = fifo_allocate(&[], &[ipo, sell]);
-        assert_eq!(plan.line_draws(2, 2)[0].batch, "20250526 IPO");
-        assert_eq!(plan.line_draws(2, 2).iter().map(|d| d.cost).sum::<i64>(), 360_000);
+    fn a_sell_after_a_rights_issue_or_ipo_draws_its_batch_at_the_price_paid() {
+        for (kind, batch, sold, rate, cost) in
+            [("RIGHT ISSUE", "20250526 Right Issue", 30, 1_500_000, 450_000), ("IPO", "20250526 IPO", 50, 720_000, 360_000)]
+        {
+            let mut receipt = group(1, "2025-05-26", Some("NJ"), vec![ca_line(1, "NEWCO", 50, kind)]);
+            receipt.right_issue_rate = Some(rate);
+            let sell = group(2, "2025-06-01", Some("NJ"), vec![line(2, "NEWCO", "sell", sold)]);
+            let plan = fifo_allocate(&[], &[receipt, sell]);
+            let draws = plan.line_draws(2, 2);
+            assert_eq!(draws[0].batch, batch);
+            assert_eq!(draws.iter().map(|d| d.cost).sum::<i64>(), cost, "{kind}");
+        }
     }
 
     #[test]
@@ -1008,15 +945,6 @@ mod tests {
         assert_eq!(plan.line_draws(1, 1).iter().map(|d| d.qty).sum::<i64>(), 10);
         // The projection still subtracts the whole sale.
         assert_eq!(plan.qty_at("SBIN", "NJ", None, all), -40);
-    }
-
-    #[test]
-    fn undated_lots_deplete_last() {
-        let tally = vec![bal("SBIN", "NJ", "undated", None, 100), bal("SBIN", "NJ", "dated", Some("2019-01-01"), 5)];
-        let groups = vec![group(1, "2025-05-26", Some("NJ"), vec![line(1, "SBIN", "sell", 6)])];
-        let draws = fifo_allocate(&tally, &groups).line_draws(1, 1).to_vec();
-        assert_eq!((draws[0].batch.as_str(), draws[0].qty), ("dated", 5));
-        assert_eq!((draws[1].batch.as_str(), draws[1].qty), ("undated", 1));
     }
 
     #[test]
@@ -1039,11 +967,5 @@ mod tests {
         assert_eq!((dr[1].batch.as_str(), dr[1].qty), ("20210101 Pur Merged HDFC 20230713", 1));
         assert_eq!(plan.qty_at("HDFC", "NJ", None, all), 0);
         assert_eq!(plan.qty_at("HDFCBANK", "NJ", None, all), 8); // 4 + 20 − 16
-    }
-
-    #[test]
-    fn acquisition_date_prefers_the_batch_name_prefix() {
-        assert_eq!(acquisition_date("20261017a Pur", None), Some(d("2026-10-17")));
-        assert_eq!(acquisition_date("Primary Batch", Some(d("2020-01-01"))), Some(d("2020-01-01")));
     }
 }

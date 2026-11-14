@@ -848,22 +848,7 @@ mod tests {
             &[crate::models::TallyCompany { name: "Navin Hasmukhlal Desai".into(), guid: "co1".into() }],
         )
         .unwrap();
-        let led = |guid: &str, name: &str| TallyLedger {
-            guid: guid.into(),
-            name: name.into(),
-            parent: None,
-            is_bank: false,
-            is_cash: false,
-            is_od: false,
-            roles: vec![],
-            bank_account_no: None,
-            opening_balance: None,
-            closing_balance: None,
-            link_group: None,
-            linked_company_guid: None,
-            linked_ledger_guid: None,
-            parent_card_ledger_guid: None,
-        };
+        let led = |guid: &str, name: &str| TallyLedger { guid: guid.into(), name: name.into(), ..Default::default() };
         db::cache::upsert_ledgers(
             &conn,
             "co1",

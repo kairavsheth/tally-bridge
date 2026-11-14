@@ -103,40 +103,18 @@ mod tests {
     }
 
     fn group(date: &str, godown: &str, action: &str, qty: i64, pushed: bool) -> TradeGroupRow {
-        let json = serde_json::json!({
-            "id": 1, "importId": 1, "broker": "nj", "investor": "X", "demat": null,
-            "tradeDate": date, "contractNo": null, "sourceKind": "contractNote",
-            "company": "C", "brokerLedgerGuid": null, "brokerLedgerName": null,
-            "sharesLedgerGuid": null, "sharesLedgerName": null, "etfLedgerGuid": null,
-            "etfLedgerName": null, "capitalLedgerGuid": null, "capitalLedgerName": null,
-            "parentStockItem": null, "demergerCostBps": null, "splitRatioFrom": null,
-            "splitRatioTo": null, "rightIssueRate": null, "suspenseLedgerGuid": null,
-            "suspenseLedgerName": null, "stcgLedgerGuid": null, "stcgLedgerName": null,
-            "ltcgLedgerGuid": null, "ltcgLedgerName": null, "godown": godown,
-            "netObligation": null, "narration": null,
-            "tallyVoucherId": if pushed { Some("V") } else { None },
-            "deleted": false, "deletedComment": null, "fileName": "a.pdf",
-            "importedAt": "2024-10-17T10:00:00", "trades": [], "charges": []
-        });
-        let mut g: TradeGroupRow = serde_json::from_value(json).unwrap();
-        g.trades = vec![TradeLine {
-            id: 1,
+        let line = TradeLine {
             isin: Some("INE002A01018".into()),
-            symbol: "RELIANCE".into(),
-            security_name: None,
-            action: action.into(),
-            corporate_action: None,
-            quantity: qty,
-            rate: 0,
-            amount: 0,
-            exchange: None,
-            order_no: None,
-            trade_ref: None,
-            stock_item_guid: None,
             stock_item: "Reliance Inds".into(),
-            dedupe_key: String::new(),
-        }];
-        g
+            ..crate::test_support::trade_line(1, "RELIANCE", action, qty, 0)
+        };
+        TradeGroupRow {
+            company: Some("C".into()),
+            godown: Some(godown.into()),
+            tally_voucher_id: pushed.then(|| "V".into()),
+            trades: vec![line],
+            ..crate::test_support::trade_group(1, date)
+        }
     }
 
     #[test]

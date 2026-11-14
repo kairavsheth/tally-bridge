@@ -153,15 +153,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn date_likeness() {
+    fn recognises_and_parses_common_dates() {
         assert!(date_like("01-01-26"));
         assert!(date_like("2026-01-31"));
         assert!(date_like("01-Jan-2026"));
         assert!(date_like("01/01/2026 14:30:00"));
         assert!(date_like("18/09/2026 / 18:30"));
-        assert_eq!(parse_date("18/09/2026 / 18:30"), NaiveDate::from_ymd_opt(2026, 9, 18));
         assert!(!date_like("1,234.56"));
         assert!(!date_like("NEFT-000123"));
+
+        let d = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        assert_eq!(parse_date("02-01-2026"), Some(d));
+        assert_eq!(parse_date("02/01/26"), Some(d));
+        assert_eq!(parse_date("2026-01-02"), Some(d));
+        assert_eq!(parse_date("02-Jan-2026"), Some(d));
+        assert_eq!(parse_date("02/01/2026 09:15"), Some(d));
+        assert_eq!(parse_date("18/09/2026 / 18:30"), NaiveDate::from_ymd_opt(2026, 9, 18));
+        assert_eq!(parse_date("total"), None);
     }
 
     #[test]
@@ -176,14 +184,5 @@ mod tests {
         assert!(!amount_like(""));
     }
 
-    #[test]
-    fn parses_common_dates() {
-        let d = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
-        assert_eq!(parse_date("02-01-2026"), Some(d));
-        assert_eq!(parse_date("02/01/26"), Some(d));
-        assert_eq!(parse_date("2026-01-02"), Some(d));
-        assert_eq!(parse_date("02-Jan-2026"), Some(d));
-        assert_eq!(parse_date("02/01/2026 09:15"), Some(d));
-        assert_eq!(parse_date("total"), None);
-    }
+
 }

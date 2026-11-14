@@ -603,16 +603,8 @@ mod tests {
             name: name.into(),
             parent: Some("Bank Accounts".into()),
             is_bank: true,
-            is_cash: false,
-            is_od: false,
-            roles: vec![],
             bank_account_no: acct.map(String::from),
-            opening_balance: None,
-            closing_balance: None,
-            link_group: None,
-            linked_company_guid: None,
-            linked_ledger_guid: None,
-            parent_card_ledger_guid: None,
+            ..Default::default()
         };
         db::cache::upsert_ledgers(&conn, "A", &[led("a-sb", "A Savings", Some("50100012345678")), led("a-cc", "A Card 4321", None)]).unwrap();
         db::cache::upsert_ledgers(&conn, "B", &[led("b-sb", "B Savings", Some("0099887766"))]).unwrap();

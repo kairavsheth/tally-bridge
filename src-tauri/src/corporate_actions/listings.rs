@@ -413,6 +413,7 @@ mod tests {
 
     /// Against the live exchange files when `CA_LISTINGS_LIVE=1`.
     #[test]
+    #[ignore = "network: NSE / BSE listings (CA_LISTINGS_LIVE=1)"]
     fn live_listings_when_enabled() {
         if std::env::var("CA_LISTINGS_LIVE").as_deref() != Ok("1") {
             return;

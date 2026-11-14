@@ -500,6 +500,7 @@ mod tests {
     /// (`TALLY_LIVE_LEDGER`, default a Bank-OD card ledger of the Dummy company):
     /// an income/expense ledger reports just the day's movement.
     #[tokio::test]
+    #[ignore = "live Tally (TALLY_LIVE_TRUTH + TALLY_LIVE_COMPANY)"]
     async fn live_ledger_closing_as_of() {
         let (Ok(truth), Ok(company)) = (std::env::var("TALLY_LIVE_TRUTH"), std::env::var("TALLY_LIVE_COMPANY")) else {
             return;

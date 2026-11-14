@@ -212,26 +212,14 @@ mod tests {
         assert!(ledger_already_linked(&conn, "ga").unwrap());
         assert!(ledger_already_linked(&conn, "gb").unwrap());
         assert!(!ledger_already_linked(&conn, "gc").unwrap());
+        // A ledger sits on one link at most (unique constraint).
+        let again = insert(&conn, &input("ga", "gd"), LinkGroupKind::FamilyLoan, LinkGroupKind::FamilyLoan, true);
+        assert!(again.is_err());
 
         let deleted = delete(&conn, link.id).unwrap().unwrap();
         assert_eq!(deleted.id, link.id);
         assert!(list(&conn).unwrap().is_empty());
         assert!(delete(&conn, link.id).unwrap().is_none());
-    }
-
-    #[test]
-    fn duplicate_guid_rejected_by_unique_constraint() {
-        let conn = crate::db::open_in_memory().unwrap();
-        insert(&conn, &input("ga", "gb"), LinkGroupKind::FamilyLoan, LinkGroupKind::FamilyLoan, true)
-            .unwrap();
-        let result = insert(
-            &conn,
-            &input("ga", "gd"),
-            LinkGroupKind::FamilyLoan,
-            LinkGroupKind::FamilyLoan,
-            true,
-        );
-        assert!(result.is_err());
     }
 
     #[test]
@@ -268,16 +256,9 @@ mod tests {
             name: name.into(),
             parent: Some(if addon { "Add-on Card" } else if bank { "Bank Accounts" } else { "Indirect Expenses" }.into()),
             is_bank: bank,
-            is_cash: false,
-            is_od: false,
-            roles: vec![],
-            bank_account_no: None,
-            opening_balance: None,
-            closing_balance: None,
             link_group: addon.then_some(LinkGroupKind::AddonCard),
-            linked_company_guid: None,
-            linked_ledger_guid: None,
             parent_card_ledger_guid: parent_card.map(String::from),
+            ..Default::default()
         };
         // XYZ holds the card (4321); ABC holds an add-on, tracked in ABC's books.
         crate::db::cache::upsert_ledgers(&conn, "xyz", &[led("xyz-cc", "HDFC CC 4321", true, false, None), led("xyz-addon", "Add-on ABC", false, true, None)]).unwrap();

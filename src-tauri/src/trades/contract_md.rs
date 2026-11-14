@@ -877,12 +877,10 @@ Trade Annexure
     fn a_charge_can_be_a_credit_not_a_debit() {
         // Same note, but the rounding adjustment prints as a CR instead of a
         // DR (brokers reverse rounding either way) — the bug this guards
-        // against: a charge is not always a debit.
+        // against: a charge is not always a debit. (That a mis-signed charge
+        // is caught by the printed net is `reconcile`'s test.)
         let md = NJ_MD
-            .replace(
-                "Rounding1) | 0.24 DR | 0.24 DR",
-                "Rounding1) | 0.24 CR | 0.24 CR",
-            )
+            .replace("Rounding1) | 0.24 DR | 0.24 DR", "Rounding1) | 0.24 CR | 0.24 CR")
             .replace("35837.00 CR | 35837.00 CR", "35837.48 CR | 35837.48 CR");
         let f = parse(&md).unwrap();
         let g = &f.groups[0];
@@ -1200,30 +1198,6 @@ Trade Date :
     }
 
     #[test]
-    fn reconciliation_warns_on_mismatch() {
-        // Obligation says 999.00 CR but the single sell is only 35910.
-        let md = NJ_MD.replace("35910.00 CR | 35910.00 CR", "999.00 CR | 999.00 CR");
-        let f = parse(&md).unwrap();
-        let issues = figure_issues(&f);
-        assert!(issues.iter().any(|w| w.contains("obligation")), "{issues:?}");
-    }
-
-    #[test]
-    fn charges_reconciliation_catches_a_mis_signed_charge() {
-        // The regression this guards against: Rounding1 flipped to CR (a
-        // credit) but the printed net left as it was for the all-DR case — a
-        // stand-in for a charge parsed with the wrong sign (as `.abs()` used
-        // to do to every charge, turning a credit into a cost). Obligation
-        // minus charges no longer matches the document's own printed net, and
-        // — unlike the coarser trades-vs-obligation check — this one is tight
-        // enough to catch it even though a rounding line is under ₹1.
-        let md = NJ_MD.replace("Rounding1) | 0.24 DR | 0.24 DR", "Rounding1) | 0.24 CR | 0.24 CR");
-        let f = parse(&md).unwrap();
-        let issues = figure_issues(&f);
-        assert!(issues.iter().any(|w| w.contains("net amount")), "{issues:?}");
-    }
-
-    #[test]
     fn scrambled_settlement_number_row_is_not_read_as_a_charge() {
         // docling occasionally scrambles the "Settlement Number" row's cells
         // ("Number | 2024722 | Settlement |" instead of "Settlement Number |
@@ -1286,12 +1260,6 @@ Trade Date :
         assert_eq!(t.rate, 20_000_000);
         assert_eq!(t.isin.as_deref(), Some("INE040A01034")); // space collapsed
         assert_eq!(t.symbol, "HDFC BANK LTD.");
-    }
-
-    #[test]
-    fn clean_isin_collapses_internal_whitespace() {
-        assert_eq!(clean_isin("INE040A0103 4"), "INE040A01034");
         assert_eq!(clean_isin("  INE002A01018 "), "INE002A01018");
-        assert!(is_isin(&clean_isin("INE040A0103 4")));
     }
 }

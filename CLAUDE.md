@@ -33,8 +33,14 @@ npm run tauri dev      # run the app (starts Vite + cargo)
 npm run tauri build    # production bundle
 npm run build          # frontend only: tsc typecheck + vite build
 cargo test             # Rust tests (run inside src-tauri/)
+cargo test -- --ignored  # the live/external tests (Tally, network, Claude CLI, private samples); each needs the env vars its #[ignore] reason names
 cargo clippy           # lint (inside src-tauri/)
 ```
+
+Tests sit in each module's `#[cfg(test)] mod tests`. Shared fixtures
+(`trade_group`, `trade_line`) live in `src/test_support.rs` (test-only);
+override fields with struct-update syntax rather than spelling every field
+out, and build `TallyLedger`s with `..Default::default()`.
 
 Linux builds need the Tauri system deps (webkit2gtk-4.1, libgtk-3, etc.) —
 see https://v2.tauri.app/start/prerequisites/ — plus `libudev-dev` for the

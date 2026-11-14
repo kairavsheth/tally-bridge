@@ -179,6 +179,7 @@ mod tests {
 
     /// Against nseindia.com when `CA_NSE_LIVE=1`.
     #[test]
+    #[ignore = "network: NSE corporate-actions feed (CA_NSE_LIVE=1)"]
     fn live_nse_when_enabled() {
         if std::env::var("CA_NSE_LIVE").as_deref() != Ok("1") {
             return;

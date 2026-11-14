@@ -461,45 +461,12 @@ Opening Balance~|~Earned~|~Disbursed~|~Adjusted/Lapsed~|~Closing Balance~|~Expir
         assert!(p.warnings.iter().any(|w| w.contains("blank") && w.contains("Dr")));
     }
 
-    // Column-aligned (fixed-width) statement: a dash ruler defines the
+    // Column-aligned (fixed-width), multipage: a dash ruler defines the
     // columns, narration wraps onto a continuation line, separate
-    // Withdrawal/Deposit columns, and a STATEMENT SUMMARY block of
-    // balances. Built with exact spacing so the ruler and data line up.
-    const FIXED_WIDTH: &str = "\
-HDFC BANK Ltd.                Page No.: 1
-Account No     : xxxxxxxx3582   Imperia
-Statement From : 01/05/2026  To: 02/05/2026
---------  ----------------------  ------------  ------------  --------------
-Date      Narration               Withdrawal    Deposit       Closing Balance
---------  ----------------------  ------------  ------------  --------------
-
-01/05/26  NET BANKING SI PPFCO    1,500.00                    -1,462.16
-          NTRIBUTION
-02/05/26  SWEEP-IN CREDIT                       1,463.00      -749,998.16
-
-         STATEMENT SUMMARY  :-
-           Opening Balance         Closing Bal
-                 37.84             251.84
-";
-
-    #[test]
-    fn parses_fixed_width_statement_with_wrapped_narration_and_balances() {
-        let p = parse(FIXED_WIDTH).unwrap();
-        assert_eq!(p.delimiter, "fixed-width");
-        assert_eq!(p.entity.as_deref(), Some("xxxxxxxx3582"));
-        assert_eq!(p.transactions.len(), 2);
-        // Wrapped narration folded back together, no spurious separator.
-        assert_eq!(p.transactions[0].particulars, "NET BANKING SI PPFCONTRIBUTION");
-        assert_eq!(p.transactions[0].amount, -150_000); // Withdrawal -> Dr
-        assert_eq!(p.transactions[1].amount, 146_300); // Deposit -> Cr
-        assert_eq!(p.balances.opening, Some(3784));
-        assert_eq!(p.balances.closing, Some(25184));
-    }
-
-    // Multipage fixed-width: the header block, column headers and rulers
+    // Withdrawal/Deposit columns; the header block, column headers and rulers
     // repeat on every page, a "**Continue**" marker sits between pages, and
-    // only the last page carries the summary. Transactions from every page
-    // must be collected.
+    // only the last page carries the STATEMENT SUMMARY block. Built with exact
+    // spacing so the ruler and data line up.
     const MULTIPAGE: &str = "\
 HDFC BANK Ltd.                Page No.: 1
 Account No     : xxxxxxxx3582   Imperia
@@ -528,7 +495,7 @@ Date      Narration               Withdrawal    Deposit       Closing Balance
 ";
 
     #[test]
-    fn collects_transactions_across_pages() {
+    fn parses_a_multipage_fixed_width_statement() {
         let p = parse(MULTIPAGE).unwrap();
         assert_eq!(p.delimiter, "fixed-width");
         assert_eq!(p.entity.as_deref(), Some("xxxxxxxx3582"));
@@ -536,7 +503,8 @@ Date      Narration               Withdrawal    Deposit       Closing Balance
         assert_eq!(p.transactions.len(), 2);
         assert_eq!(p.transactions[0].amount, -150_000); // page 1 withdrawal
         assert_eq!(p.transactions[1].amount, 146_300); // page 2 deposit
-        // The "**Continue**" marker is not folded into the narration.
+        // The wrapped narration is folded back together, and the
+        // "**Continue**" marker is not folded into it.
         assert_eq!(p.transactions[0].particulars, "NET BANKING SI PPFCONTRIBUTION");
         assert_eq!(p.balances.opening, Some(3784));
         assert_eq!(p.balances.closing, Some(25184));

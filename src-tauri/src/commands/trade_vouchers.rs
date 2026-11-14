@@ -1225,44 +1225,28 @@ mod tests {
     use crate::tally::LiveCompany;
     use crate::trades::holding_report::ParsedHoldingReport;
 
+    /// A c1 group whose names are stale labels (the live masters below carry
+    /// the current ones) and whose Shares ledger is gone from Tally.
     fn group() -> TradeGroupRow {
-        serde_json::from_value(serde_json::json!({
-            "id": 1, "importId": 1, "broker": "nj", "investor": "X", "demat": null,
-            "tradeDate": "2026-04-01", "contractNo": null, "sourceKind": "contractNote",
-            "company": "c1",
-            "brokerLedgerGuid": "c1-l1", "brokerLedgerName": "NJ (old name)",
-            "sharesLedgerGuid": "c1-gone", "sharesLedgerName": "Shares",
-            "etfLedgerGuid": null, "etfLedgerName": null,
-            "capitalLedgerGuid": null, "capitalLedgerName": null,
-            "parentStockItemGuid": null, "parentStockItem": null, "demergerCostBps": null,
-            "splitRatioFrom": null, "splitRatioTo": null, "rightIssueRate": null,
-            "suspenseLedgerGuid": null, "suspenseLedgerName": null,
-            "stcgLedgerGuid": null, "stcgLedgerName": null, "ltcgLedgerGuid": null, "ltcgLedgerName": null,
-            "godownGuid": "c1-g1", "godown": "Old godown",
-            "netObligation": null, "narration": null, "tallyVoucherId": null,
-            "deleted": false, "deletedComment": null, "fileName": "f", "importedAt": "2026-04-01T00:00:00",
-            "trades": [], "charges": []
-        }))
-        .unwrap()
+        let named = |n: &str| Some(n.to_string());
+        TradeGroupRow {
+            company: named("c1"),
+            broker_ledger_guid: named("c1-l1"),
+            broker_ledger_name: named("NJ (old name)"),
+            shares_ledger_guid: named("c1-gone"),
+            shares_ledger_name: named("Shares"),
+            godown_guid: named("c1-g1"),
+            godown: named("Old godown"),
+            ..crate::test_support::trade_group(1, "2026-04-01")
+        }
     }
 
+    /// An SBIN line, assigned to c1's stock item.
     fn line(id: i64, action: &str, qty: i64, rate: i64) -> TradeLine {
         TradeLine {
-            id,
             isin: Some("INE062A01020".into()),
-            symbol: "SBIN".into(),
-            security_name: None,
-            action: action.into(),
-            corporate_action: None,
-            quantity: qty,
-            rate,
-            amount: (qty * rate + 50) / 100,
-            exchange: None,
-            order_no: None,
-            trade_ref: None,
             stock_item_guid: Some("c1-s1".into()),
-            stock_item: "SBIN".into(),
-            dedupe_key: String::new(),
+            ..crate::test_support::trade_line(id, "SBIN", action, qty, rate)
         }
     }
 

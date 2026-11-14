@@ -252,14 +252,6 @@ mod tests {
     }
 
     #[test]
-    fn closing_mismatch_is_severe() {
-        let b = StatementBalances { opening: Some(0), closing: Some(999), ..Default::default() };
-        let txns = vec![txn(100, None)];
-        let c = check(&b, &txns, &none(1), Some(0));
-        assert_eq!(c.severity, "severe");
-    }
-
-    #[test]
     fn opening_discontinuity_is_severe() {
         let b = StatementBalances { opening: Some(5000), closing: Some(5100), ..Default::default() };
         let txns = vec![txn(100, None)];
@@ -296,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn closing_gap_over_a_rupee_is_still_severe() {
+    fn closing_gap_over_a_rupee_is_severe() {
         let b = StatementBalances { opening: Some(0), closing: Some(150), ..Default::default() };
         let txns = vec![txn(300, None)]; // computed 300 vs declared 150 -> 1.50 gap
         let c = check(&b, &txns, &none(1), Some(0));

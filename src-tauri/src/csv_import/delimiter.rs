@@ -137,24 +137,16 @@ mod tests {
             "02-01-2026~|~NEFT IN~|~1500",
         ];
         assert_eq!(detect(&lines).as_deref(), Some("~|~"));
-    }
-
-    #[test]
-    fn detects_caret_pipe_caret() {
         let lines = vec!["A^|^B^|^C", "1^|^x^|^3", "4^|^y^|^6"];
         assert_eq!(detect(&lines).as_deref(), Some("^|^"));
     }
 
     #[test]
-    fn split_honours_quotes() {
+    fn split_honours_quotes_and_empty_multichar_fields() {
         assert_eq!(
             split_line(r#""ACME, LTD",500.00,"he said ""hi""""#, ","),
             vec!["ACME, LTD", "500.00", r#"he said "hi""#]
         );
-    }
-
-    #[test]
-    fn split_multichar_with_empty_fields() {
         assert_eq!(split_line("a~|~~|~c", "~|~"), vec!["a", "", "c"]);
     }
 }

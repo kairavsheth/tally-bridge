@@ -236,6 +236,7 @@ mod tests {
     /// invalid (not a quota hit); with `BHARATSTOCK_API_KEY` set, a ticker
     /// resolves (to Reliance's ISIN) and its corporate actions page.
     #[test]
+    #[ignore = "network: the BharatStock API (CA_API_LIVE=1 + a key)"]
     fn live_api_when_enabled() {
         if std::env::var("CA_API_LIVE").as_deref() != Ok("1") {
             return;

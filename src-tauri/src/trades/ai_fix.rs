@@ -617,6 +617,7 @@ mod tests {
     /// End-to-end against the real CLI, when TRADE_AI_SAMPLE names a contract
     /// note (skipped otherwise — it calls the model).
     #[test]
+    #[ignore = "the Claude Code CLI + a sample note (TRADE_AI_SAMPLE)"]
     fn real_cli_when_available() {
         let Ok(path) = std::env::var("TRADE_AI_SAMPLE") else { return };
         let path = std::path::PathBuf::from(path);

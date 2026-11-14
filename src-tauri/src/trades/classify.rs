@@ -524,43 +524,18 @@ mod tests {
     use crate::learn::{classify, Candidate, Config};
     use crate::models::{TradeCharge, TradeLine};
 
+    /// One unit @ ₹1.
     fn line(id: i64, symbol: &str, isin: &str, action: &str) -> TradeLine {
-        TradeLine {
-            id,
-            isin: Some(isin.into()),
-            symbol: symbol.into(),
-            security_name: None,
-            action: action.into(),
-            corporate_action: None,
-            quantity: 1,
-            rate: 10_000,
-            amount: 100,
-            exchange: None,
-            order_no: None,
-            trade_ref: None,
-            stock_item_guid: None,
-            stock_item: symbol.into(),
-            dedupe_key: String::new(),
-        }
+        TradeLine { isin: Some(isin.into()), ..crate::test_support::trade_line(id, symbol, action, 1, 10_000) }
     }
 
     fn group(trades: Vec<TradeLine>) -> TradeGroupRow {
-        let json = serde_json::json!({
-            "id": 1, "importId": 1, "broker": "nj", "investor": "Navin Hasmukhlal Desai", "demat": "1208160000123456",
-            "tradeDate": "2024-10-16", "contractNo": null, "sourceKind": "contractNote",
-            "company": null, "brokerLedgerGuid": null, "brokerLedgerName": null,
-            "sharesLedgerGuid": null, "sharesLedgerName": null, "etfLedgerGuid": null,
-            "etfLedgerName": null, "capitalLedgerGuid": null, "capitalLedgerName": null,
-            "parentStockItem": null, "demergerCostBps": null, "splitRatioFrom": null,
-            "splitRatioTo": null, "rightIssueRate": null, "suspenseLedgerGuid": null,
-            "suspenseLedgerName": null, "stcgLedgerGuid": null, "stcgLedgerName": null,
-            "ltcgLedgerGuid": null, "ltcgLedgerName": null, "godown": null,
-            "netObligation": null, "narration": null, "tallyVoucherId": null,
-            "deleted": false, "deletedComment": null, "fileName": "a.pdf",
-            "importedAt": "2024-10-17T10:00:00", "trades": [], "charges": []
-        });
-        let mut g: TradeGroupRow = serde_json::from_value(json).unwrap();
-        g.trades = trades;
+        let mut g = TradeGroupRow {
+            investor: "Navin Hasmukhlal Desai".into(),
+            demat: Some("1208160000123456".into()),
+            trades,
+            ..crate::test_support::trade_group(1, "2024-10-16")
+        };
         g.charges = vec![TradeCharge {
             id: 9,
             kind: "stt".into(),

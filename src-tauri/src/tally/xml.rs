@@ -1183,10 +1183,7 @@ mod tests {
         let g = parse_masters(xml, "GODOWN").unwrap();
         assert_eq!(g.len(), 1);
         assert_eq!(g[0].name, "NJ India Invest Pvt Ltd");
-    }
 
-    #[test]
-    fn parses_live_stock_item_shape_with_company_scoped_guids() {
         // Verified against a live Tally: the name sits under
         // LANGUAGENAME.LIST/NAME.LIST/NAME (and the NAME attribute), and every
         // master GUID is "{company GUID}-{master id}" — so GUIDs never match
@@ -1350,7 +1347,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_ledgers_with_bankdetails_and_balances() {
+    fn parses_ledgers_with_bankdetails_balances_and_link_udfs() {
         let xml = r#"<ENVELOPE><BODY><DATA><COLLECTION>
             <LEDGER NAME="HDFC Bank A/c">
                 <GUID>led-1</GUID>
@@ -1374,18 +1371,8 @@ mod tests {
         assert_eq!(bank.opening_balance, Some(-146216));
         assert_eq!(bank.closing_balance, Some(25184));
         assert!(!l[1].is_bank);
-    }
 
-    #[test]
-    fn amount_parsing_signed_paise() {
-        assert_eq!(parse_amount("251.84"), Some(25184));
-        assert_eq!(parse_amount("-1,462.16"), Some(-146216));
-        assert_eq!(parse_amount("1000"), Some(100000));
-        assert_eq!(parse_amount(""), None);
-    }
-
-    #[test]
-    fn parses_linked_company_and_ledger_udfs() {
+        // The intercompany UDFs, and the provisional link group by parent.
         let xml = r#"<ENVELOPE><BODY><DATA><COLLECTION>
             <LEDGER NAME="Loan from B">
                 <GUID>led-1</GUID>
@@ -1407,6 +1394,14 @@ mod tests {
     }
 
     #[test]
+    fn amount_parsing_signed_paise() {
+        assert_eq!(parse_amount("251.84"), Some(25184));
+        assert_eq!(parse_amount("-1,462.16"), Some(-146216));
+        assert_eq!(parse_amount("1000"), Some(100000));
+        assert_eq!(parse_amount(""), None);
+    }
+
+    #[test]
     fn alter_ledger_link_envelope_contains_udf_tags() {
         let xml = alter_ledger_link_envelope(
             "Company A",
@@ -1422,14 +1417,6 @@ mod tests {
     }
 
     #[test]
-    fn voucher_type_matrix() {
-        assert_eq!(voucher_type(true, true), "Contra");
-        assert_eq!(voucher_type(true, false), "Receipt");
-        assert_eq!(voucher_type(false, true), "Payment");
-        assert_eq!(voucher_type(false, false), "Journal");
-    }
-
-    #[test]
     fn paise_to_decimal_formats() {
         assert_eq!(paise_to_decimal(50000), "500.00");
         assert_eq!(paise_to_decimal(12345), "123.45");
@@ -1438,7 +1425,7 @@ mod tests {
     }
 
     #[test]
-    fn voucher_message_signs_and_format() {
+    fn voucher_message_signs_escapes_and_format() {
         let date = chrono::NaiveDate::from_ymd_opt(2025, 5, 2).unwrap();
         let xml = voucher_message(
             "TALLYBRIDGE-7",
@@ -1460,11 +1447,6 @@ mod tests {
         assert!(debit_at < credit_at);
         assert!(xml.contains("<AMOUNT>-500.00</AMOUNT>"));
         assert!(xml.contains("<AMOUNT>500.00</AMOUNT>"));
-    }
-
-    #[test]
-    fn voucher_message_escapes_ledger_names() {
-        let date = chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
         let xml = voucher_message("R-1", "Payment", date, "", "A & B Ltd", "Cash", 100);
         assert!(xml.contains("A &amp; B Ltd"));
     }

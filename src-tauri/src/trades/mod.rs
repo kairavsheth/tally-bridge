@@ -343,6 +343,7 @@ mod tests {
     /// directory of them (skipped otherwise — samples carry personal data
     /// and are not committed).
     #[test]
+    #[ignore = "private broker samples (TRADE_SAMPLE_DIR)"]
     fn parse_real_samples_when_available() {
         let Ok(dir) = std::env::var("TRADE_SAMPLE_DIR") else { return };
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -408,6 +409,7 @@ mod tests {
     /// exercised when TRADE_CONVERTER names "command [args...]" that emits
     /// contract-note markdown for the PDF it's given (skipped otherwise).
     #[test]
+    #[ignore = "private PDF samples + a converter (TRADE_SAMPLE_DIR + TRADE_CONVERTER)"]
     fn parse_pdf_end_to_end_when_available() {
         let (Ok(dir), Ok(conv)) =
             (std::env::var("TRADE_SAMPLE_DIR"), std::env::var("TRADE_CONVERTER"))
