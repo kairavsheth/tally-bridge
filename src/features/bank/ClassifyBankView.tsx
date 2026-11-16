@@ -86,6 +86,10 @@ type Mode = "view" | "edit";
 
 const saved = savedQueryStore("classifyBank");
 
+/** Enriched by the phone (`metadata.expense.source = mobile`). */
+const isFromPhone = (e: { expense: { source?: string | null; givenName?: string | null } | null }) =>
+  e.expense?.source === "mobile" || !!e.expense?.givenName;
+
 const TYPE_LABEL: Record<BankEntryType, string> = {
   normal: "Normal",
   contra: "Contra",
@@ -138,7 +142,7 @@ function splitReview(items: QueryItem[]) {
 
 /** The classifier's derived narration fields, beside the statement / expense
  *  columns (`daybook::classify::derived_fields`). */
-const DERIVED_FIELDS = ["Counterparty", "Month", "FY", "Channel", "Category", "Tags", "Comment"];
+const DERIVED_FIELDS = ["Counterparty", "Payee", "Month", "FY", "Channel", "Category", "Tags", "Comment"];
 
 /** "Applied to 12 entries (24 decisions) · 3 skipped: …" */
 function bulkSummary(r: BankBulkResult): string {
@@ -865,6 +869,11 @@ export function ClassifyBankView() {
                 {companyName(r.company)}
               </span>{" "}
               {bankName(r)} · {TYPE_LABEL[(it?.entryType ?? r.entryType) as BankEntryType] ?? r.entryType}
+              {isFromPhone(r) && (
+                <span class="pill pill-soft" title="Enriched from the phone">
+                  {" "}📱 {r.expense?.givenName ?? ""}
+                </span>
+              )}
             </div>
           </div>
         );
@@ -931,6 +940,8 @@ export function ClassifyBankView() {
               {companyName(e.company)}
             </span>{" "}
             {bankName(e)} · {e.statementNarration ?? ""}
+            {isFromPhone(e) && " · 📱 phone"}
+            {e.expense?.givenName && ` · ${e.expense.givenName}`}
             {e.expense?.category && ` · expense: ${e.expense.category}`}
             {e.expense?.tags && ` #${e.expense.tags}`}
           </div>
@@ -1712,6 +1723,24 @@ function BankSourcePanel({
           )}
           {grid("Statement row", d.statementColumns)}
           {grid("Expense row", d.expenseColumns)}
+          {d.mobile && (
+            <div class="detail-block">
+              <h4 class="detail-h">From the phone</h4>
+              <p class="hints">
+                {[d.mobile.givenName && `Payee: ${d.mobile.givenName}`, d.mobile.person, d.mobile.onBehalfOf && `On behalf of ${companyName(d.mobile.onBehalfOf)}`]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </p>
+              {d.mobile.sms && (
+                <>
+                  <p class="detail-original">{d.mobile.sms.body}</p>
+                  <p class="hints">
+                    SMS from {d.mobile.sms.sender} · {new Date(d.mobile.sms.receivedAt).toLocaleString()}
+                  </p>
+                </>
+              )}
+            </div>
+          )}
           {d.reference && <p class="hints">Reference: {d.reference}</p>}
           {(d.overrideComment || d.deletedComment || d.statementOverridden) && (
             <div class="detail-block">

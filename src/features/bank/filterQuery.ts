@@ -50,6 +50,8 @@ export interface SmartTerm {
   /** Canonical label shown in the chip and the dropdown. */
   label: string;
   field: string;
+  /** Sub-key of a keyed field (`expense.source`). */
+  key?: string;
   value: string;
   /** Extra words (besides the label) that should surface this term. */
   keywords: string[];
@@ -68,6 +70,8 @@ export const SMART_TERMS: SmartTerm[] = [
   { label: "classified (valid)", field: "status", value: "valid", keywords: ["valid", "classified", "complete", "done", "booked"] },
   { label: "overridden", field: "status", value: "overridden", keywords: ["overridden", "override"] },
   { label: "pushed to Tally (voucher)", field: "status", value: "voucher", keywords: ["voucher", "pushed", "tally"] },
+  // Entries the phone enriched (metadata.expense.source = mobile).
+  { label: "mobile (from the phone)", field: "expense", key: "source", value: "mobile", keywords: ["mobile", "phone", "app"] },
   { label: "deleted", field: "status", value: "deleted", keywords: ["deleted", "removed", "trash", "skipped"] },
   // Periods (Indian financial year = 1 Apr – 31 Mar).
   { label: "this financial year", field: "period", value: "thisFY", keywords: ["this financial year", "this fy", "current fy", "cfy", "this year"] },
@@ -87,8 +91,8 @@ export const REVIEW_TERMS: SmartTerm[] = [
   { label: "pushed (review)", field: "review", value: "pushed", keywords: ["pushed"] },
 ];
 
-function smartTerm(field: string, value: string): SmartTerm | undefined {
-  return [...SMART_TERMS, ...REVIEW_TERMS].find((t) => t.field === field && t.value === value);
+function smartTerm(field: string, value: string, key: string | null = null): SmartTerm | undefined {
+  return [...SMART_TERMS, ...REVIEW_TERMS].find((t) => t.field === field && t.value === value && (t.key ?? null) === key);
 }
 
 // --- Flexible date parsing -------------------------------------------------
@@ -352,7 +356,7 @@ export function serializeClause(c: Clause): string {
 export function clauseChipLabel(c: Clause): string {
   const not = c.negate ? "not " : "";
   // Friendly concepts (direction/period/type/status) read as their label.
-  const term = smartTerm(c.field, c.value);
+  const term = smartTerm(c.field, c.value, c.key);
   if (term) return `${not}${term.label}`;
   if (c.field === "date") {
     if (c.op === "between") {
@@ -465,7 +469,7 @@ export function computeSuggestions(
       for (const term of terms) {
         const hay = [term.label, ...term.keywords];
         if (hay.some((h) => h.toLowerCase().includes(lead))) {
-          out.push({ display: term.label, apply: neg + serializeClause(clause(term.field, term.value)), commit: true });
+          out.push({ display: term.label, apply: neg + serializeClause({ ...clause(term.field, term.value), key: term.key ?? null }), commit: true });
         }
       }
       // 2) Live values: company / ledger names typed directly.

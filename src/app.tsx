@@ -19,6 +19,7 @@ import { CorporateActionsView } from "./features/corporateActions/CorporateActio
 import { ClassifyBankView } from "./features/bank/ClassifyBankView";
 import { VouchersView } from "./features/vouchers/VouchersView";
 import { TradeVouchersView } from "./features/vouchers/TradeVouchersView";
+import { DevicesView } from "./features/mobile/DevicesView";
 import { SettingsView } from "./features/settings/SettingsView";
 
 type Screen =
@@ -30,6 +31,7 @@ type Screen =
   | "bankClassify"
   | "vouchers"
   | "tradeVouchers"
+  | "devices"
   | "settings";
 
 interface MenuItem {
@@ -67,6 +69,7 @@ const MENU: MenuGroup[] = [
     heading: "Config",
     items: [
       // Settings moves off "s" (now Import's) to "g" (settinGs).
+      { id: "devices", label: "Devices", access: "m" },
       { id: "settings", label: "Settings", access: "g" },
     ],
   },
@@ -260,6 +263,7 @@ export function App() {
           {screen === "bankClassify" && <ClassifyBankView />}
           {screen === "vouchers" && <VouchersView />}
           {screen === "tradeVouchers" && <TradeVouchersView />}
+          {screen === "devices" && <DevicesView />}
           {screen === "settings" && <SettingsView />}
         </main>
       </div>

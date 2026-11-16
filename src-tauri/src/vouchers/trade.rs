@@ -1819,6 +1819,8 @@ fn rate_str(rate: i64) -> String {
 }
 
 #[cfg(test)]
+// Paise literals are written rupees_paise (e.g. 12_000_00 = ₹12,000.00).
+#[allow(clippy::inconsistent_digit_grouping)]
 mod tests {
     use super::*;
     use crate::models::{StockBatchBalance, TradeCharge, TradeGroupRow, TradeLine};

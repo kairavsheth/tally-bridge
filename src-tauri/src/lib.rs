@@ -31,7 +31,9 @@ mod ingest;
 mod intercompany;
 mod learn;
 mod models;
+mod mobile;
 mod state;
+mod sync;
 mod tally;
 mod trades;
 mod vouchers;
@@ -43,6 +45,15 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(state::AppState::new())
+        .setup(|app| {
+            use tauri::Manager;
+            // Mobile sync listener: only when a sync identity already exists.
+            if let Ok(dir) = app.path().app_data_dir() {
+                let state = app.state::<state::AppState>();
+                sync::start_if_enabled(&state.sync, &dir, &state.db);
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::auth::auth_status,
             commands::auth::list_fido_devices,
@@ -66,6 +77,17 @@ pub fn run() {
             commands::transactions::narration_field_options,
             commands::transactions::get_setting,
             commands::transactions::set_setting,
+            commands::mobile::mobile_devices,
+            commands::mobile::mobile_pair_start,
+            commands::mobile::mobile_pair_status,
+            commands::mobile::mobile_revoke_device,
+            commands::mobile::mobile_sync_status,
+            commands::mobile::mobile_unbound_accounts,
+            commands::mobile::mobile_bind_account,
+            commands::mobile::mobile_match_work_list,
+            commands::mobile::mobile_txn_candidates,
+            commands::mobile::mobile_link_manual,
+            commands::mobile::mobile_dismiss_txn,
             commands::intercompany::list_intercompany_links,
             commands::intercompany::save_intercompany_link,
             commands::intercompany::set_addon_parent_card,

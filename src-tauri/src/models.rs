@@ -735,6 +735,8 @@ pub struct EntryDetail {
     pub statement_overridden: bool,
     /// The reason for that statement-level balance override.
     pub statement_override_comment: Option<String>,
+    /// What the phone sent (present when the entry is enriched from mobile).
+    pub mobile: Option<MobileDetail>,
 }
 
 /// One piece of an @mention narration template: literal `text`, or a `field`
@@ -756,6 +758,30 @@ pub struct ExpenseEnrichment {
     pub category: Option<String>,
     pub tags: Option<String>,
     pub comment: Option<String>,
+    /// `mobile` when the phone wrote it (`metadata.expense.source`).
+    pub source: Option<String>,
+    /// The phone's given name for the payee (`metadata.mobile.givenName`).
+    pub given_name: Option<String>,
+}
+
+/// What the phone sent about an entry (`metadata.mobile`) plus the SMS it was
+/// parsed from, when the device syncs message bodies (`mobile_txns.sms`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileDetail {
+    pub given_name: Option<String>,
+    /// Company GUID the spend was made on behalf of.
+    pub on_behalf_of: Option<String>,
+    pub person: Option<String>,
+    pub sms: Option<MobileSms>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileSms {
+    pub sender: String,
+    pub body: String,
+    pub received_at: i64,
 }
 
 // --- Day Book query (flat, GitHub-style filtering) -------------------------
@@ -2505,4 +2531,110 @@ pub struct OffMarketSuggestions {
     pub gift_out: Vec<CaSuggestion>,
     /// Charge kind → expense ledgers.
     pub charges: std::collections::HashMap<String, Vec<CaSuggestion>>,
+}
+
+// --- Mobile sync (Devices screen) ---------------------------------------------------------------
+
+/// A paired phone with its transaction counts by match status.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileDevice {
+    pub id: String,
+    pub name: String,
+    /// Company GUID chosen at pairing.
+    pub company: String,
+    pub person: String,
+    /// Epoch milliseconds.
+    pub paired_at: i64,
+    pub last_sync_at: Option<i64>,
+    pub last_addr: Option<String>,
+    pub app_version: Option<String>,
+    pub rules_version: Option<String>,
+    pub revoked: bool,
+    pub revoked_at: Option<i64>,
+    pub pending_count: i64,
+    pub unbound_count: i64,
+    pub unmatched_count: i64,
+    /// Tied matches awaiting a decision (resolved in a later phase).
+    pub ambiguous_count: i64,
+}
+
+/// A started pairing: what the QR dialog shows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobilePairStart {
+    /// Identifies the token for `mobile_pair_status` (its stored hash).
+    pub pairing_id: String,
+    /// PROTOCOL.md section 2.1 JSON string.
+    pub qr_payload: String,
+    pub qr_svg: String,
+    /// Epoch milliseconds.
+    pub expires_at: i64,
+    pub port: u16,
+    pub cert_fingerprint: String,
+    pub addresses: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum MobilePairStatus {
+    Pending,
+    Paired { device: Box<MobileDevice> },
+    Expired,
+}
+
+/// The sync daemon as the Devices screen shows it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileSyncStatus {
+    /// A sync identity exists (a device was set up on this machine).
+    pub set_up: bool,
+    pub listening: bool,
+    pub port: Option<u16>,
+    pub addresses: Vec<String>,
+    pub cert_fingerprint: Option<String>,
+    pub desktop_name: Option<String>,
+    /// The database is unlocked (while locked, pushes go to the spool).
+    pub unlocked: bool,
+}
+
+/// An account the phone reported that has no ledger yet.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileUnboundAccount {
+    pub company: String,
+    pub institution: String,
+    /// `AccountKind` string: bank, creditCard, debitCard, prepaid, wallet, upi, unknown.
+    pub kind: String,
+    pub tail: String,
+    pub proposed_ledger_guid: Option<String>,
+    pub proposed_ledger_name: Option<String>,
+    /// Transactions waiting for the binding.
+    pub txn_count: i64,
+}
+
+/// A phone transaction the desktop user has to resolve: a tied match or an
+/// unmatched / foreign-currency row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileMatchItem {
+    pub uuid: String,
+    pub device_name: String,
+    pub person: String,
+    pub company: String,
+    pub entry_date: String,
+    /// Absolute paise.
+    pub amount: i64,
+    pub deposit: bool,
+    pub counterparty: Option<String>,
+    pub reference: Option<String>,
+    pub currency: String,
+    pub account_tail: Option<String>,
+    pub ledger_name: Option<String>,
+    /// `ambiguous` | `unmatched`.
+    pub status: String,
+    /// `tie` | `noCandidate` | `foreignCurrency`.
+    pub reason: Option<String>,
+    /// The tied entries (ambiguous rows only).
+    pub candidates: Vec<EntryRef>,
 }

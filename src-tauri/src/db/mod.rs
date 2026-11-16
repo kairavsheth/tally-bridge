@@ -7,11 +7,14 @@
 
 pub mod cache;
 pub mod corporate_actions;
+pub mod bank_classify;
 pub mod daybook;
 pub mod intercompany;
 pub mod ipo;
 pub mod offmarket;
 pub mod learn;
+pub mod mobile;
+pub mod mobile_match;
 mod migrations;
 pub mod store;
 pub mod trades;

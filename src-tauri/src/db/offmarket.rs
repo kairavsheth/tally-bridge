@@ -559,6 +559,8 @@ pub fn suggestions(conn: &Connection, company: &str) -> Result<OffMarketSuggesti
 }
 
 #[cfg(test)]
+// Paise literals are written rupees_paise (e.g. 12_000_00 = ₹12,000.00).
+#[allow(clippy::inconsistent_digit_grouping)]
 mod tests {
     use super::*;
     use crate::db::open_in_memory;

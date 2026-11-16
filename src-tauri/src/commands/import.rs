@@ -506,6 +506,8 @@ pub async fn confirm_import(
     if let Err(e) = learn_account(conn, &args) {
         eprintln!("statement-account learning failed: {e}");
     }
+    // Phone transactions waiting for this statement (never fails the import).
+    db::mobile_match::after_statement_import(conn, result.statement_id);
     Ok(result)
 }
 

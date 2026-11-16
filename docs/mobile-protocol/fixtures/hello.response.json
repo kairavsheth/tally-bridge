@@ -1,0 +1,15 @@
+{
+  "protocol": 1,
+  "minAppVersion": "0.1.0",
+  "deviceId": "d1a8e3c4-7b52-4f90-8e16-3c9a2b7d5f08",
+  "desktopState": "unlocked",
+  "deviceStatus": "active",
+  "desktopName": "ACCOUNTS-PC",
+  "company": {
+    "guid": "7c1e5a90-3b24-4d68-91f7-a0e2c4b86d13-00000021",
+    "name": "Kishan Family Office"
+  },
+  "person": "Kishan",
+  "seq": 1042,
+  "serverTime": 1794470405123
+}
