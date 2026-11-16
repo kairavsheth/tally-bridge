@@ -1,0 +1,166 @@
+{
+  "description": "Maps the SMS engine's ParsedExpenseMessage.transactionType to a transaction direction. Source: com.expenseengine.sms.model.ParsedExpenseMessage (field `transactionType`, from rules.json `data_fields.transaction_type` or a `transaction_type_rule` discriminator option) and ParsedExpenseMessage.flags (a Map<String,Boolean>; key `income`, set from rules.json `pos_type_rules[].income_flag_override`).",
+  "engineFields": {
+    "transactionType": "ParsedExpenseMessage.transactionType (String, may be null)",
+    "incomeFlag": "ParsedExpenseMessage.flags[\"income\"] (Boolean, absent unless a pos_type_rules option sets income_flag_override)"
+  },
+  "directions": [
+    "cr",
+    "dr",
+    "notTransaction"
+  ],
+  "types": {
+    "credit": "cr",
+    "credit_atm": "dr",
+    "net_banking": "dr",
+    "upi": "dr",
+    "credit_card": "dr",
+    "debit_card": "dr",
+    "debit_atm": "dr",
+    "debit_prepaid": "dr",
+    "cheque": "dr",
+    "bill_pay": "dr",
+    "ecs": "dr",
+    "cash": "dr",
+    "balance": "notTransaction",
+    "default": "dr"
+  },
+  "incomeFlagRule": "If flags[\"income\"] is true and the table result is not notTransaction, the direction is cr regardless of transactionType (directionSource `table`: the flag is a deterministic rule override). flags[\"income\"] == false or absent changes nothing. A balance message stays notTransaction even with the income flag. The income flag is applied before keyword inference, so a null/unknown type with income == true is cr with source `table`.",
+  "unknownTypeRule": "A transactionType that is null or not listed here is NOT mapped through the table: the phone infers the direction from the SMS body using `inference` below and records `facts.directionSource` (`keyword` or `fallback`). The unknown type should also be logged by the phone for review. A listed type (including `default`) is mapped by the table and has directionSource `table`.",
+  "notes": [
+    "credit_atm appears in rules.json (5 patterns) and every pattern is a cash withdrawal on a credit card (e.g. \"cash withdrawn ... credit card ending\", \"towards atm wdl\", avl cash limit), so dr. Corrected from an earlier cr guess.",
+    "A null or unlisted transactionType never silently becomes dr: see `inference` and `unknownTypeRule`.",
+    "credit_card means a card spend (debit of the card account), not a credit to it; the direction is dr. Card refunds are expected to arrive as `credit` or via the income flag, or (null type) through the `refund`/`reversal` keywords.",
+    "Verify against the owner's real SMS corpus in phase 2 before trusting this table."
+  ],
+  "cases": [
+    {
+      "transactionType": "credit",
+      "income": null,
+      "expected": "cr",
+      "directionSource": "table"
+    },
+    {
+      "transactionType": "upi",
+      "income": null,
+      "expected": "dr",
+      "directionSource": "table"
+    },
+    {
+      "transactionType": "upi",
+      "income": true,
+      "expected": "cr",
+      "directionSource": "table"
+    },
+    {
+      "transactionType": "credit_card",
+      "income": false,
+      "expected": "dr",
+      "directionSource": "table"
+    },
+    {
+      "transactionType": "credit_atm",
+      "income": null,
+      "expected": "dr",
+      "directionSource": "table"
+    },
+    {
+      "transactionType": "balance",
+      "income": null,
+      "expected": "notTransaction",
+      "directionSource": "table"
+    },
+    {
+      "transactionType": "balance",
+      "income": true,
+      "expected": "notTransaction",
+      "directionSource": "table"
+    },
+    {
+      "transactionType": "default",
+      "income": null,
+      "expected": "dr",
+      "directionSource": "table"
+    },
+    {
+      "transactionType": null,
+      "income": null,
+      "body": "Rs 500 credited to your account",
+      "expected": "cr",
+      "directionSource": "keyword"
+    },
+    {
+      "transactionType": null,
+      "income": null,
+      "body": "Rs 500 debited from your account",
+      "expected": "dr",
+      "directionSource": "keyword"
+    },
+    {
+      "transactionType": null,
+      "income": null,
+      "body": "Refund of Rs 500 processed",
+      "expected": "cr",
+      "directionSource": "keyword"
+    },
+    {
+      "transactionType": null,
+      "income": null,
+      "body": "Txn of Rs 320 on card 4321 at XYZ STORE",
+      "expected": "dr",
+      "directionSource": "fallback"
+    },
+    {
+      "transactionType": null,
+      "income": null,
+      "body": "Rs 500 debited; reversal credited",
+      "expected": "dr",
+      "directionSource": "fallback"
+    },
+    {
+      "transactionType": null,
+      "income": true,
+      "body": "Txn of Rs 320",
+      "expected": "cr",
+      "directionSource": "table"
+    },
+    {
+      "transactionType": "something_new",
+      "income": null,
+      "body": "Rs 90 received from A",
+      "expected": "cr",
+      "directionSource": "keyword"
+    },
+    {
+      "transactionType": "something_new",
+      "income": null,
+      "body": "Rs 90 on card",
+      "expected": "dr",
+      "directionSource": "fallback"
+    }
+  ],
+  "inference": {
+    "appliesWhen": "transactionType is null or not a key of `types`, and the income flag did not decide. Manual rows never use inference (the user states the direction; directionSource `table`).",
+    "matching": "Case-insensitive, whole-word match on the SMS body (a word is a run of letters; `credited` does not match inside `uncredited`). Only the listed forms count.",
+    "cr": [
+      "credited",
+      "received",
+      "deposited",
+      "refund",
+      "refunded",
+      "reversal"
+    ],
+    "dr": [
+      "debited",
+      "withdrawn",
+      "spent",
+      "paid"
+    ],
+    "result": "Only cr keywords present -> cr, directionSource `keyword`. Only dr keywords present -> dr, directionSource `keyword`. Neither or both -> dr, directionSource `fallback` (the row also goes to the phone's review queue with a direction toggle)."
+  },
+  "directionSource": {
+    "table": "Direction came from the table (listed transactionType, or the income flag), or from the user for manual rows. Default when the field is absent.",
+    "keyword": "Direction was inferred from exactly one side's keywords in the SMS body.",
+    "fallback": "No keyword, or conflicting keywords: dr was assumed. The desktop matcher tries the stated direction first, then the opposite."
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "accounts": [
+    { "seq": 1031, "id": 12, "institution": "HDFC Bank", "tail": "4321", "kind": "creditCard", "ledgerGuid": "7c1e5a90-3b24-4d68-91f7-a0e2c4b86d13-0000003b", "ledgerName": "HDFC Regalia CC 4321", "source": "auto", "deleted": false },
+    { "seq": 1040, "id": 13, "institution": "ICICI Bank", "tail": "8890", "kind": "bank", "ledgerGuid": "7c1e5a90-3b24-4d68-91f7-a0e2c4b86d13-0000004a", "ledgerName": "ICICI Savings 8890", "source": "phone", "deleted": false }
+  ],
+  "categories": [
+    { "seq": 1002, "id": 3, "name": "Food & Dining", "archived": false },
+    { "seq": 1002, "id": 5, "name": "Tea & Snacks", "archived": false },
+    { "seq": 1045, "id": 9, "name": "Rent", "archived": false }
+  ],
+  "companies": [
+    { "seq": 1001, "guid": "7c1e5a90-3b24-4d68-91f7-a0e2c4b86d13-00000021", "name": "Kishan Family Office", "deleted": false },
+    { "seq": 1001, "guid": "7c1e5a90-3b24-4d68-91f7-a0e2c4b86d13-00000022", "name": "Kishan Trading Co", "deleted": false }
+  ],
+  "examples": [
+    {
+      "seq": 1020,
+      "merchantKey": "SWIGGY",
+      "givenName": "Swiggy order",
+      "categoryId": 3,
+      "onBehalfOf": null,
+      "tags": ["food"],
+      "accountTail": "4321",
+      "amountPaise": 31200,
+      "confirmedAt": 1794100000000
+    }
+  ],
+  "nextSince": 1045,
+  "hasMore": false,
+  "serverTime": 1794470420000
+}

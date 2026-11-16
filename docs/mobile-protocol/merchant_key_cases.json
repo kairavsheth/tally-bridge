@@ -1,0 +1,251 @@
+[
+  {
+    "input": "swiggy",
+    "expected": "SWIGGY",
+    "note": "Plain merchant, upper-cased"
+  },
+  {
+    "input": "  Swiggy   ",
+    "expected": "SWIGGY",
+    "note": "Leading/trailing/inner whitespace collapsed"
+  },
+  {
+    "input": "SWIGGY",
+    "expected": "SWIGGY",
+    "note": "Already normal"
+  },
+  {
+    "input": "swiggy@icici",
+    "expected": "SWIGGY",
+    "note": "UPI address: part before @"
+  },
+  {
+    "input": "SWIGGY@ICICI",
+    "expected": "SWIGGY",
+    "note": "UPI address, upper case input"
+  },
+  {
+    "input": "swiggy.food@axisbank",
+    "expected": "SWIGGY.FOOD",
+    "note": "UPI local part is kept whole, dots included; no further stripping"
+  },
+  {
+    "input": "BUNDL TECHNOLOGIES PVT LTD",
+    "expected": "BUNDL TECHNOLOGIES",
+    "note": "EXPECTED: does NOT normalise to SWIGGY (Swiggy's legal entity name); the user maps it once and merchant memory learns it"
+  },
+  {
+    "input": "Bundl Technologies Private Limited",
+    "expected": "BUNDL TECHNOLOGIES",
+    "note": "Same legal entity, mixed case; company suffix PRIVATE LIMITED stripped, still not SWIGGY"
+  },
+  {
+    "input": "BUNDL TECHNOLOGIES PVT. LTD.",
+    "expected": "BUNDL TECHNOLOGIES",
+    "note": "Trailing punctuation on PVT./LTD. is stripped"
+  },
+  {
+    "input": "SWIGGY BANGALORE IN",
+    "expected": "SWIGGY",
+    "note": "Card-network suffix: city + country code"
+  },
+  {
+    "input": "SWIGGY BANGALORE",
+    "expected": "SWIGGY",
+    "note": "City suffix without country"
+  },
+  {
+    "input": "SWIGGY 1234567890",
+    "expected": "SWIGGY",
+    "note": "Trailing digit run >= 6 is a transaction id"
+  },
+  {
+    "input": "ZOMATO 123456 GURGAON IN",
+    "expected": "ZOMATO",
+    "note": "Stripping repeats until stable: country, city, then id"
+  },
+  {
+    "input": "AMAZON PAY INDIA PRIVATE LIMITED",
+    "expected": "AMAZON PAY",
+    "note": "INDIA and PRIVATE LIMITED stripped"
+  },
+  {
+    "input": "AMAZON PAY INDIA PVT LTD",
+    "expected": "AMAZON PAY",
+    "note": "INDIA and PVT LTD stripped"
+  },
+  {
+    "input": "AMAZON123456789",
+    "expected": "AMAZON",
+    "note": "Digit run glued to the name is stripped"
+  },
+  {
+    "input": "IRCTC 12345",
+    "expected": "IRCTC 12345",
+    "note": "5-digit run is kept (only runs of 6 or more are ids)"
+  },
+  {
+    "input": "TATA 1MG 1234",
+    "expected": "TATA 1MG 1234",
+    "note": "Short digit runs kept"
+  },
+  {
+    "input": "9876543210@ybl",
+    "expected": "9876543210",
+    "note": "Phone-number VPA: local part kept even though it is a long digit run (UPI rule takes precedence)"
+  },
+  {
+    "input": "paytm-12345678@paytm",
+    "expected": "PAYTM-12345678",
+    "note": "UPI local part kept whole"
+  },
+  {
+    "input": "john.doe@oksbi",
+    "expected": "JOHN.DOE",
+    "note": "Person VPA"
+  },
+  {
+    "input": "user@bank extra",
+    "expected": "USER@BANK EXTRA",
+    "note": "Contains whitespace so it is not a UPI address; @ is kept"
+  },
+  {
+    "input": "",
+    "accountKind": "debitCard",
+    "accountTail": "4321",
+    "expected": "debitCard:4321",
+    "note": "Empty text: accountKind:accountTail (ATM withdrawals group per account)"
+  },
+  {
+    "input": "   ",
+    "accountKind": "bank",
+    "accountTail": "1234",
+    "expected": "bank:1234",
+    "note": "Blank text behaves as empty"
+  },
+  {
+    "input": "",
+    "accountKind": "creditCard",
+    "accountTail": "7788",
+    "expected": "creditCard:7788",
+    "note": "Empty text on a credit card"
+  },
+  {
+    "input": "",
+    "expected": "unknown:none",
+    "note": "Empty with no account info: unknown:none"
+  },
+  {
+    "input": null,
+    "accountKind": "debitCard",
+    "accountTail": "4321",
+    "expected": "debitCard:4321",
+    "note": "Null counterparty behaves as empty"
+  },
+  {
+    "input": "ATM",
+    "expected": "ATM",
+    "note": "A non-empty 'ATM' is a normal key; only truly empty text uses the fallback"
+  },
+  {
+    "input": "INDIA",
+    "accountKind": "bank",
+    "accountTail": "1234",
+    "expected": "bank:1234",
+    "note": "Everything stripped as a suffix: nothing left so fallback applies"
+  },
+  {
+    "input": "PVT LTD",
+    "accountKind": "creditCard",
+    "accountTail": "9999",
+    "expected": "creditCard:9999",
+    "note": "Only company suffixes: fallback"
+  },
+  {
+    "input": "RELIANCE RETAIL LTD",
+    "expected": "RELIANCE RETAIL",
+    "note": "LTD stripped"
+  },
+  {
+    "input": "RELIANCE RETAIL LIMITED MUMBAI IN",
+    "expected": "RELIANCE RETAIL",
+    "note": "Country, city, LIMITED stripped"
+  },
+  {
+    "input": "BIG BASKET*123456",
+    "expected": "BIG BASKET",
+    "note": "Separator before the id is removed with it"
+  },
+  {
+    "input": "UBER INDIA SYSTEMS PVT LTD",
+    "expected": "UBER INDIA SYSTEMS",
+    "note": "INDIA in the middle is kept; only trailing suffixes go"
+  },
+  {
+    "input": "OLA  CABS  BANGALORE  IN",
+    "expected": "OLA CABS",
+    "note": "Multiple spaces collapse first"
+  },
+  {
+    "input": "DMART NEW DELHI",
+    "expected": "DMART",
+    "note": "Multi-word city suffix"
+  },
+  {
+    "input": "DELHI DARBAR",
+    "expected": "DELHI DARBAR",
+    "note": "City at the start is part of the name; the city is only stripped when it is the LAST token and another token remains"
+  },
+  {
+    "input": "DOMINOS MUMBAI",
+    "expected": "DOMINOS",
+    "note": "Trailing city with another token remaining is stripped"
+  },
+  {
+    "input": "MUMBAI",
+    "accountKind": "bank",
+    "accountTail": "1234",
+    "expected": "MUMBAI",
+    "note": "A lone city name stays: stripping it would leave nothing"
+  },
+  {
+    "input": "MUMBAI TIFFIN CENTRE",
+    "expected": "MUMBAI TIFFIN CENTRE",
+    "note": "A city in the middle (or first) stays"
+  },
+  {
+    "input": "DELHI DARBAR DELHI",
+    "expected": "DELHI DARBAR",
+    "note": "Only the trailing city goes; the leading one stays"
+  },
+  {
+    "input": "NEW DELHI",
+    "expected": "NEW DELHI",
+    "note": "Multi-word city phrase alone: nothing would remain so it stays (no fallback to stripping just DELHI)"
+  },
+  {
+    "input": "DELHI IN",
+    "expected": "DELHI",
+    "note": "Country token goes first, then DELHI is the lone remaining token and stays"
+  },
+  {
+    "input": "STARBUCKS COFFEE INDIA PVT. LTD",
+    "expected": "STARBUCKS COFFEE",
+    "note": "Mixed suffixes with punctuation"
+  },
+  {
+    "input": "FLIPKART INTERNET PRIVATE LIMITED BANGALORE IN",
+    "expected": "FLIPKART INTERNET",
+    "note": "Full card-network + legal suffix chain"
+  },
+  {
+    "input": "HDFC BANK LTD.",
+    "expected": "HDFC BANK",
+    "note": "Trailing period"
+  },
+  {
+    "input": "Mr. D'Souza",
+    "expected": "MR. D'SOUZA",
+    "note": "Inner punctuation preserved"
+  }
+]

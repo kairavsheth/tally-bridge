@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "spoolFull",
+    "message": "Spool is full (64 MB) while the desktop is locked. Retry later."
+  }
+}
