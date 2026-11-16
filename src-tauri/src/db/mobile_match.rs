@@ -328,6 +328,8 @@ pub fn sync_enrichment(conn: &Connection, uuid: &str, now: i64) -> Result<()> {
         on_behalf_of: input.on_behalf_of.clone(),
         counterparty,
         reference,
+        receipt_type: input.receipt_type.map(|r| r.as_str().to_string()),
+        settlement_reason: input.settlement_reason.clone(),
     };
     let meta = store::entry_metadata(conn, entry_id)?;
     let pushed = store::entry_push_locked(conn, entry_id)?;
@@ -1000,6 +1002,38 @@ mod tests {
         assert_eq!(m["mobile"]["person"], "Kishan");
         let binding: String = c.query_row("SELECT source FROM mobile_accounts", [], |r| r.get(0)).unwrap();
         assert_eq!(binding, "auto");
+    }
+
+    #[test]
+    fn settlement_receipt_type_is_written_to_metadata_mobile() {
+        use crate::sync::protocol::{Direction, ReceiptType};
+        let c = db();
+        let d = pair(&c, 1);
+        let st = stmt(&c, LED, "2026-11-01", "2026-11-30");
+        let e = entry(&c, st, LED, "2026-11-11", 54900, true, "REFUND BUNDL TECH");
+        let mut x = t(U1, 1);
+        x.facts.direction = Direction::Cr;
+        x.input.kind = None;
+        x.input.receipt_type = Some(ReceiptType::Settlement);
+        x.input.settlement_reason = Some("refund".into());
+        assert_eq!(push(&c, &d, x), AckStatus::Accepted);
+        assert_eq!(state(&c, U1).2, Some(e));
+        let m = meta(&c, e);
+        assert_eq!(m["mobile"]["receiptType"], "settlement");
+        assert_eq!(m["mobile"]["settlementReason"], "refund");
+        assert_eq!(m["expense"]["category"], "Food");
+    }
+
+    #[test]
+    fn without_receipt_type_metadata_carries_nulls() {
+        let c = db();
+        let d = pair(&c, 1);
+        let st = stmt(&c, LED, "2026-11-01", "2026-11-30");
+        let e = entry(&c, st, LED, "2026-11-11", 54900, false, "BUNDL TECH");
+        assert_eq!(push(&c, &d, t(U1, 1)), AckStatus::Accepted);
+        let m = meta(&c, e);
+        assert!(m["mobile"]["receiptType"].is_null());
+        assert!(m["mobile"]["settlementReason"].is_null());
     }
 
     #[test]

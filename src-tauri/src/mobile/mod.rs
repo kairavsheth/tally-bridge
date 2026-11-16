@@ -190,6 +190,8 @@ pub(crate) mod tests {
             notes: None,
             tags: vec![],
             kind: Some(Kind::Expense),
+            receipt_type: None,
+            settlement_reason: None,
             deleted: false,
             deleted_reason: None,
         }

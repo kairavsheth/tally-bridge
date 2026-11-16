@@ -335,6 +335,10 @@ export interface MobileDetail {
   /** Company GUID the spend was made on behalf of. */
   onBehalfOf: string | null;
   person: string | null;
+  /** Money received: `income` or `settlement` (offsets spending). */
+  receiptType: string | null;
+  /** With a settlement: `refund`, `split`, `reimbursement`, `cashback`, `other` (free text). */
+  settlementReason: string | null;
   sms: { sender: string; body: string; receivedAt: number } | null;
 }
 
