@@ -176,7 +176,7 @@ async fn harness(spool_cap: u64) -> Harness {
 impl Harness {
     fn token(&self) -> String {
         let g = self.db.lock().unwrap();
-        mobile::create_pairing_token(g.as_ref().unwrap(), CO, "Kishan", Some("Pixel"), 300, now()).unwrap().0
+        mobile::create_pairing_token(g.as_ref().unwrap(), CO, Some("Pixel"), 300, now()).unwrap().0
     }
 
     fn phone(&self) -> Phone {
@@ -227,7 +227,6 @@ async fn full_lifecycle() {
     assert_eq!(s, StatusCode::OK, "{v}");
     let pair: PairResponse = serde_json::from_value(v).unwrap();
     assert_eq!(pair.company, CompanyRef { guid: CO.into(), name: "Family".into() });
-    assert_eq!(pair.person, "Kishan");
     assert_eq!(pair.desktop_name, "TEST-PC");
     let device_id = pair.device_id;
     let (s, v, _) = ph.pair(&token).await;
@@ -293,7 +292,7 @@ async fn full_lifecycle() {
     assert_eq!(s, StatusCode::OK);
     let hello: HelloResponse = serde_json::from_value(v).unwrap();
     assert_eq!(hello.desktop_state, DesktopState::Locked);
-    assert!(hello.company.is_none() && hello.person.is_none() && hello.seq.is_none());
+    assert!(hello.company.is_none() && hello.seq.is_none());
     assert_eq!(hello.device_id, device_id);
 
     // Shape / cap validation still applies while locked.

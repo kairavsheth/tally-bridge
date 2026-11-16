@@ -98,12 +98,11 @@ struct Row {
     duplicate_of: Option<String>,
     facts: String,
     deleted: bool,
-    person: String,
 }
 
 const ROW_COLS: &str = "t.uuid, t.device_id, t.company, t.institution, t.account_tail, t.account_kind,
     t.status, t.status_reason, t.ledger_guid, t.match_ledger_guid, t.entry_date, t.matched_entry_id,
-    t.matched_on, t.duplicate_of, t.facts, t.deleted, d.person";
+    t.matched_on, t.duplicate_of, t.facts, t.deleted";
 
 fn load_row(conn: &Connection, uuid: &str) -> Result<Option<Row>> {
     Ok(conn
@@ -130,7 +129,6 @@ fn load_row(conn: &Connection, uuid: &str) -> Result<Option<Row>> {
                     duplicate_of: r.get(13)?,
                     facts: r.get(14)?,
                     deleted: r.get::<_, i64>(15)? != 0,
-                    person: r.get(16)?,
                 })
             },
         )
@@ -291,19 +289,18 @@ fn strip_enrichment(conn: &Connection, uuid: &str, entry_id: i64) -> Result<()> 
 /// wrote. Records `applied_rev` (the rev whose confirmed input the entry now
 /// holds, `NULL` when none). Safe to re-run.
 pub fn sync_enrichment(conn: &Connection, uuid: &str, now: i64) -> Result<()> {
-    type EnrichRow = (i64, String, String, Option<String>, Option<String>, Option<i64>, Option<i64>, String);
+    type EnrichRow = (i64, String, String, Option<String>, Option<String>, Option<i64>, Option<i64>);
     let row: Option<EnrichRow> = conn
         .query_row(
-            "SELECT t.rev, t.device_id, t.input, t.counterparty, t.reference, t.matched_entry_id, t.applied_rev,
-                    d.person
+            "SELECT t.rev, t.device_id, t.input, t.counterparty, t.reference, t.matched_entry_id, t.applied_rev
                FROM mobile_txns t JOIN devices d ON d.id = t.device_id WHERE t.uuid = ?1",
             [uuid],
             |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
             },
         )
         .optional()?;
-    let Some((rev, device_id, input, counterparty, reference, Some(entry_id), applied, person)) = row else {
+    let Some((rev, device_id, input, counterparty, reference, Some(entry_id), applied)) = row else {
         return Ok(());
     };
     let input: Input = serde_json::from_str(&input)
@@ -318,7 +315,6 @@ pub fn sync_enrichment(conn: &Connection, uuid: &str, now: i64) -> Result<()> {
         uuid: uuid.to_string(),
         device_id,
         rev,
-        person: Some(person),
         review_state: input.review_state,
         deleted: input.deleted,
         category,
@@ -398,7 +394,7 @@ struct Route {
 
 fn route_of(conn: &Connection, row: &Row, ledger: &crate::models::TallyLedger) -> Result<Route> {
     let company_name = super::mobile::company_name(conn, &row.company)?.unwrap_or_default();
-    let names = [row.person.clone(), company_name];
+    let names = [company_name];
     let parent = if ledger.link_group == Some(LinkGroupKind::AddonCard) {
         super::intercompany::parent_card_of(conn, &ledger.guid)?
     } else {
@@ -751,7 +747,6 @@ fn linked_uuids(conn: &Connection, entry_id: i64) -> Result<Vec<String>> {
 pub struct WorkItem {
     pub uuid: String,
     pub device_name: String,
-    pub person: String,
     pub company: String,
     pub entry_date: String,
     pub amount: i64,
@@ -791,7 +786,6 @@ pub fn work_list(conn: &Connection) -> Result<Vec<WorkItem>> {
         out.push(WorkItem {
             uuid,
             device_name,
-            person: row.person.clone(),
             company: row.company.clone(),
             entry_date: row.entry_date.clone(),
             amount: facts.amount_paise,
@@ -926,7 +920,7 @@ mod tests {
     }
 
     fn pair(c: &Connection, n: u8) -> Device {
-        let (tok, _) = create_pairing_token(c, CO, "Kishan", None, 300, NOW).unwrap();
+        let (tok, _) = create_pairing_token(c, CO, None, 300, NOW).unwrap();
         pair_device(c, &tok, &format!("Phone {n}"), "0.1.0", 1, &format!("{n:064x}"), NOW).unwrap()
     }
 
@@ -997,7 +991,6 @@ mod tests {
         assert_eq!(m["expense"]["category"], "Food");
         assert_eq!(m["expense"]["source"], "mobile");
         assert_eq!(m["mobile"]["uuid"], U1);
-        assert_eq!(m["mobile"]["person"], "Kishan");
         let binding: String = c.query_row("SELECT source FROM mobile_accounts", [], |r| r.get(0)).unwrap();
         assert_eq!(binding, "auto");
     }

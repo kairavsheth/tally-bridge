@@ -32,7 +32,6 @@ fn to_view(d: store::Device, counts: &HashMap<(String, String), i64>) -> MobileD
         id: d.id,
         name: d.name,
         company: d.company,
-        person: d.person,
         paired_at: d.paired_at,
         last_sync_at: d.last_sync_at,
         last_addr: d.last_addr,
@@ -59,15 +58,10 @@ pub async fn mobile_pair_start(
     app: AppHandle,
     state: State<'_, AppState>,
     company: String,
-    person: String,
     label: Option<String>,
 ) -> Result<MobilePairStart> {
-    let person = person.trim().to_string();
     if company.trim().is_empty() {
         return Err(Error::InvalidInput("choose the company this phone belongs to".into()));
-    }
-    if person.is_empty() {
-        return Err(Error::InvalidInput("the person (card holder name) is required".into()));
     }
     let label = label.map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
     let dir = data_dir(&app)?;
@@ -78,7 +72,7 @@ pub async fn mobile_pair_start(
     let (token, expires_at) = {
         let guard = state.db.lock().unwrap();
         let conn = guard.as_ref().ok_or_else(locked)?;
-        store::create_pairing_token(conn, &company, &person, label.as_deref(), pairing::PAIRING_TTL_SECS, now)?
+        store::create_pairing_token(conn, &company, label.as_deref(), pairing::PAIRING_TTL_SECS, now)?
     };
     let qr_payload = pairing::qr_payload(&info.desktop_name, &addresses, info.port, &info.cert_sha256, &token)?;
     let qr_svg = pairing::qr_svg(&qr_payload)?;
@@ -237,7 +231,6 @@ pub async fn mobile_match_work_list(state: State<'_, AppState>) -> Result<Vec<Mo
                 candidates: entry_refs(conn, &w.candidate_ids)?,
                 uuid: w.uuid,
                 device_name: w.device_name,
-                person: w.person,
                 company: w.company,
                 entry_date: w.entry_date,
                 amount: w.amount,

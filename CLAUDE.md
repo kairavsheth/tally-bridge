@@ -1166,12 +1166,12 @@ wire contract in `docs/mobile-protocol/PROTOCOL.md`. Pieces: `sync/` (daemon),
   **public** key, so the daemon needs no database key. While locked, pushes are
   sealed into a **spool** (X25519 to the DB-held private key) and replayed on
   unlock (`sync::install_connection`). mDNS advertises `_tallybridge._tcp`.
-- **Pairing** (`mobile_pair_start(company GUID, person, label)`): ensures the
+- **Pairing** (`mobile_pair_start(company GUID, label)`): ensures the
   identity, creates a one-time 5-minute token (only its SHA-256 stored) and
   returns the PROTOCOL §2.1 QR payload (every non-loopback, non-link-local IPv4
   address) + a server-rendered SVG. The modal polls `mobile_pair_status(pairingId
-  = token hash)` every 2 s (pending / paired / expired). The person is the card
-  holder name used for add-on card checks.
+  = token hash)` every 2 s (pending / paired / expired). A device's person *is* its company: the add-on
+  card holder check uses the company name + the add-on ledger name (`0006_device_person.sql` dropped `devices.person` / `pairing_tokens.person`).
 - **Revoke** (`mobile_revoke_device`, reason required, stored in
   `devices.revoked_comment`) rewrites the allowlist at once. The device table
   shows per-device counts by `mobile_txns.status` (pending / unbound / unmatched
@@ -1188,7 +1188,7 @@ wire contract in `docs/mobile-protocol/PROTOCOL.md`. Pieces: `sync/` (daemon),
   caller). Per eligible row (unbound / pending / ambiguous / unmatched /
   duplicate): auto-bind when `rank_ledgers` has exactly one hit (never over a
   removed binding or a phone proposal), route add-on cards to the parent ledger
-  (holder check = device person + company + add-on ledger), dedupe across devices
+  (holder check = company name + add-on ledger, `expense::routing::holder_check`), dedupe across devices
   (arrival order = rowid), load **free** candidates in SQL
   (`store::entries_for_match(.., MatchFor::Mobile)`: not deleted / pushed /
   mirror, no non-mobile `metadata.expense`, side not already linked; a merged
@@ -1468,7 +1468,7 @@ own parent groups are offered too, so the picker works regardless).
 A baseline migration, `db/sql/0001_schema.sql`, plus `0002_learn_origin.sql`
 (seed vs user learner examples) and `0003_addon_parent_card.sql`
 (`tally_ledgers.parent_card_ledger_guid`; `intercompany_links.child_company /
-parent_card_guid / parent_card_name`), `0004_mobile_sync.sql` (mobile sync: devices, pairing tokens, `mobile_txns`, account bindings) and `0005_trade_counterparty.sql` (`trade_groups.counterparty`) (applied by `db/migrations.rs`). The history was flattened on 2026-10-15 (and again on
+parent_card_guid / parent_card_name`), `0004_mobile_sync.sql` (mobile sync: devices, pairing tokens, `mobile_txns`, account bindings) and `0005_trade_counterparty.sql` (`trade_groups.counterparty`) and `0006_device_person.sql` (drops `devices.person` / `pairing_tokens.person`) (applied by `db/migrations.rs`). The history was flattened on 2026-10-15 (and again on
 2026-10-17, folding in the trade-push tables, then statement voiding and the
 holdings-report sections) while still building v0 (all data was test data,
 wiped). From the first real release on migrations are **forward-only — never

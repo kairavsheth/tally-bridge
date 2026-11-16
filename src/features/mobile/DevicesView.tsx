@@ -110,7 +110,7 @@ export function DevicesView() {
   const revoke = async (d: MobileDevice) => {
     const reason = await prompt({
       title: "Revoke device",
-      message: `${d.name} (${d.person}) will be refused at its next sync. Its transactions already received stay. Why is it being revoked?`,
+      message: `${d.name} (${companyName(d.company)}) will be refused at its next sync. Its transactions already received stay. Why is it being revoked?`,
       placeholder: "e.g. phone lost, replaced",
       confirmLabel: "Continue",
       required: true,
@@ -162,7 +162,6 @@ export function DevicesView() {
             <tr>
               <th>Device</th>
               <th>Company</th>
-              <th>Person</th>
               <th>Paired</th>
               <th>Last sync</th>
               <th>Version</th>
@@ -183,7 +182,6 @@ export function DevicesView() {
                 <td>
                   <span class="pill pill-soft">{companyName(d.company)}</span>
                 </td>
-                <td>{d.person}</td>
                 <td>{new Date(d.pairedAt).toLocaleDateString()}</td>
                 <td title={d.lastAddr ? `from ${d.lastAddr}` : undefined}>{relativeTime(d.lastSyncAt)}</td>
                 <td>
@@ -364,6 +362,7 @@ function MatchWorkList(props: {
   onChanged: () => void;
   onError: (e: string) => void;
 }) {
+  const companyName = useCompanyNames();
   const { prompt } = useDialogs();
   const [busy, setBusy] = useState<string | null>(null);
   // Free candidates loaded on demand for an unmatched row.
@@ -437,7 +436,7 @@ function MatchWorkList(props: {
               </td>
               <td>
                 {it.deviceName}
-                <div class="muted small">{it.person}</div>
+                <div class="muted small">{companyName(it.company)}</div>
               </td>
               <td>{REASON_LABELS[it.reason ?? ""] ?? it.reason ?? it.status}</td>
               <td>
@@ -473,7 +472,6 @@ function PairModal(props: { open: boolean; onClose: () => void; onPaired: () => 
   const [companies, setCompanies] = useState<TallyCompany[]>([]);
   const [companyNote, setCompanyNote] = useState<string | null>(null);
   const [company, setCompany] = useState("");
-  const [person, setPerson] = useState("");
   const [label, setLabel] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -540,11 +538,10 @@ function PairModal(props: { open: boolean; onClose: () => void; onPaired: () => 
 
   const start = async () => {
     if (!company) return setError("Choose the company this phone belongs to.");
-    if (!person.trim()) return setError("Enter the person (card holder name).");
     setBusy(true);
     setError(null);
     try {
-      const s = await mobilePairStart(company, person.trim(), label.trim() || null);
+      const s = await mobilePairStart(company, label.trim() || null);
       if (!openRef.current) return; // cancelled while the code was being made
       done.current = false;
       setNow(Date.now());
@@ -604,17 +601,6 @@ function PairModal(props: { open: boolean; onClose: () => void; onPaired: () => 
               autoFocus
             />
             {companyNote && <span class="cache-note">{companyNote}</span>}
-          </div>
-          <div class="field">
-            <label for="pair-person">Person</label>
-            <input
-              id="pair-person"
-              class="text-input"
-              type="text"
-              value={person}
-              onInput={(e) => setPerson((e.target as HTMLInputElement).value)}
-            />
-            <span class="placeholder small">The card holder name as printed on statements.</span>
           </div>
           <div class="field">
             <label for="pair-label">Device label (optional)</label>

@@ -19,8 +19,7 @@ pub struct AddonRoute {
 }
 
 /// The add-on card's holder check: every name the holder goes by (the
-/// caller's `holder_names`: the report's company, the device's person and
-/// company ...) plus the add-on ledger's own name, and the add-on card number
+/// caller's `holder_names`: the report's company, the device's company ...) plus the add-on ledger's own name, and the add-on card number
 /// when the ledger records at least four digits of one.
 pub fn holder_check(ledger: &TallyLedger, holder_names: &[String]) -> HolderCheck {
     let mut names: Vec<String> = holder_names.iter().filter(|n| !n.trim().is_empty()).cloned().collect();
@@ -83,5 +82,17 @@ mod tests {
         let c = holder_check(&addon, &["  ".into(), "Bo".into()]);
         assert_eq!(c.card, None);
         assert_eq!(c.names, vec!["Bo".to_string(), "Addon".to_string()]);
+    }
+
+    /// A device has no separate person: the holder is judged by its company's
+    /// name plus the add-on ledger's name.
+    #[test]
+    fn holder_matches_company_name() {
+        let addon = ledger("HDFC Addon", None, Some(LinkGroupKind::AddonCard));
+        let c = holder_check(&addon, &["Asha Rao (FY 26-27)".into()]);
+        assert_eq!(c.verdict(Some("ASHA RAO"), None), Some(true));
+        assert_eq!(c.verdict(Some("ASHA K RAO"), None), Some(true));
+        assert_eq!(c.verdict(Some("VIKRAM RAO"), None), Some(false));
+        assert_eq!(c.verdict(None, None), None);
     }
 }

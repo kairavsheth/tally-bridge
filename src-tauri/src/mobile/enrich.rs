@@ -26,8 +26,6 @@ pub struct EnrichTxn {
     pub uuid: String,
     pub device_id: String,
     pub rev: i64,
-    /// The device's person.
-    pub person: Option<String>,
     pub review_state: ReviewState,
     pub deleted: bool,
     /// Category name (resolved from the id by the caller).
@@ -179,7 +177,6 @@ pub fn plan_enrichment(existing_metadata: &Value, txn: &EnrichTxn, entry_pushed:
         "onBehalfOf": s(&txn.on_behalf_of),
         "counterparty": s(&txn.counterparty),
         "reference": s(&txn.reference),
-        "person": s(&txn.person),
         "deviceId": txn.device_id,
         "uuid": txn.uuid,
         "rev": txn.rev,
@@ -215,7 +212,6 @@ mod tests {
             uuid: "u1".into(),
             device_id: "dev".into(),
             rev: 3,
-            person: Some("Asha".into()),
             review_state: ReviewState::Confirmed,
             deleted: false,
             category: Some("Food".into()),
@@ -247,7 +243,7 @@ mod tests {
         assert_eq!(
             out["mobile"],
             json!({"givenName": "Swiggy", "onBehalfOf": "co-guid", "counterparty": "SWIGGY",
-                   "reference": "412345678901", "person": "Asha", "deviceId": "dev", "uuid": "u1", "rev": 3})
+                   "reference": "412345678901", "deviceId": "dev", "uuid": "u1", "rev": 3})
         );
     }
 

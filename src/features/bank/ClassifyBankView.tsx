@@ -1727,7 +1727,7 @@ function BankSourcePanel({
             <div class="detail-block">
               <h4 class="detail-h">From the phone</h4>
               <p class="hints">
-                {[d.mobile.givenName && `Payee: ${d.mobile.givenName}`, d.mobile.person, d.mobile.onBehalfOf && `On behalf of ${companyName(d.mobile.onBehalfOf)}`]
+                {[d.mobile.givenName && `Payee: ${d.mobile.givenName}`, d.mobile.onBehalfOf && `On behalf of ${companyName(d.mobile.onBehalfOf)}`]
                   .filter(Boolean)
                   .join(" · ")}
               </p>

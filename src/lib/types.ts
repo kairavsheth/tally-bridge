@@ -334,7 +334,6 @@ export interface MobileDetail {
   givenName: string | null;
   /** Company GUID the spend was made on behalf of. */
   onBehalfOf: string | null;
-  person: string | null;
   sms: { sender: string; body: string; receivedAt: number } | null;
 }
 
@@ -1789,7 +1788,6 @@ export interface MobileDevice {
   name: string;
   /** Company GUID chosen at pairing. */
   company: string;
-  person: string;
   /** Epoch milliseconds. */
   pairedAt: number;
   lastSyncAt: number | null;
@@ -1853,7 +1851,6 @@ export interface MobileUnboundAccount {
 export interface MobileMatchItem {
   uuid: string;
   deviceName: string;
-  person: string;
   company: string;
   /** YYYY-MM-DD */
   entryDate: string;

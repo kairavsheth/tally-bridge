@@ -47,8 +47,7 @@ still be `null` only where the table says "nullable".
 
 ### 2.1 QR payload
 
-Shown by the desktop, desktop unlocked, after the user picks a company and
-types a person label. The QR encodes this JSON object as a UTF-8 string:
+Shown by the desktop, desktop unlocked, after the user picks a company. The QR encodes this JSON object as a UTF-8 string:
 
 | Field | Type | Required | Meaning |
 | --- | --- | --- | --- |
@@ -111,7 +110,6 @@ Response 200:
 | deviceId | string (UUID) | yes | Id assigned to this device. |
 | desktopName | string | yes | Echo of the QR value. |
 | company | object `{guid, name}` | yes | The company chosen at pairing (Tally company GUID). |
-| person | string | yes | The person label typed at pairing; used for the add-on card holder check. |
 | minAppVersion | string | yes | Lowest app version the desktop accepts. |
 | serverTime | integer | yes | Epoch ms. |
 
@@ -142,7 +140,6 @@ Response 200:
 | deviceStatus | string | yes | `active` (a revoked device gets `403 revoked` instead, so this is always `active`). |
 | desktopName | string | yes | |
 | company | object `{guid, name}` | when unlocked | Absent when locked (read from the database). |
-| person | string | when unlocked | Absent when locked. |
 | seq | integer | when unlocked | Current desktop change sequence. **Absent when locked** (the sequence lives in the database); the phone keeps its stored cursors and must not treat absence as a reset. |
 | serverTime | integer | yes | Epoch ms, for display only; no logic may depend on clock agreement. |
 
@@ -570,6 +567,12 @@ the opposite one. A change of `directionSource` alone does not release a link
   either the protocol integer or the app version the desktop answers
   `426 protocolMismatch` with `minAppVersion` and `desktopProtocol`, and the
   phone shows "update the app".
+- **Change (person removed).** A device's person and its company are the same
+  thing, so `person` is gone from the `/v1/pair` and `/v1/hello` responses
+  (the desktop derives the add-on card holder from the company name). The
+  field was never in the QR or in requests. Phones must stop reading it;
+  desktops ignore a stray `person` in any request body. Not a version bump
+  (the field was only ever read for display).
 
 ## 12. Fixtures
 

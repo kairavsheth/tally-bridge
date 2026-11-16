@@ -23,7 +23,7 @@ fn has(v: &Value, keys: &[&str], what: &str) {
 #[test]
 fn route_fixtures_have_required_keys() {
     has(&load("fixtures/pair.request.json"), &["protocol", "token", "deviceName", "appVersion", "certDerBase64"], "pair.request");
-    has(&load("fixtures/pair.response.json"), &["protocol", "deviceId", "desktopName", "company", "person", "minAppVersion", "serverTime"], "pair.response");
+    has(&load("fixtures/pair.response.json"), &["protocol", "deviceId", "desktopName", "company", "minAppVersion", "serverTime"], "pair.response");
     has(&load("fixtures/hello.request.json"), &["protocol", "appVersion", "rulesVersion"], "hello.request");
     has(&load("fixtures/hello.response.json"), &["protocol", "minAppVersion", "deviceId", "desktopState", "deviceStatus", "company", "seq", "serverTime"], "hello.response");
     let locked = load("fixtures/hello.response.locked.json");
