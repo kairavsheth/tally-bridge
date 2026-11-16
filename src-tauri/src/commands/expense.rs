@@ -140,22 +140,24 @@ pub async fn import_expense_report(
     for a in accounts.iter_mut() {
         let Some(guid) = a.ledger_guid.clone() else { continue };
         let Some(l) = ledgers.iter().find(|l| l.guid == guid) else { continue };
-        if l.link_group != Some(crate::models::LinkGroupKind::AddonCard) {
+        let parent_ref = if l.link_group == Some(crate::models::LinkGroupKind::AddonCard) {
+            db::intercompany::parent_card_of(conn, &guid)?
+        } else {
+            None
+        };
+        let Some(r) = expense::routing::addon_route(l, parent_ref, std::slice::from_ref(&report_company)) else {
             continue;
-        }
-        let Some((parent, parent_company)) = db::intercompany::parent_card_of(conn, &guid)? else { continue };
+        };
+        let parent = r.parent_ledger_guid;
         let parent_name = db::cache::ledger_name(conn, &parent)?.unwrap_or_else(|| parent.clone());
         let co_name = db::cache::read_companies(conn)?
             .0
             .into_iter()
-            .find(|c| c.guid == parent_company)
+            .find(|c| c.guid == r.parent_company_guid)
             .map(|c| c.name)
             .unwrap_or_default();
         a.matched_in = Some(format!("{parent_name} · {co_name}"));
-        let check = matching::HolderCheck {
-            names: vec![report_company.clone(), l.name.clone()],
-            card: l.bank_account_no.clone().filter(|n| n.chars().filter(|c| c.is_ascii_digit()).count() >= 4),
-        };
+        let check = r.check;
         route.insert(a.name.clone(), (parent, check));
     }
     let ignored_names: std::collections::HashSet<String> =

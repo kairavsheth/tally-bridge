@@ -123,7 +123,28 @@ mod tests {
     }
 }
 
+/// DPAPI-protect arbitrary bytes (user scope). Also used by `sync::identity`
+/// to wrap the desktop's TLS private key.
+pub fn protect_bytes(plaintext: &[u8]) -> Result<Vec<u8>> {
+    dpapi_protect(plaintext)
+}
+
+/// Inverse of [`protect_bytes`].
+pub fn unprotect_bytes(ciphertext: &[u8]) -> Result<Vec<u8>> {
+    dpapi_unprotect_vec(ciphertext)
+}
+
 fn dpapi_unprotect(ciphertext: &[u8]) -> Result<[u8; 32]> {
+    let v = dpapi_unprotect_vec(ciphertext)?;
+    if v.len() != 32 {
+        return Err(Error::Auth(format!("DPAPI: decrypted {} bytes, expected 32", v.len())));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&v);
+    Ok(out)
+}
+
+fn dpapi_unprotect_vec(ciphertext: &[u8]) -> Result<Vec<u8>> {
     let mut input = CRYPT_INTEGER_BLOB {
         cbData: ciphertext.len() as u32,
         pbData: ciphertext.as_ptr() as *mut u8,
@@ -143,16 +164,10 @@ fn dpapi_unprotect(ciphertext: &[u8]) -> Result<[u8; 32]> {
             "Windows DPAPI decryption failed — are you logged in as the same Windows user account?".into(),
         ))?;
     }
-    let secret = unsafe {
-        let n = output.cbData as usize;
-        if n != 32 {
-            LocalFree(Some(HLOCAL(output.pbData as *mut core::ffi::c_void)));
-            return Err(Error::Auth(format!("DPAPI: decrypted {n} bytes, expected 32")));
-        }
-        let mut out = [0u8; 32];
-        out.copy_from_slice(std::slice::from_raw_parts(output.pbData, 32));
+    let out = unsafe {
+        let v = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         LocalFree(Some(HLOCAL(output.pbData as *mut core::ffi::c_void)));
-        out
+        v
     };
-    Ok(secret)
+    Ok(out)
 }

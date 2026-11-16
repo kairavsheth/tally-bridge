@@ -72,6 +72,13 @@ import type {
   InstrumentClass,
   TradeVoucherResult,
   VoucherResult,
+  EntryRef,
+  MobileDevice,
+  MobileMatchItem,
+  MobilePairStart,
+  MobilePairStatus,
+  MobileSyncStatus,
+  MobileUnboundAccount,
 } from "./types";
 
 // --- Auth / database lock --------------------------------------------------
@@ -745,4 +752,61 @@ export function daybookSeeds(): Promise<SeedInfo[]> {
 
 export function removeDaybookSeed(origin: string | null): Promise<number> {
   return invoke("remove_daybook_seed", { origin });
+}
+
+// --- Mobile sync (Devices) ---------------------------------------------------
+
+export function mobileDevices(): Promise<MobileDevice[]> {
+  return invoke("mobile_devices");
+}
+
+/** Start pairing a phone: creates a 5-minute token and its QR. `company` is a GUID. */
+export function mobilePairStart(company: string, person: string, label: string | null): Promise<MobilePairStart> {
+  return invoke("mobile_pair_start", { company, person, label });
+}
+
+export function mobilePairStatus(pairingId: string): Promise<MobilePairStatus> {
+  return invoke("mobile_pair_status", { pairingId });
+}
+
+export function mobileRevokeDevice(id: string, comment: string): Promise<void> {
+  return invoke("mobile_revoke_device", { id, comment });
+}
+
+export function mobileSyncStatus(): Promise<MobileSyncStatus> {
+  return invoke("mobile_sync_status");
+}
+
+export function mobileUnboundAccounts(): Promise<MobileUnboundAccount[]> {
+  return invoke("mobile_unbound_accounts");
+}
+
+/** Bind a work-list account (company GUID · institution · kind · tail) to a ledger GUID. */
+export function mobileBindAccount(
+  company: string,
+  institution: string,
+  kind: string,
+  tail: string,
+  ledgerGuid: string
+): Promise<void> {
+  return invoke("mobile_bind_account", { company, institution, kind, tail, ledgerGuid });
+}
+
+/** Tied matches and unmatched / foreign-currency phone transactions. */
+export function mobileMatchWorkList(): Promise<MobileMatchItem[]> {
+  return invoke("mobile_match_work_list");
+}
+
+/** Free statement entries a transaction can be linked to by hand (its account, ±7 days). */
+export function mobileTxnCandidates(uuid: string): Promise<EntryRef[]> {
+  return invoke("mobile_txn_candidates", { uuid });
+}
+
+export function mobileLinkManual(uuid: string, entryId: number): Promise<void> {
+  return invoke("mobile_link_manual", { uuid, entryId });
+}
+
+/** Dismiss from the work list (status ignored, reason dismissed); a comment is required. */
+export function mobileDismissTxn(uuid: string, comment: string): Promise<void> {
+  return invoke("mobile_dismiss_txn", { uuid, comment });
 }

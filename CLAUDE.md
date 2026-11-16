@@ -6,8 +6,8 @@ vouchers, and push them to Tally through its local XML API (default
 `http://localhost:9000`; the host/port are configurable in **Settings → Tally
 connection**, persisted as `tally.host`/`tally.port` and applied to the live
 `TallyClient` on save and on unlock — see `TallyClient::build_endpoint` /
-`commands::tally::apply_tally_endpoint`). Offline except for explicit,
-user-triggered calls: **Fetch corporate actions** (Import Trades) reads NSE's
+`commands::tally::apply_tally_endpoint`). Offline except for the **mobile-sync LAN listener** (paired phones on the
+local network only — see *Mobile sync*) and explicit, user-triggered calls: **Fetch corporate actions** (Import Trades) reads NSE's
 public corporate-actions feed + security lists, BSE's bhavcopy, and the
 BharatStock API for BSE-only stocks; **Create stock item** reads the same
 exchange lists (see *Corporate actions module*). Bank-side classification
@@ -62,6 +62,7 @@ Strict layering in the Rust backend (`src-tauri/src/lib.rs` documents it):
 | `learn/` | **Human-in-the-loop assignment learner** (pure, domain-agnostic, reusable): `clean` (noise stripping + keyword extraction; `name_keywords` keeps short numbers like FY suffixes), `features` (namespaced, weighted, L2-normalised sparse context vectors), `knn` (kNN vote over remembered decisions + idf name match vs the candidate masters; **abstains** on doubt and returns ranked suggestions), `Outcome`/`rewards_for` (review action → signed reward). Masters are labels by **Tally GUID**. Domain adapter for trades: `trades::classify`; persistence: `db::learn`. See *Auto-classify (assignment learner)*. |
 | `vouchers/` | Classified entry → Tally voucher `<TALLYMESSAGE>` (`render_tally_message`): voucher type from **both ledgers' group roles** via `tally::xml::voucher_type(debit_money, credit_money)` (money=Cash/Bank-not-OD, `group_roles::is_money`: money↔money=Contra, money debit=Receipt, money credit=Payment, else Journal); stable `REMOTEID` for idempotent re-push. Driven by `commands/vouchers` (`push_summary` + chronological, resumable `push_vouchers`). `vouchers/trade.rs` renders a trade group as a Journal voucher (verified template shape; consumed once trade push wires in). |
 | `tally/` | HTTP client + XML envelope builders/parsers. **Every `TallyClient` method takes a company GUID** and resolves its current name (writes: always live; reads: a ≤20 s memo); writes take names only from a live `LiveMasters` snapshot (`live_masters(company, MasterSet)` → `ledger(guid)` / `stock_item(guid)` / `godown(guid)`, an error if the GUID is gone from Tally) — see *Tally entity identity*. `xml.rs` builds the company/ledger export envelopes and parses GUID, `<BANKDETAILS>` account no, parent group, opening/closing balances, plus the account-/stock-group trees (`account_groups_request`, `stock_groups_request`, `PARENT` on every master). The parsed bank/cash/link flags are only provisional guesses — the cache re-derives them from the user's **group roles**. All Tally XML quirks stay here. **Verified against a live Tally version.** |
+| `sync/` | **Mobile sync daemon** (phase 3b; wire contract `docs/mobile-protocol/PROTOCOL.md`): HTTPS on the LAN (hyper 1 over tokio-rustls, self-signed desktop cert, client certs requested but authenticated at the route layer by SHA-256 pin) that runs whenever the app is open, locked or unlocked. `identity` (`sync_identity.json` beside `vault.json`: cert + key — DPAPI-wrapped on Windows, 0600 elsewhere —, device allowlist, port, spool **public** key; started at launch only if it exists, created by `ensure_identity`), `routes` (thin handlers over `db::mobile`; db mutex held only inside `spawn_blocking`), `spool` (locked `POST /v1/txns` bodies sealed to the spool public key — X25519 + HKDF + XChaCha20-Poly1305 — appended to `sync_spool.bin`, 64 MiB cap; the private key lives only in the DB, setting `mobile.spoolKey`; `drain_spool` replays on unlock), `mdns` (`_tallybridge._tcp`), `tls`, `server`. `install_connection` publishes the unlocked connection (allowlist rewrite + spool drain under the db mutex). |
 | `intercompany` | **Intercompany linked accounts** (pure): `reciprocal_links` finds Family-Loan / Add-on-Card ledger pairs whose `LINKEDCOMPANY`/`LINKEDLEDGER` UDFs point at each other across **every** company combination; `compare_balances` checks the two closing balances are equal and opposite (Tally sign ⇒ `a + b = 0`), net of the app's unpushed entries (`db::intercompany::pending_net`) → `matched` / `pendingPush` / `mismatch` / `unknown`. See *Intercompany accounts*. |
 | `group_roles` | **Which Tally groups play which role** (pure; replaces the old hard-coded group-name checks). `ROLES`: ledger roles bank / bankOd / cash / familyLoan / addonCard / broker / investment / capital / capitalGains / dividend / tradeExpense, stock roles shares / etf. Config = setting `masters.groupRoles` `{role: [group names]}` (names, not GUIDs — shared across companies). A master plays a role when its parent group **or any ancestor** (`GroupTree.lineage`) is configured; an **unset** role uses its built-in guess (`guess_bank` etc. — banking roles only) or filters nothing. `ledger_flags` → `is_bank`/`is_od`/`is_cash`/`link_group`; `filter_by_roles` (falls back to everything when nothing matches). See *Group roles*. |
 | `auth/` | Key management: master DB key wrapped (XChaCha20-Poly1305) under authenticator-derived KEKs (HKDF-SHA256) in `vault.json`. Authenticators implement `SecretSource` (FIDO2 hmac-secret semantics): `windows_passkey.rs` (native WebAuthn dialog), `fido2.rs` (raw CTAP2/USB-HID, Linux/macOS), `recovery.rs` (one-time recovery code), INSECURE dev secret when `TALLY_BRIDGE_INSECURE_DEV_AUTH=1`. |
@@ -100,7 +101,8 @@ edit screen; it replaced the Day Book, Alt+D, removed),
 **Alt+A** Corporate Actions (`CorporateActionsView` — fetched corporate actions + their inputs, and the Stock mapping list),
 **Alt+P** Push to Tally (the home/summary + voucher-push screen, `VouchersView`),
 **Alt+U** Push Trades to Tally (the trade-voucher push screen,
-`TradeVouchersView`), **Alt+G** Settings, **Alt+L** Lock.
+`TradeVouchersView`), **Alt+M** Devices (`DevicesView`, Config group — mobile
+pairing + work list), **Alt+G** Settings, **Alt+L** Lock.
 Switching screens remounts the
 view; each screen autofocuses its first control on mount (ImportView focuses
 the Statement file button) — replicate this for new screens.
@@ -1116,6 +1118,74 @@ wired** to it (planned once it proves itself).
   *Classify Bank (bank auto-classifier)*): same engine, store, chips, slot rows
   and layout.
 
+## Mobile sync (Settings-adjacent: **Alt+M Devices**)
+
+The txnTracker Android app pushes its transactions to the desktop over the LAN;
+wire contract in `docs/mobile-protocol/PROTOCOL.md`. Pieces: `sync/` (daemon),
+`db/mobile.rs` (devices, pairing tokens, `mobile_txns`, account bindings),
+`mobile/` (pure rules; `mobile::pairing` = LAN address filter + QR payload/SVG),
+`commands/mobile.rs` + `features/mobile/DevicesView.tsx`.
+
+- **Daemon**: an HTTPS listener (self-signed cert pinned by the phone, port
+  47563 + up to 10 fallbacks) started at launch whenever `sync_identity.json`
+  exists, and by the first pairing; it runs locked or unlocked. The identity file
+  (beside `vault.json`) holds the cert + key, the device allowlist and the spool
+  **public** key, so the daemon needs no database key. While locked, pushes are
+  sealed into a **spool** (X25519 to the DB-held private key) and replayed on
+  unlock (`sync::install_connection`). mDNS advertises `_tallybridge._tcp`.
+- **Pairing** (`mobile_pair_start(company GUID, person, label)`): ensures the
+  identity, creates a one-time 5-minute token (only its SHA-256 stored) and
+  returns the PROTOCOL §2.1 QR payload (every non-loopback, non-link-local IPv4
+  address) + a server-rendered SVG. The modal polls `mobile_pair_status(pairingId
+  = token hash)` every 2 s (pending / paired / expired). The person is the card
+  holder name used for add-on card checks.
+- **Revoke** (`mobile_revoke_device`, reason required, stored in
+  `devices.revoked_comment`) rewrites the allowlist at once. The device table
+  shows per-device counts by `mobile_txns.status` (pending / unbound / unmatched
+  / tied).
+- **Work list**: unbound accounts (stored phone proposals whose tail didn't match
+  the proposed ledger, plus tails with `unbound` transactions) are bound to one of
+  the company's bank / bank-OD / add-on-card ledgers (`mobile_bind_account`,
+  validated server-side) — which moves its transactions to `pending`.
+- **Matching** (`db/mobile_match.rs`, over the pure `mobile::{matching, dedupe,
+  enrich, binding}` + `expense::routing`): `run_matching(scope)` — scope = uuids |
+  ledger + date range | account — runs inside the page's transaction at the end of
+  every pushed / spooled `/v1/txns` page, after `bind_account`, and at the end of
+  `confirm_import` (statement period ± 3 days; failures are logged, never fail the
+  caller). Per eligible row (unbound / pending / ambiguous / unmatched /
+  duplicate): auto-bind when `rank_ledgers` has exactly one hit (never over a
+  removed binding or a phone proposal), route add-on cards to the parent ledger
+  (holder check = device person + company + add-on ledger), dedupe across devices
+  (arrival order = rowid), load **free** candidates in SQL
+  (`store::entries_for_match(.., MatchFor::Mobile)`: not deleted / pushed /
+  mirror, no non-mobile `metadata.expense`, side not already linked; a merged
+  contra offers both sides), `match_txn` → `matched` (+ enrichment of confirmed
+  input onto `metadata.expense`/`metadata.mobile`, `applied_rev`), `ambiguous`
+  (tie), `pending` or `unmatched` (statement coverage ≥ 3 days past), foreign
+  currency `unmatched`. A changed row gets a new `seq`. A later rev: matcher facts
+  changed → release (strip enrichment) then re-match; input only → re-sync
+  enrichment (un-confirmed removes it, link stays); notExpense / deleted → release,
+  `ignored`. Re-classifying after enrichment is implemented
+  (`db::mobile_match::reclassify_after_enrichment`, see *Classify Bank*): inside
+  `run_matching` the enriched entry ids are collected and classified **once** at the
+  end of the outermost run (one `classify_entries` call, one shared `Cache`).
+  The row's `match_ledger_guid` (the parent card for an add-on) survives a newer
+  rev that keeps its link; the push lock and `Change.locked` are partner-aware
+  (`store::entry_push_locked`), and `mark_voucher_pushed` stamps a seq on the
+  linked txns (`db::mobile::touch_linked`) so `locked` reaches the phones.
+- **Lifecycle** (hooks inside `store.rs` transactions): soft delete / void →
+  linked txns back to `pending` (`awaitingStatement` / `voided`, enrichment
+  removed); contra merge → links follow the superseded entry to the survivor
+  (unenriched when the survivor already carries another txn's); unmerge releases
+  the survivor's txns matched through the revived entry's ledger and re-matches
+  them (they re-link to the revived entry); restore / statement import re-match the
+  ledger over the date range padded by `CANDIDATE_DAYS` (7).
+- **Match work list** (Devices): tied matches (pick one of the candidate entries)
+  and unmatched / foreign-currency rows (link by hand from the free entries of that
+  ledger ±7 days, or **Dismiss…** with a required comment → `ignored`, reason
+  `dismissed`, `dismissed_comment`) — `mobile_match_work_list`,
+  `mobile_txn_candidates`, `mobile_link_manual`, `mobile_dismiss_txn`.
+
 ## Intercompany accounts (Settings → Intercompany Accounts)
 
 A link pairs company A's Family-Loan / Add-on-Card ledger for B with B's ledger
@@ -1771,6 +1841,26 @@ import assign nothing — the expense import will become pure matching).
   goes through the entry panel's own paths (`record_decisions`, `convert` —
   reviewed and taught); an entry an action doesn't fit is skipped with the
   reason (`BankBulkResult.skipped`).
+- **Phone inputs** (mobile sync; `metadata.mobile` beside `metadata.expense`
+  with `source: "mobile"`): `db::daybook::context` reads `givenName` and
+  `onBehalfOf` (a company GUID). The given name is a text feature at the
+  counterparty's weight for `counterLedger` / `crossPostHead` / `narration`
+  (and a name keyword) and the **`@Payee`** template field; `onBehalfOf`
+  (when another company than the entry's own) is an exact feature for `type`
+  and `crossPostCompany`. It also raises a **direct proposal**
+  (`classify::direct_cross_post`): on a normal entry whose company is linked
+  to that company, the `type` row is a `conflict` "Change to Cross-posting →
+  Company B" at once (and `crossPostCompany` pre-picks it) — never applied
+  except through `convert_bank_entry` on accept. After every enrichment write
+  or removal `db::mobile_match::reclassify_after_enrichment` runs
+  `db::bank_classify::classify_entries(conn, ids, rerun = true)` (the
+  reusable, Tally-free body of `classify_bank_entries`; errors are logged and
+  undone, never fail matching) — reviewed slots are untouched, values land as
+  `auto`. The phone teaches the learner nothing (no `db::learn::record` in the
+  mobile path); only review on Classify Bank does. UI: 📱 badge + given name on
+  list rows / entry header, the SMS (`mobile_txns.sms`, via
+  `EntryDetail.mobile`) in the source column, and a `mobile` smart term
+  (`expense.source:mobile`).
 - **Void whole statement…** (action bar, reason + red confirm →
   `void_statement`), the original statement / expense rows of the entry
   **and of its linked entry**, and its override / deletion / statement

@@ -323,6 +323,19 @@ export interface ExpenseEnrichment {
   category: string | null;
   tags: string | null;
   comment: string | null;
+  /** "mobile" when the phone wrote it. */
+  source?: string | null;
+  /** The phone's given name for the payee. */
+  givenName?: string | null;
+}
+
+/** What the phone sent about an entry, plus the SMS when the device syncs bodies. */
+export interface MobileDetail {
+  givenName: string | null;
+  /** Company GUID the spend was made on behalf of. */
+  onBehalfOf: string | null;
+  person: string | null;
+  sms: { sender: string; body: string; receivedAt: number } | null;
 }
 
 /**
@@ -348,6 +361,8 @@ export interface EntryDetail {
   statementOverridden: boolean;
   /** The reason for that statement-level balance override. */
   statementOverrideComment: string | null;
+  /** What the phone sent (present when the entry is enriched from mobile). */
+  mobile?: MobileDetail | null;
 }
 
 /**
@@ -1681,4 +1696,96 @@ export interface SeedInfo {
   examples: number;
   uses: number;
   updatedAt: string;
+}
+
+// --- Mobile sync (Devices screen) -------------------------------------------
+
+/** A paired phone with its transaction counts by match status. */
+export interface MobileDevice {
+  id: string;
+  name: string;
+  /** Company GUID chosen at pairing. */
+  company: string;
+  person: string;
+  /** Epoch milliseconds. */
+  pairedAt: number;
+  lastSyncAt: number | null;
+  lastAddr: string | null;
+  appVersion: string | null;
+  rulesVersion: string | null;
+  revoked: boolean;
+  revokedAt: number | null;
+  pendingCount: number;
+  unboundCount: number;
+  unmatchedCount: number;
+  /** Tied matches awaiting a decision (resolved in a later phase). */
+  ambiguousCount: number;
+}
+
+export interface MobilePairStart {
+  /** Identifies the token for `mobilePairStatus`. */
+  pairingId: string;
+  /** The JSON string the QR encodes (PROTOCOL.md §2.1). */
+  qrPayload: string;
+  /** The QR rendered as a standalone SVG. */
+  qrSvg: string;
+  /** Epoch milliseconds. */
+  expiresAt: number;
+  port: number;
+  certFingerprint: string;
+  addresses: string[];
+}
+
+export type MobilePairStatus =
+  | { status: "pending" }
+  | { status: "paired"; device: MobileDevice }
+  | { status: "expired" };
+
+export interface MobileSyncStatus {
+  /** A sync identity exists on this machine. */
+  setUp: boolean;
+  listening: boolean;
+  port: number | null;
+  addresses: string[];
+  certFingerprint: string | null;
+  desktopName: string | null;
+  /** The database is unlocked (while locked, pushes go to the spool). */
+  unlocked: boolean;
+}
+
+/** An account the phone reported that has no ledger yet. */
+export interface MobileUnboundAccount {
+  company: string;
+  institution: string;
+  /** bank | creditCard | debitCard | prepaid | wallet | upi | unknown */
+  kind: string;
+  tail: string;
+  proposedLedgerGuid: string | null;
+  proposedLedgerName: string | null;
+  /** Transactions waiting for the binding. */
+  txnCount: number;
+}
+
+/** A phone transaction the desktop user has to resolve (tied or unmatched). */
+export interface MobileMatchItem {
+  uuid: string;
+  deviceName: string;
+  person: string;
+  company: string;
+  /** YYYY-MM-DD */
+  entryDate: string;
+  /** Absolute paise. */
+  amount: number;
+  deposit: boolean;
+  counterparty: string | null;
+  reference: string | null;
+  currency: string;
+  accountTail: string | null;
+  ledgerName: string | null;
+  /** ambiguous | unmatched */
+  status: string;
+  /** tie | noCandidate | foreignCurrency */
+  reason: string | null;
+  /** The tied entries (ambiguous rows only). */
+  candidates: EntryRef[];
 }
