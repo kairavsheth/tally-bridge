@@ -1890,7 +1890,11 @@ import assign nothing — the expense import will become pure matching).
   reusable, Tally-free body of `classify_bank_entries`; errors are logged and
   undone, never fail matching) — reviewed slots are untouched, values land as
   `auto`. The phone teaches the learner nothing (no `db::learn::record` in the
-  mobile path); only review on Classify Bank does. UI: 📱 badge + given name on
+  mobile path); only review on Classify Bank does. Money received also carries
+  the phone's `receiptType` (`income` / `settlement`) and `settlementReason`
+  (`refund` / `split` / …, free text) in `metadata.mobile` (null when absent),
+  shown as "Received as: Settlement (refund)" in the source column's phone
+  block; nothing else reads them yet. UI: 📱 badge + given name on
   list rows / entry header, the SMS (`mobile_txns.sms`, via
   `EntryDetail.mobile`) in the source column, and a `mobile` smart term
   (`expense.source:mobile`).

@@ -6,8 +6,8 @@
 //! - Nothing is written once the entry is pushed.
 //! - Only `reviewState = confirmed`, not-deleted input is written, as
 //!   `metadata.expense {category, tags, comment, source: "mobile"}` plus
-//!   `metadata.mobile {givenName, onBehalfOf, counterparty, reference, person,
-//!   deviceId, uuid, rev}`. A newer rev rewrites them; the plan touches
+//!   `metadata.mobile {givenName, onBehalfOf, counterparty, reference,
+//!   receiptType, settlementReason, person, deviceId, uuid, rev}`. A newer rev rewrites them; the plan touches
 //!   metadata only (never narration, ledgers, status or review state).
 //! - An expense report's own `metadata.expense` is never overwritten: the txn
 //!   is linked and only `metadata.mobile` is written.
@@ -39,6 +39,10 @@ pub struct EnrichTxn {
     pub on_behalf_of: Option<String>,
     pub counterparty: Option<String>,
     pub reference: Option<String>,
+    /// `income` / `settlement` for money received (wire `input.receiptType`).
+    pub receipt_type: Option<String>,
+    /// With a settlement: `refund`, `split`, ... (free text).
+    pub settlement_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +183,8 @@ pub fn plan_enrichment(existing_metadata: &Value, txn: &EnrichTxn, entry_pushed:
         "onBehalfOf": s(&txn.on_behalf_of),
         "counterparty": s(&txn.counterparty),
         "reference": s(&txn.reference),
+        "receiptType": s(&txn.receipt_type),
+        "settlementReason": s(&txn.settlement_reason),
         "person": s(&txn.person),
         "deviceId": txn.device_id,
         "uuid": txn.uuid,
@@ -225,6 +231,8 @@ mod tests {
             on_behalf_of: Some("co-guid".into()),
             counterparty: Some("SWIGGY".into()),
             reference: Some("412345678901".into()),
+            receipt_type: None,
+            settlement_reason: None,
         }
     }
 
@@ -247,8 +255,35 @@ mod tests {
         assert_eq!(
             out["mobile"],
             json!({"givenName": "Swiggy", "onBehalfOf": "co-guid", "counterparty": "SWIGGY",
-                   "reference": "412345678901", "person": "Asha", "deviceId": "dev", "uuid": "u1", "rev": 3})
+                   "reference": "412345678901", "receiptType": null, "settlementReason": null,
+                   "person": "Asha", "deviceId": "dev", "uuid": "u1", "rev": 3})
         );
+    }
+
+    #[test]
+    fn writes_receipt_type_and_settlement_reason() {
+        let mut t = txn();
+        t.receipt_type = Some("settlement".into());
+        t.settlement_reason = Some("refund".into());
+        let out = applied(&json!({}), &t);
+        assert_eq!(out["mobile"]["receiptType"], "settlement");
+        assert_eq!(out["mobile"]["settlementReason"], "refund");
+        // The expense block is unchanged by it.
+        assert_eq!(out["expense"]["category"], "Food");
+
+        // A newer rev that switches to income rewrites it and drops the reason.
+        let mut t2 = t.clone();
+        t2.rev = 4;
+        t2.receipt_type = Some("income".into());
+        t2.settlement_reason = None;
+        let second = applied(&out, &t2);
+        assert_eq!(second["mobile"]["receiptType"], "income");
+        assert_eq!(second["mobile"]["settlementReason"], Value::Null);
+
+        // Changing only the receipt type is a change, not a no-op.
+        let mut t3 = t2.clone();
+        t3.receipt_type = Some("settlement".into());
+        assert!(matches!(plan_enrichment(&second, &t3, false), EnrichmentPlan::Apply(_)));
     }
 
     #[test]
