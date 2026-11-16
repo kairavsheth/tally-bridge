@@ -275,7 +275,6 @@ pub struct PairResponse {
     pub device_id: String,
     pub desktop_name: String,
     pub company: CompanyRef,
-    pub person: String,
     pub min_app_version: String,
     pub server_time: i64,
 }
@@ -306,8 +305,6 @@ pub struct HelloResponse {
     /// Absent while locked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub company: Option<CompanyRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub person: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<i64>,
     pub server_time: i64,

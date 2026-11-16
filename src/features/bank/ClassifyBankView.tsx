@@ -1739,7 +1739,6 @@ function BankSourcePanel({
               <p class="hints">
                 {[
                   d.mobile.givenName && `Payee: ${d.mobile.givenName}`,
-                  d.mobile.person,
                   d.mobile.onBehalfOf && `On behalf of ${companyName(d.mobile.onBehalfOf)}`,
                   receivedAs(d.mobile),
                 ]

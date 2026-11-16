@@ -7,7 +7,7 @@
 //! - Only `reviewState = confirmed`, not-deleted input is written, as
 //!   `metadata.expense {category, tags, comment, source: "mobile"}` plus
 //!   `metadata.mobile {givenName, onBehalfOf, counterparty, reference,
-//!   receiptType, settlementReason, person, deviceId, uuid, rev}`. A newer rev rewrites them; the plan touches
+//!   receiptType, settlementReason, deviceId, uuid, rev}`. A newer rev rewrites them; the plan touches
 //!   metadata only (never narration, ledgers, status or review state).
 //! - An expense report's own `metadata.expense` is never overwritten: the txn
 //!   is linked and only `metadata.mobile` is written.
@@ -26,8 +26,6 @@ pub struct EnrichTxn {
     pub uuid: String,
     pub device_id: String,
     pub rev: i64,
-    /// The device's person.
-    pub person: Option<String>,
     pub review_state: ReviewState,
     pub deleted: bool,
     /// Category name (resolved from the id by the caller).
@@ -185,7 +183,6 @@ pub fn plan_enrichment(existing_metadata: &Value, txn: &EnrichTxn, entry_pushed:
         "reference": s(&txn.reference),
         "receiptType": s(&txn.receipt_type),
         "settlementReason": s(&txn.settlement_reason),
-        "person": s(&txn.person),
         "deviceId": txn.device_id,
         "uuid": txn.uuid,
         "rev": txn.rev,
@@ -221,7 +218,6 @@ mod tests {
             uuid: "u1".into(),
             device_id: "dev".into(),
             rev: 3,
-            person: Some("Asha".into()),
             review_state: ReviewState::Confirmed,
             deleted: false,
             category: Some("Food".into()),
@@ -256,7 +252,7 @@ mod tests {
             out["mobile"],
             json!({"givenName": "Swiggy", "onBehalfOf": "co-guid", "counterparty": "SWIGGY",
                    "reference": "412345678901", "receiptType": null, "settlementReason": null,
-                   "person": "Asha", "deviceId": "dev", "uuid": "u1", "rev": 3})
+                   "deviceId": "dev", "uuid": "u1", "rev": 3})
         );
     }
 

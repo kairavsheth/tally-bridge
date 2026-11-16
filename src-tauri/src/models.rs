@@ -772,7 +772,6 @@ pub struct MobileDetail {
     pub given_name: Option<String>,
     /// Company GUID the spend was made on behalf of.
     pub on_behalf_of: Option<String>,
-    pub person: Option<String>,
     /// Money received: `income` or `settlement` (`metadata.mobile.receiptType`).
     pub receipt_type: Option<String>,
     /// With a settlement: `refund`, `split`, ... (free text).
@@ -2547,7 +2546,6 @@ pub struct MobileDevice {
     pub name: String,
     /// Company GUID chosen at pairing.
     pub company: String,
-    pub person: String,
     /// Epoch milliseconds.
     pub paired_at: i64,
     pub last_sync_at: Option<i64>,
@@ -2624,7 +2622,6 @@ pub struct MobileUnboundAccount {
 pub struct MobileMatchItem {
     pub uuid: String,
     pub device_name: String,
-    pub person: String,
     pub company: String,
     pub entry_date: String,
     /// Absolute paise.

@@ -276,7 +276,7 @@ mod tests {
         let conn = crate::db::open_in_memory().unwrap();
         conn.execute("INSERT INTO tally_companies (guid, name) VALUES ('co-1', 'Family')", []).unwrap();
         let now = 1_794_470_400_000;
-        let (t, _) = mobile::create_pairing_token(&conn, "co-1", "K", None, 300, now).unwrap();
+        let (t, _) = mobile::create_pairing_token(&conn, "co-1", None, 300, now).unwrap();
         let d = mobile::pair_device(&conn, &t, "Phone", "0.1.0", 1, &format!("{:064x}", 5), now).unwrap();
         let list = devices_from_db(&conn).unwrap();
         assert_eq!(list, vec![AllowedDevice { device_id: d.id.clone(), cert_sha256: format!("{:064x}", 5), revoked: false }]);

@@ -373,7 +373,6 @@ async fn pair(ctx: &Arc<Ctx>, peer: &Peer, body: Bytes) -> Resp {
                     device_id: dev.id.clone(),
                     desktop_name: ctx.desktop_name.clone(),
                     company: company_ref(conn, &dev.company),
-                    person: dev.person.clone(),
                     min_app_version: MIN_APP_VERSION.to_string(),
                     server_time: now,
                 };
@@ -438,7 +437,6 @@ async fn hello(ctx: &Arc<Ctx>, peer: &Peer, body: Bytes) -> Resp {
                     device_status: DeviceStatus::Active,
                     desktop_name: desktop_name.clone(),
                     company: Some(company_ref(conn, &dev.company)),
-                    person: Some(dev.person.clone()),
                     seq: Some(mobile::current_seq(conn)?),
                     server_time: now,
                 })
@@ -462,7 +460,6 @@ async fn hello(ctx: &Arc<Ctx>, peer: &Peer, body: Bytes) -> Resp {
                     device_status: DeviceStatus::Active,
                     desktop_name: name2,
                     company: None,
-                    person: None,
                     seq: None,
                     server_time: now_ms(),
                 },

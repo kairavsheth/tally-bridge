@@ -11,7 +11,6 @@ CREATE TABLE devices (
     id TEXT PRIMARY KEY,                 -- UUID assigned at pairing
     name TEXT NOT NULL,
     company TEXT NOT NULL,               -- company GUID chosen at pairing
-    person TEXT NOT NULL,                -- person label (add-on card holder check)
     cert_sha256 TEXT NOT NULL UNIQUE,
     paired_at INTEGER NOT NULL,
     last_sync_at INTEGER,
@@ -101,7 +100,6 @@ CREATE INDEX idx_mobile_categories_seq ON mobile_categories(seq);
 CREATE TABLE pairing_tokens (
     token_hash TEXT PRIMARY KEY,
     company TEXT NOT NULL,
-    person TEXT NOT NULL,
     device_label TEXT,
     expires_at INTEGER NOT NULL,
     used_at INTEGER,

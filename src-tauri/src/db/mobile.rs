@@ -106,7 +106,6 @@ pub fn touch_linked(conn: &Connection, entry_id: i64) -> Result<()> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairingGrant {
     pub company: String,
-    pub person: String,
     pub device_label: Option<String>,
 }
 
@@ -127,7 +126,6 @@ pub enum TokenError {
 pub fn create_pairing_token(
     conn: &Connection,
     company: &str,
-    person: &str,
     label: Option<&str>,
     ttl_secs: i64,
     now: i64,
@@ -135,9 +133,9 @@ pub fn create_pairing_token(
     let token = random_hex(16);
     let expires_at = now + ttl_secs * 1000;
     conn.execute(
-        "INSERT INTO pairing_tokens (token_hash, company, person, device_label, expires_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![sha256_hex(&token), company, person, label, expires_at],
+        "INSERT INTO pairing_tokens (token_hash, company, device_label, expires_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![sha256_hex(&token), company, label, expires_at],
     )?;
     Ok((token, expires_at))
 }
@@ -161,16 +159,16 @@ fn consume_unchecked(
     token_plain: &str,
     now: i64,
 ) -> std::result::Result<PairingGrant, TokenError> {
-    type TokenRow = (String, String, Option<String>, i64, Option<i64>);
+    type TokenRow = (String, Option<String>, i64, Option<i64>);
     let row: Option<TokenRow> = tx
         .query_row(
-            "SELECT company, person, device_label, expires_at, used_at
+            "SELECT company, device_label, expires_at, used_at
                FROM pairing_tokens WHERE token_hash = ?1",
             [sha256_hex(token_plain.trim())],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((company, person, device_label, expires_at, used_at)) = row else {
+    let Some((company, device_label, expires_at, used_at)) = row else {
         return Err(TokenError::Invalid);
     };
     if used_at.is_some() {
@@ -183,7 +181,7 @@ fn consume_unchecked(
         "UPDATE pairing_tokens SET used_at = ?2 WHERE token_hash = ?1",
         params![sha256_hex(token_plain.trim()), now],
     )?;
-    Ok(PairingGrant { company, person, device_label })
+    Ok(PairingGrant { company, device_label })
 }
 
 // --- devices -------------------------------------------------------------------------
@@ -194,7 +192,6 @@ pub struct Device {
     pub id: String,
     pub name: String,
     pub company: String,
-    pub person: String,
     pub cert_sha256: String,
     pub paired_at: i64,
     pub last_sync_at: Option<i64>,
@@ -206,7 +203,7 @@ pub struct Device {
     pub sms_sync_enabled: bool,
 }
 
-const DEVICE_COLS: &str = "id, name, company, person, cert_sha256, paired_at, last_sync_at,
+const DEVICE_COLS: &str = "id, name, company, cert_sha256, paired_at, last_sync_at,
     last_addr, app_version, rules_version, protocol, revoked_at, sms_sync_enabled";
 
 fn row_device(r: &Row<'_>) -> rusqlite::Result<Device> {
@@ -214,16 +211,15 @@ fn row_device(r: &Row<'_>) -> rusqlite::Result<Device> {
         id: r.get(0)?,
         name: r.get(1)?,
         company: r.get(2)?,
-        person: r.get(3)?,
-        cert_sha256: r.get(4)?,
-        paired_at: r.get(5)?,
-        last_sync_at: r.get(6)?,
-        last_addr: r.get(7)?,
-        app_version: r.get(8)?,
-        rules_version: r.get(9)?,
-        protocol: r.get(10)?,
-        revoked_at: r.get(11)?,
-        sms_sync_enabled: r.get::<_, i64>(12)? != 0,
+        cert_sha256: r.get(3)?,
+        paired_at: r.get(4)?,
+        last_sync_at: r.get(5)?,
+        last_addr: r.get(6)?,
+        app_version: r.get(7)?,
+        rules_version: r.get(8)?,
+        protocol: r.get(9)?,
+        revoked_at: r.get(10)?,
+        sms_sync_enabled: r.get::<_, i64>(11)? != 0,
     })
 }
 
@@ -238,9 +234,9 @@ pub fn insert_device(
 ) -> Result<Device> {
     let id = new_uuid();
     conn.execute(
-        "INSERT INTO devices (id, name, company, person, cert_sha256, paired_at, app_version, protocol)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![id, name, grant.company, grant.person, cert_sha256, now, app_version, protocol],
+        "INSERT INTO devices (id, name, company, cert_sha256, paired_at, app_version, protocol)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![id, name, grant.company, cert_sha256, now, app_version, protocol],
     )?;
     device_by_id(conn, &id)?.ok_or_else(|| Error::InvalidInput("device vanished".into()))
 }
@@ -1192,7 +1188,7 @@ mod tests {
     }
 
     fn pair(c: &Connection, n: u8) -> Device {
-        let (tok, _) = create_pairing_token(c, CO, "Kishan", Some("Pixel"), 300, NOW).unwrap();
+        let (tok, _) = create_pairing_token(c, CO, Some("Pixel"), 300, NOW).unwrap();
         pair_device(c, &tok, &format!("Phone {n}"), "0.1.0", 1, &format!("{n:064x}"), NOW).unwrap()
     }
 
@@ -1234,7 +1230,7 @@ mod tests {
     #[test]
     fn token_lifecycle() {
         let c = db();
-        let (tok, exp) = create_pairing_token(&c, CO, "Kishan", None, 300, NOW).unwrap();
+        let (tok, exp) = create_pairing_token(&c, CO, None, 300, NOW).unwrap();
         assert_eq!(tok.len(), 32);
         assert_eq!(exp, NOW + 300_000);
         // Stored hashed, never plain.
@@ -1245,7 +1241,7 @@ mod tests {
         assert!(matches!(consume_pairing_token(&c, "deadbeef", NOW), Err(TokenError::Invalid)));
         assert!(matches!(consume_pairing_token(&c, &tok, exp), Err(TokenError::Expired)));
         let g = consume_pairing_token(&c, &tok, NOW + 1000).unwrap();
-        assert_eq!((g.company.as_str(), g.person.as_str()), (CO, "Kishan"));
+        assert_eq!(g.company.as_str(), CO);
         assert!(matches!(consume_pairing_token(&c, &tok, NOW + 2000), Err(TokenError::Used)));
     }
 
@@ -1253,7 +1249,7 @@ mod tests {
     fn expired_token_is_not_consumed_and_cert_clash_keeps_token() {
         let c = db();
         let d1 = pair(&c, 1);
-        let (tok, _) = create_pairing_token(&c, CO, "K", None, 300, NOW).unwrap();
+        let (tok, _) = create_pairing_token(&c, CO, None, 300, NOW).unwrap();
         // Same cert again: refused, token still usable afterwards.
         let r = pair_device(&c, &tok, "again", "0.1.0", 1, &d1.cert_sha256, NOW);
         assert!(matches!(r, Err(PairError::CertInUse)));
@@ -1648,7 +1644,7 @@ mod tests {
     }
 
     fn pair_other_company(c: &Connection) -> Device {
-        let (tok, _) = create_pairing_token(c, "co-2", "Z", None, 300, NOW).unwrap();
+        let (tok, _) = create_pairing_token(c, "co-2", None, 300, NOW).unwrap();
         pair_device(c, &tok, "P2", "0.1.0", 1, &format!("{:064x}", 77), NOW).unwrap()
     }
 
@@ -1689,7 +1685,7 @@ mod tests {
         assert_eq!(work.len(), 1);
         assert_eq!(work[0].proposed_ledger_guid.as_deref(), Some("co-1-other"));
         // Pairing status lookup and revoke with a reason.
-        let (tok, _) = create_pairing_token(&c, CO, "Asha", None, 300, NOW).unwrap();
+        let (tok, _) = create_pairing_token(&c, CO, None, 300, NOW).unwrap();
         let h = token_hash(&tok);
         assert_eq!(pairing_token_state(&c, &h).unwrap().unwrap().2, None);
         let dev = pair_device(&c, &tok, "Phone 2", "0.1.0", 1, &format!("{:064x}", 2), NOW + 5).unwrap();

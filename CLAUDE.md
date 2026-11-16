@@ -1166,12 +1166,12 @@ wire contract in `docs/mobile-protocol/PROTOCOL.md`. Pieces: `sync/` (daemon),
   **public** key, so the daemon needs no database key. While locked, pushes are
   sealed into a **spool** (X25519 to the DB-held private key) and replayed on
   unlock (`sync::install_connection`). mDNS advertises `_tallybridge._tcp`.
-- **Pairing** (`mobile_pair_start(company GUID, person, label)`): ensures the
+- **Pairing** (`mobile_pair_start(company GUID, label)`): ensures the
   identity, creates a one-time 5-minute token (only its SHA-256 stored) and
   returns the PROTOCOL §2.1 QR payload (every non-loopback, non-link-local IPv4
   address) + a server-rendered SVG. The modal polls `mobile_pair_status(pairingId
-  = token hash)` every 2 s (pending / paired / expired). The person is the card
-  holder name used for add-on card checks.
+  = token hash)` every 2 s (pending / paired / expired). A device's person *is* its company: the add-on
+  card holder check uses the company name + the add-on ledger name.
 - **Revoke** (`mobile_revoke_device`, reason required, stored in
   `devices.revoked_comment`) rewrites the allowlist at once. The device table
   shows per-device counts by `mobile_txns.status` (pending / unbound / unmatched
@@ -1188,7 +1188,7 @@ wire contract in `docs/mobile-protocol/PROTOCOL.md`. Pieces: `sync/` (daemon),
   caller). Per eligible row (unbound / pending / ambiguous / unmatched /
   duplicate): auto-bind when `rank_ledgers` has exactly one hit (never over a
   removed binding or a phone proposal), route add-on cards to the parent ledger
-  (holder check = device person + company + add-on ledger), dedupe across devices
+  (holder check = company name + add-on ledger, `expense::routing::holder_check`), dedupe across devices
   (arrival order = rowid), load **free** candidates in SQL
   (`store::entries_for_match(.., MatchFor::Mobile)`: not deleted / pushed /
   mirror, no non-mobile `metadata.expense`, side not already linked; a merged

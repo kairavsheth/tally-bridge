@@ -785,8 +785,8 @@ export function mobileDevices(): Promise<MobileDevice[]> {
 }
 
 /** Start pairing a phone: creates a 5-minute token and its QR. `company` is a GUID. */
-export function mobilePairStart(company: string, person: string, label: string | null): Promise<MobilePairStart> {
-  return invoke("mobile_pair_start", { company, person, label });
+export function mobilePairStart(company: string, label: string | null): Promise<MobilePairStart> {
+  return invoke("mobile_pair_start", { company, label });
 }
 
 export function mobilePairStatus(pairingId: string): Promise<MobilePairStatus> {

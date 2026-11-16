@@ -334,7 +334,6 @@ export interface MobileDetail {
   givenName: string | null;
   /** Company GUID the spend was made on behalf of. */
   onBehalfOf: string | null;
-  person: string | null;
   /** Money received: `income` or `settlement` (offsets spending). */
   receiptType: string | null;
   /** With a settlement: `refund`, `split`, `reimbursement`, `cashback`, `other` (free text). */
@@ -1793,7 +1792,6 @@ export interface MobileDevice {
   name: string;
   /** Company GUID chosen at pairing. */
   company: string;
-  person: string;
   /** Epoch milliseconds. */
   pairedAt: number;
   lastSyncAt: number | null;
@@ -1857,7 +1855,6 @@ export interface MobileUnboundAccount {
 export interface MobileMatchItem {
   uuid: string;
   deviceName: string;
-  person: string;
   company: string;
   /** YYYY-MM-DD */
   entryDate: string;
