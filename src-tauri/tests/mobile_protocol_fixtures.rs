@@ -41,7 +41,7 @@ fn route_fixtures_have_required_keys() {
 fn txns_fixtures_are_consistent() {
     let req = load("fixtures/txns.request.json");
     let txns = req["txns"].as_array().expect("txns array");
-    assert_eq!(txns.len(), 4);
+    assert_eq!(txns.len(), 5);
     for t in txns {
         has(t, &["uuid", "rev", "facts", "input"], "txn");
         has(&t["facts"], &["source", "accountKind", "amountPaise", "direction", "txnDate", "txnAt", "merchantKey"], "facts");

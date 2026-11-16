@@ -166,6 +166,47 @@
         "deleted": false,
         "deletedReason": null
       }
+    },
+    {
+      "uuid": "5a8e2f14-7b3c-4d90-8e61-c2f4a9b07d58",
+      "rev": 1,
+      "facts": {
+        "source": "sms",
+        "institution": "HDFC Bank",
+        "accountTail": "4321",
+        "accountKind": "creditCard",
+        "amountPaise": 54900,
+        "direction": "cr",
+        "directionSource": "table",
+        "currency": "INR",
+        "txnDate": "2026-11-13",
+        "txnAt": 1794551400000,
+        "counterpartyRaw": "BUNDL TECHNOLOGIES PVT LTD BANGALORE IN",
+        "merchantKey": "BUNDL TECHNOLOGIES",
+        "reference": null,
+        "refType": null,
+        "balancePaise": null,
+        "patternUid": "122045",
+        "sms": {
+          "sender": "AX-HDFCBK",
+          "body": "Refund of Rs.549.00 from BUNDL TECHNOLOGIES PVT LTD BANGALORE IN credited to HDFC Bank Card 4321 on 2026-11-13.",
+          "receivedAt": 1794551405000
+        }
+      },
+      "input": {
+        "reviewState": "confirmed",
+        "givenName": "Swiggy refund",
+        "categoryId": 3,
+        "proposedCategory": null,
+        "onBehalfOf": null,
+        "notes": null,
+        "tags": ["food"],
+        "kind": null,
+        "receiptType": "settlement",
+        "settlementReason": "refund",
+        "deleted": false,
+        "deletedReason": null
+      }
     }
   ]
 }

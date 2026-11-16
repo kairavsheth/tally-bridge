@@ -1291,6 +1291,8 @@ fn mobile_detail(conn: &Connection, meta: &serde_json::Value) -> Result<Option<c
     Ok(Some(crate::models::MobileDetail {
         given_name: s("givenName"),
         on_behalf_of: s("onBehalfOf"),
+        receipt_type: s("receiptType"),
+        settlement_reason: s("settlementReason"),
         sms: sms.and_then(|j| serde_json::from_str(&j).ok()),
     }))
 }

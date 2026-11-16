@@ -35,6 +35,24 @@ pub enum Kind {
     NotMine,
 }
 
+/// How money received (`direction` `cr`) is classified on the phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReceiptType {
+    Income,
+    /// A refund, split, reimbursement or cashback that offsets spending.
+    Settlement,
+}
+
+impl ReceiptType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReceiptType::Income => "income",
+            ReceiptType::Settlement => "settlement",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MatchStatus {
@@ -219,6 +237,12 @@ pub struct Input {
     pub notes: Option<String>,
     pub tags: Vec<String>,
     pub kind: Option<Kind>,
+    /// For money received: income or a settlement against expenses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_type: Option<ReceiptType>,
+    /// With `receipt_type = settlement`: `refund`, `split`, ... (free text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_reason: Option<String>,
     pub deleted: bool,
     pub deleted_reason: Option<String>,
 }
@@ -516,9 +540,51 @@ mod tests {
     #[test]
     fn txns_request_fixture_parses() {
         let r: TxnsRequest = serde_json::from_str(fixture!("txns.request.json")).unwrap();
-        assert_eq!(r.txns.len(), 4);
+        assert_eq!(r.txns.len(), 5);
         assert_eq!(r.accounts.as_ref().map(Vec::len), Some(2));
         assert_eq!(r.txns[3].facts.direction_source, Some(DirectionSource::Fallback));
+        assert_eq!(r.txns[0].input.receipt_type, None);
+        assert_eq!(r.txns[0].input.settlement_reason, None);
+        assert_eq!(r.txns[4].facts.direction, Direction::Cr);
+        assert_eq!(r.txns[4].input.receipt_type, Some(ReceiptType::Settlement));
+        assert_eq!(r.txns[4].input.settlement_reason.as_deref(), Some("refund"));
+    }
+
+    const INPUT_BASE: &str = r#""reviewState":"confirmed","givenName":null,"categoryId":null,"proposedCategory":null,"onBehalfOf":null,"notes":null,"tags":[],"kind":null,"deleted":false,"deletedReason":null"#;
+
+    #[test]
+    fn receipt_fields_roundtrip_with_and_without() {
+        // Absent: parses to None and stays absent on the way back.
+        let without = format!("{{{INPUT_BASE}}}");
+        roundtrip::<Input>("input without receipt", &without);
+        let i: Input = serde_json::from_str(&without).unwrap();
+        assert_eq!((i.receipt_type, i.settlement_reason), (None, None));
+
+        // Present.
+        let with = format!(r#"{{{INPUT_BASE},"receiptType":"settlement","settlementReason":"split"}}"#);
+        roundtrip::<Input>("input with receipt", &with);
+        let i: Input = serde_json::from_str(&with).unwrap();
+        assert_eq!(i.receipt_type, Some(ReceiptType::Settlement));
+        assert_eq!(i.settlement_reason.as_deref(), Some("split"));
+        let income: Input =
+            serde_json::from_str(&format!(r#"{{{INPUT_BASE},"receiptType":"income"}}"#)).unwrap();
+        assert_eq!(income.receipt_type, Some(ReceiptType::Income));
+
+        // Explicit nulls (the phone's `explicitNulls = true`) are accepted.
+        let nulls = format!(r#"{{{INPUT_BASE},"receiptType":null,"settlementReason":null}}"#);
+        let i: Input = serde_json::from_str(&nulls).unwrap();
+        assert_eq!((i.receipt_type, i.settlement_reason), (None, None));
+
+        // settlementReason is free text: unknown values are tolerated.
+        let odd = format!(r#"{{{INPUT_BASE},"receiptType":"settlement","settlementReason":"gift back"}}"#);
+        assert!(serde_json::from_str::<Input>(&odd).is_ok());
+    }
+
+    #[test]
+    fn unknown_receipt_type_is_rejected() {
+        let bad = fixture!("txns.request.json").replace("\"receiptType\": \"settlement\"", "\"receiptType\": \"loan\"");
+        assert_ne!(bad, fixture!("txns.request.json"));
+        assert!(serde_json::from_str::<TxnsRequest>(&bad).is_err());
     }
 
     #[test]

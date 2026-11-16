@@ -86,6 +86,16 @@ type Mode = "view" | "edit";
 
 const saved = savedQueryStore("classifyBank");
 
+const RECEIPT_LABELS: Record<string, string> = { income: "Income", settlement: "Settlement" };
+
+/** "Received as: Settlement (refund)" from the phone's receipt type, or null. */
+const receivedAs = (m: { receiptType: string | null; settlementReason: string | null }): string | null => {
+  if (!m.receiptType) return null;
+  const type = RECEIPT_LABELS[m.receiptType] ?? m.receiptType;
+  const reason = m.receiptType === "settlement" && m.settlementReason ? ` (${m.settlementReason})` : "";
+  return `Received as: ${type}${reason}`;
+};
+
 /** Enriched by the phone (`metadata.expense.source = mobile`). */
 const isFromPhone = (e: { expense: { source?: string | null; givenName?: string | null } | null }) =>
   e.expense?.source === "mobile" || !!e.expense?.givenName;
@@ -1727,7 +1737,11 @@ function BankSourcePanel({
             <div class="detail-block">
               <h4 class="detail-h">From the phone</h4>
               <p class="hints">
-                {[d.mobile.givenName && `Payee: ${d.mobile.givenName}`, d.mobile.onBehalfOf && `On behalf of ${companyName(d.mobile.onBehalfOf)}`]
+                {[
+                  d.mobile.givenName && `Payee: ${d.mobile.givenName}`,
+                  d.mobile.onBehalfOf && `On behalf of ${companyName(d.mobile.onBehalfOf)}`,
+                  receivedAs(d.mobile),
+                ]
                   .filter(Boolean)
                   .join(" · ")}
               </p>

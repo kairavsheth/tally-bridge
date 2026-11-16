@@ -256,6 +256,8 @@ Input (owned by the phone; the desktop treats it as read-only):
 | notes | string | nullable | Free text. |
 | tags | string[] | yes | May be empty. |
 | kind | string | nullable | `expense`, `income`, `ownTransfer`, `cashWithdrawal`, `notMine`. |
+| receiptType | string | no | For money received (`direction` `cr`): `income` or `settlement` (a refund, split, reimbursement or cashback that offsets spending). Absent or null when not chosen or not a receipt. When `settlement`, `categoryId`/`proposedCategory` name the expense category it offsets. |
+| settlementReason | string | no | With `receiptType` `settlement`: `refund`, `split`, `reimbursement`, `cashback`, `other`. Free text, informational; receivers MUST tolerate other values. |
 | deleted | boolean | yes | Phone-side soft delete. |
 | deletedReason | string | nullable | Reason, when `deleted` is true. |
 
@@ -466,6 +468,7 @@ authentication (`unknownDevice`, `revoked`; identical while locked), then
 | account ack status | `bound`, `pendingReview`, `alreadyBound`, `rejected` |
 | reviewState | `needsDetails`, `autoFilled`, `confirmed`, `notExpense` |
 | kind | `expense`, `income`, `ownTransfer`, `cashWithdrawal`, `notMine` |
+| receiptType | `income`, `settlement` |
 | matchStatus | `unbound`, `pending`, `ambiguous`, `matched`, `unmatched`, `duplicate`, `ignored` |
 | accountKind | `bank`, `creditCard`, `debitCard`, `prepaid`, `wallet`, `upi`, `unknown` |
 | source (txn) | `sms`, `manual` |
@@ -547,7 +550,7 @@ the opposite one. A change of `directionSource` alone does not release a link
 | Data | Writer | Reader / notes |
 | --- | --- | --- |
 | facts (amount, direction, directionSource, dates, account tail/kind, institution, reference, counterparty, merchantKey, sms) | Phone (parser; re-parse bumps rev) | Desktop read-only; stored in `mobile_txns`; shown in RowDetail |
-| input (givenName, category, onBehalfOf, notes, tags, kind, reviewState, deleted) | Phone, bumping `rev` | Desktop read-only. Applied to `metadata.expense`/`metadata.mobile` only when `reviewState = confirmed` |
+| input (givenName, category, onBehalfOf, notes, tags, kind, receiptType, settlementReason, reviewState, deleted) | Phone, bumping `rev` | Desktop read-only. Applied to `metadata.expense`/`metadata.mobile` only when `reviewState = confirmed` |
 | matchStatus, matchReason, entryRef, locked, appliedRev, duplicateOf | Desktop | Phone read-only (via `/v1/changes`) |
 | Account binding (institution+tail+kind -> ledger) | Desktop is the store; the phone MAY propose via the `POST /v1/txns` top-level `accounts` array (not via facts) | Auto-accepted only if none exists, the ledger is in the device's company and its bank account number agrees on 4+ trailing digits; otherwise the Devices work list. Result in `accountAcks`; synced down in `/v1/reference` `accounts` |
 | Categories | Desktop manages; phone MAY add via `input.proposedCategory` (auto-accepted) | Synced down in `/v1/reference` `categories` |

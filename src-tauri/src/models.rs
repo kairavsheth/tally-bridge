@@ -772,6 +772,10 @@ pub struct MobileDetail {
     pub given_name: Option<String>,
     /// Company GUID the spend was made on behalf of.
     pub on_behalf_of: Option<String>,
+    /// Money received: `income` or `settlement` (`metadata.mobile.receiptType`).
+    pub receipt_type: Option<String>,
+    /// With a settlement: `refund`, `split`, ... (free text).
+    pub settlement_reason: Option<String>,
     pub sms: Option<MobileSms>,
 }
 
