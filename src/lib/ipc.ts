@@ -16,6 +16,10 @@ import type {
   SeedImportReport,
   SeedInfo,
   CreateIpoArgs,
+  CreateGiftArgs,
+  CreateOffMarketArgs,
+  OffMarketRow,
+  OffMarketSuggestions,
   IpoAllotmentRow,
   IpoCreateResult,
   IpoDraft,
@@ -649,6 +653,26 @@ export function listIpoAllotments(): Promise<IpoAllotmentRow[]> {
 /** Book an IPO (creating the stock item in every company that lacks it). */
 export function createIpo(args: CreateIpoArgs): Promise<IpoCreateResult> {
   return invoke("create_ipo", { args });
+}
+
+/** Booked off-market trades and gifts (Corporate Actions → Off-market & gifts), newest first. */
+export function listOffMarketEntries(): Promise<OffMarketRow[]> {
+  return invoke("list_offmarket_entries");
+}
+
+/** Ledger suggestions for the off-market / gift form of a company (GUID). */
+export function offMarketSuggestions(company: string): Promise<OffMarketSuggestions> {
+  return invoke("offmarket_suggestions", { company });
+}
+
+/** Book an off-market trade (a trade group pushed like a contract note); returns its group id. */
+export function createOffMarketTrade(args: CreateOffMarketArgs): Promise<number> {
+  return invoke("create_offmarket_trade", { args });
+}
+
+/** Book a gift of shares given or received; returns its group id. */
+export function createGift(args: CreateGiftArgs): Promise<number> {
+  return invoke("create_gift", { args });
 }
 
 // --- Stock item creation -------------------------------------------------------

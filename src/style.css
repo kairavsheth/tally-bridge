@@ -3822,3 +3822,10 @@ button.primary.danger-bg {
   font-size: 11px;
   color: #777;
 }
+.ca-offmarket .ca-offmarket-narration {
+  flex: 1;
+  min-width: 320px;
+}
+.ca-offmarket .ca-input.invalid {
+  border-color: #c0392b;
+}

@@ -989,6 +989,39 @@ FIFO / Stock Summary / entitlements treat it as a receipt
 Classify Trades filters `kind:ipo` / `source:ipo`. Booked allotments are listed
 on the tab (delete with a reason until pushed).
 
+### Off-market trades & gifts (Corporate Actions → *Off-market & gifts* tab)
+
+Shares that moved without a contract note, entered by hand (`OffMarketTab.tsx`,
+`commands/offmarket.rs`, `db/offmarket.rs`): company · demat · date ·
+counterparty (`trade_groups.counterparty`, migration `0005`) · reference
+(DIS / slip no., kept as `contract_no`) · narration (blank = generated) and a
+ledger the user picks (suggestions = earlier entries). Default Shares / ETF
+(+ STCG / LTCG and the capitalise-deductible ledger on an off-market sale) come
+from Settings → Trade defaults; the learner skips these groups
+(`is_corporate_action_source`: sources `offMarket` / `gift`).
+
+- **Off-market trade** (`source_kind = 'offMarket'`, broker `offmarket`): plain
+  buy / sell lines (stock item from the company's Shares / ETF items; symbol /
+  ISIN from Stock mapping) + optional charges (kind, label, amount, expense
+  ledger), the party ledger = the ledger it was paid from / received in. Books
+  **exactly like a contract note** (FIFO, deductible charges into cost, a CG
+  voucher on a sale).
+- **Gift given** (`source_kind = 'gift'`, one `sell` line labelled `GIFT`,
+  `trades::is_gift_out_line`): FIFO draws the shares out; `build_gift_out`
+  books gift ledger (`suspense_ledger_*`) Dr / Shares Cr at the drawn batches'
+  cost — **no CG voucher** (a gift isn't a transfer).
+- **Gift received** (one `corporateAction` line labelled `GIFT` per donor lot,
+  `is_gift_in_line`; `trade_ref` = the donor's batch `"{YYYYMMDD} {Pur|Bonus…}"`,
+  `amount` = the lot's cost): each lot received at the donor's cost into
+  `"{donor batch} {YYYYMMDD} Gift"` (`trades::gift_batch_name`, MFDON = gift
+  date — the donor's acquisition date leads the name, so FIFO place and holding
+  period carry over); Shares Dr / gift ledger Cr. Zero-cost lots carry no
+  rate / amount; a wholly zero-cost gift gets the ±1-paise pair on the gift
+  ledger. Both shapes mirror the user's own Tally gift vouchers.
+- Classify Trades: kinds `giftIn` / `giftOut`, sources `offMarket` / `gift`; a
+  gift's ledger is the `suspenseLedger` slot. Gifts received count toward
+  corporate-action entitlements.
+
 ### Creating stock items
 
 Stock items can be created in Tally from any stock-item picker — the
@@ -1435,7 +1468,7 @@ own parent groups are offered too, so the picker works regardless).
 A baseline migration, `db/sql/0001_schema.sql`, plus `0002_learn_origin.sql`
 (seed vs user learner examples) and `0003_addon_parent_card.sql`
 (`tally_ledgers.parent_card_ledger_guid`; `intercompany_links.child_company /
-parent_card_guid / parent_card_name`) (applied by `db/migrations.rs`). The history was flattened on 2026-10-15 (and again on
+parent_card_guid / parent_card_name`), `0004_mobile_sync.sql` (mobile sync: devices, pairing tokens, `mobile_txns`, account bindings) and `0005_trade_counterparty.sql` (`trade_groups.counterparty`) (applied by `db/migrations.rs`). The history was flattened on 2026-10-15 (and again on
 2026-10-17, folding in the trade-push tables, then statement voiding and the
 holdings-report sections) while still building v0 (all data was test data,
 wiped). From the first real release on migrations are **forward-only — never
@@ -1622,8 +1655,8 @@ broker **contract notes** only (`.pdf` via a configured docling converter,
 `.xml`/`.xlsx`/`.xls`/`.csv`/`.md`) → reconciled (Claude Code fallback for
 failures) + duplicate-checked read-only preview → save → Classify Trades
 (filtered to the new imports) → push. Corporate actions, IPO and off-market
-transfers are parked (not imported; groups imported earlier keep their
-rendering). Bank entries are reviewed, edited and corrected on **Classify
+transfers are not imported from files; off-market trades and gifts are entered
+by hand on Corporate Actions → *Off-market & gifts*. Bank entries are reviewed, edited and corrected on **Classify
 Bank** (Alt+B — see *Classify Bank (bank auto-classifier)*), which replaced
 the old **Day Book** grid (`ClassifyView`, removed 2026-10-17 once every one
 of its features had moved): per-entry review and edit, type conversions

@@ -166,6 +166,10 @@ pub fn run() {
             commands::ipo::ipo_draft,
             commands::ipo::list_ipo_allotments,
             commands::ipo::create_ipo,
+            commands::offmarket::list_offmarket_entries,
+            commands::offmarket::offmarket_suggestions,
+            commands::offmarket::create_offmarket_trade,
+            commands::offmarket::create_gift,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

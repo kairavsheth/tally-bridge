@@ -11,6 +11,7 @@ pub mod bank_classify;
 pub mod daybook;
 pub mod intercompany;
 pub mod ipo;
+pub mod offmarket;
 pub mod learn;
 pub mod mobile;
 pub mod mobile_match;

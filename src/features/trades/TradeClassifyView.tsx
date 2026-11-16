@@ -1018,7 +1018,7 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
           <div class="hints">
             {g.broker || "unknown broker"}
             {g.demat && ` · demat ${g.demat}`}
-            {g.contractNo && ` · contract ${g.contractNo}`} · {g.sourceKind === "contractNote" ? "contract note" : g.sourceKind === "corporateAction" ? "corporate action (edit on Corporate Actions)" : g.sourceKind === "ipo" ? "IPO / FPO / OFS allotment (Corporate Actions → IPO allotments)" : "report"} ·{" "}
+            {g.contractNo && ` · contract ${g.contractNo}`} · {g.sourceKind === "contractNote" ? "contract note" : g.sourceKind === "corporateAction" ? "corporate action (edit on Corporate Actions)" : g.sourceKind === "ipo" ? "IPO / FPO / OFS allotment (Corporate Actions → IPO allotments)" : g.sourceKind === "offMarket" ? "off-market trade (Corporate Actions → Off-market & gifts)" : g.sourceKind === "gift" ? "gift (Corporate Actions → Off-market & gifts)" : "report"} ·{" "}
             {g.fileName}
           </div>
         </div>

@@ -15,7 +15,8 @@
 //! Within a date the order is: **corporate actions** (they act on the holding
 //! at the close before their ex-date — the entitlement rule of the corporate
 //! actions module — so a trade on the ex-date is never re-scaled), then
-//! **receipts** (buys, bonus / rights / IPO allotments), then **sells** (so a
+//! **receipts** (buys, bonus / rights / IPO allotments, gifts received), then
+//! **sells** and gifts given (so a
 //! same-day buy feeds a same-day sale); ties by group id, then line id.
 //!
 //! - **Receipts** create a dated batch `"{YYYYMMDD} Pur"` / `"… Bonus"` /
@@ -24,6 +25,8 @@
 //!   contract notes whose charges differ — each gets its own batch with an
 //!   alphabetic date suffix (`"20261017a Pur"`, `"20261017b Pur"`) so Tally
 //!   never averages their cost. One lot at one cost keeps the plain name.
+//!   A **gift received** keeps each donor lot apart, at the donor's cost, in
+//!   `"{donor batch} {YYYYMMDD} Gift"` (the donor's acquisition date first).
 //! - **Sells** deplete lots FIFO by acquisition date (the `YYYYMMDD` prefix
 //!   of the batch name — which a split / demerger / merger batch keeps from
 //!   the original lot — else `MFDON`), then batch name. A sell that outruns
@@ -349,6 +352,9 @@ enum Unit<'a> {
         /// Cost identity: two receipts with the same (group, rate) share a batch.
         rate: i64,
         kind: &'static str,
+        /// A fixed batch name (a gifted lot keeps its donor's batch name),
+        /// exempt from the same-day cost suffix.
+        batch: Option<String>,
     },
     Sell {
         date: NaiveDate,
@@ -435,7 +441,7 @@ fn units_of(groups: &[TradeGroupRow]) -> Vec<Unit<'_>> {
         let split = crate::trades::charge_split::ChargeSplit::compute(g).ok();
         for t in &g.trades {
             let ca = t.corporate_action.as_deref();
-            let receipt = |qty: i64, value: i64, rate: i64, kind: &'static str| Unit::Receipt {
+            let receipt_in = |qty: i64, value: i64, rate: i64, kind: &'static str, batch: Option<String>| Unit::Receipt {
                 date: g.trade_date,
                 group_id: g.id,
                 line_id: t.id,
@@ -445,7 +451,9 @@ fn units_of(groups: &[TradeGroupRow]) -> Vec<Unit<'_>> {
                 value,
                 rate,
                 kind,
+                batch,
             };
+            let receipt = |qty: i64, value: i64, rate: i64, kind: &'static str| receipt_in(qty, value, rate, kind, None);
             match t.action.as_str() {
                 "sell" => units.push(Unit::Sell {
                     date: g.trade_date,
@@ -469,6 +477,15 @@ fn units_of(groups: &[TradeGroupRow]) -> Vec<Unit<'_>> {
                     let kind = if crate::trades::is_ipo_line(&t.action, ca) { "IPO" } else { "Right Issue" };
                     units.push(receipt(t.quantity, (t.quantity * rate + 50) / 100, rate, kind));
                 }
+                // A gifted lot arrives at the donor's cost, in a batch named
+                // after the donor's (its acquisition date leads the name).
+                "corporateAction" if crate::trades::is_gift_in_line(&t.action, ca) => units.push(receipt_in(
+                    t.quantity,
+                    t.amount,
+                    t.rate,
+                    "Gift",
+                    Some(crate::trades::gift_batch_name(t.trade_ref.as_deref(), g.trade_date)),
+                )),
                 _ => {}
             }
         }
@@ -487,7 +504,7 @@ fn receipt_batch_names(units: &[Unit]) -> HashMap<(i64, i64), String> {
     type CostKey<'a> = (NaiveDate, String, &'a str, &'a str);
     let mut costs: HashMap<CostKey, Vec<(i64, i64)>> = HashMap::new();
     for u in units {
-        if let Unit::Receipt { date, group_id, godown, stock_item, rate, kind, .. } = u {
+        if let Unit::Receipt { date, group_id, godown, stock_item, rate, kind, batch: None, .. } = u {
             let v = costs.entry((*date, norm_item(stock_item), *godown, *kind)).or_default();
             if !v.contains(&(*group_id, *rate)) {
                 v.push((*group_id, *rate));
@@ -496,6 +513,10 @@ fn receipt_batch_names(units: &[Unit]) -> HashMap<(i64, i64), String> {
     }
     let mut out = HashMap::new();
     for u in units {
+        if let Unit::Receipt { group_id, line_id, batch: Some(name), .. } = u {
+            out.insert((*group_id, *line_id), name.clone());
+            continue;
+        }
         if let Unit::Receipt { date, group_id, line_id, godown, stock_item, rate, kind, .. } = u {
             let v = &costs[&(*date, norm_item(stock_item), *godown, *kind)];
             let ymd = date.format("%Y%m%d");
