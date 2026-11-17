@@ -628,7 +628,7 @@ fn fresh_status(facts: &Facts, input: &Input, bound: bool) -> (&'static str, Opt
 }
 
 fn company_exists(conn: &Connection, guid: &str) -> Result<bool> {
-    Ok(conn.query_row("SELECT 1 FROM tally_companies WHERE guid = ?1", [guid], |_| Ok(())).optional()?.is_some())
+    Ok(conn.query_row("SELECT 1 FROM tally_companies WHERE guid = ?1 AND in_bridge = 1", [guid], |_| Ok(())).optional()?.is_some())
 }
 
 fn bound_ledger(conn: &Connection, device: &Device, f: &Facts) -> Result<Option<String>> {
@@ -1007,7 +1007,7 @@ pub fn reference_since(conn: &Connection, device: &Device, since: i64, limit: us
     drop(stmt);
 
     let companies: Vec<(String, String)> = tx
-        .prepare("SELECT guid, name FROM tally_companies ORDER BY guid")?
+        .prepare("SELECT guid, name FROM tally_companies WHERE in_bridge = 1 ORDER BY guid")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;
     let cseq = companies_seq(&tx, &companies)?;

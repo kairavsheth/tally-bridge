@@ -14,6 +14,8 @@ import {
   removeDaybookSeed,
   enrollBackupKey,
   fetchCompanies,
+  companyChoices,
+  setBridgeCompanies,
   fetchLedgers,
   getSetting,
   getTallyConnection,
@@ -33,6 +35,9 @@ import type {
   TallyLedger,
 } from "../../lib/types";
 import { companyName } from "../../lib/companies";
+import { useDialogs } from "../../components/dialogs";
+import { CompanyPicker, toggleIn } from "./CompanyPicker";
+import { requestTallyCheck } from "../../lib/tallyStatusMonitor";
 import { formatRupees } from "../trades/format";
 import {
   CHECK_INTERVAL_MS,
@@ -179,6 +184,8 @@ export function SettingsView() {
       )}
       {error && <p class="error">{error}</p>}
 
+      <CompaniesSection />
+
       <TallyConnectionSection />
 
       <GroupRolesSection />
@@ -192,6 +199,152 @@ export function SettingsView() {
       <BankSeedSection />
       <CaSettingsSection />
     </section>
+  );
+}
+
+/** The companies that are part of Tally Bridge: remove, or add from those open in Tally. */
+function CompaniesSection() {
+  const dialogs = useDialogs();
+  const [bridge, setBridge] = useState<TallyCompany[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [loadingOpen, setLoadingOpen] = useState(false);
+  const [candidates, setCandidates] = useState<TallyCompany[]>([]);
+  const [warning, setWarning] = useState<string | null>(null);
+  const [ticked, setTicked] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    fetchCompanies(false)
+      .then((l) => setBridge(l.companies))
+      .catch((e) => setError(String(e)));
+  }, []);
+
+  const apply = async (next: TallyCompany[]) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const l = await setBridgeCompanies(next);
+      setBridge(l.companies);
+      requestTallyCheck(false);
+      return true;
+    } catch (e) {
+      setError(String(e));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async (c: TallyCompany) => {
+    if (!bridge) return;
+    const ok = await dialogs.confirm({
+      title: `Remove ${c.name}?`,
+      message:
+        "Its imported data is kept, but the company is hidden from Tally Bridge and no longer fetched from Tally. You can add it back any time.",
+      confirmLabel: "Remove",
+      danger: true,
+    });
+    if (ok) await apply(bridge.filter((x) => x.guid !== c.guid));
+  };
+
+  const loadCandidates = async () => {
+    setAdding(true);
+    setLoadingOpen(true);
+    setError(null);
+    try {
+      const c = await companyChoices();
+      const have = new Set(c.bridge.map((b) => b.guid));
+      const fresh = c.open.filter((o) => !have.has(o.guid));
+      setCandidates(fresh);
+      setWarning(c.warning);
+      setTicked((t) => new Set([...t].filter((g) => fresh.some((f) => f.guid === g))));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setLoadingOpen(false);
+    }
+  };
+
+  const addSelected = async () => {
+    if (!bridge) return;
+    const add = candidates.filter((c) => ticked.has(c.guid));
+    if (add.length === 0) return;
+    if (await apply([...bridge, ...add])) {
+      setAdding(false);
+      setTicked(new Set());
+      setCandidates([]);
+    }
+  };
+
+  return (
+    <>
+      <h3>Companies</h3>
+      <p class="placeholder small">The companies that are part of Tally Bridge.</p>
+      {!bridge && !error && <p class="placeholder">Loading…</p>}
+      {bridge && (
+        <ul class="company-list">
+          {bridge.map((c) => (
+            <li key={c.guid}>
+              <span>{c.name}</span>
+              <button
+                disabled={busy || bridge.length <= 1}
+                title={bridge.length <= 1 ? "Tally Bridge needs at least one company" : "Remove from Tally Bridge"}
+                onClick={() => remove(c)}
+              >
+                Remove
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {!adding && (
+        <div class="btn-row">
+          <button disabled={busy || !bridge} onClick={loadCandidates}>
+            ＋ Add companies…
+          </button>
+        </div>
+      )}
+      {adding && (
+        <div class="company-add">
+          {loadingOpen && <p class="placeholder">Reading the companies open in Tally… (starting Tally if needed)</p>}
+          {!loadingOpen && warning && <p class="error">{warning}</p>}
+          {!loadingOpen && candidates.length === 0 && !warning && (
+            <p class="placeholder small">
+              Every company open in Tally is already in Tally Bridge — open another company in Tally, then
+              refresh.
+            </p>
+          )}
+          {!loadingOpen && candidates.length > 0 && (
+            <CompanyPicker
+              companies={candidates}
+              ticked={ticked}
+              onToggle={(g) => setTicked((t) => toggleIn(t, g))}
+              autoFocusFirst
+              disabled={busy}
+            />
+          )}
+          <div class="btn-row">
+            <button disabled={loadingOpen || busy} onClick={loadCandidates}>
+              ↻ Refresh
+            </button>
+            <button class="primary" disabled={loadingOpen || busy || ticked.size === 0} onClick={addSelected}>
+              {busy ? "Adding…" : "Add selected"}
+            </button>
+            <button
+              disabled={busy}
+              onClick={() => {
+                setAdding(false);
+                setTicked(new Set());
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+      {error && <p class="error">{error}</p>}
+    </>
   );
 }
 

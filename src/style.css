@@ -3829,3 +3829,30 @@ button.primary.danger-bg {
 .ca-offmarket .ca-input.invalid {
   border-color: #c0392b;
 }
+
+/* Company setup / Settings → Companies */
+.company-setup {
+  max-width: 480px;
+}
+
+.company-picker,
+.company-list {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+}
+
+.company-picker li {
+  padding: 3px 0;
+}
+
+.company-list li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 3px 0;
+}
+
+.company-list li > span {
+  flex: 1;
+}

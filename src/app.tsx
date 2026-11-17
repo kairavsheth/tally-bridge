@@ -9,6 +9,15 @@ import {
   startIntercompanyMonitor,
   useIntercompanyMonitor,
 } from "./lib/intercompanyMonitor";
+import {
+  dismissLaunchedNotice,
+  dismissMissingAlert,
+  missingSignature,
+  requestTallyCheck,
+  startTallyMonitor,
+  useTallyMonitor,
+} from "./lib/tallyStatusMonitor";
+import { CompanySetupView } from "./features/settings/CompanySetupView";
 import type { AuthStatus } from "./lib/types";
 import { UnlockView } from "./features/auth/UnlockView";
 import { ImportView } from "./features/import/ImportView";
@@ -91,6 +100,12 @@ function withAccessKey(label: string, access: string) {
   );
 }
 
+/** "A", "A and B", "A, B and C". */
+function joinNames(names: string[]): string {
+  if (names.length <= 1) return names.join("");
+  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
 export function App() {
   const [screen, setScreen] = useState<Screen>("import");
   // Bumped with each hand-off so Classify Trades remounts on the new filter.
@@ -132,16 +147,36 @@ export function App() {
   // Stored companies are GUIDs: load their names once unlocked (cached list;
   // every screen shows companies through `companyName`).
   useCompanyNames();
+  // `companiesReady`: null = not known yet, false = none chosen (setup step).
+  const [companiesReady, setCompaniesReady] = useState<boolean | null>(null);
   useEffect(() => {
-    if (auth?.unlocked) fetchCompanies(false).catch(() => {});
+    if (!auth?.unlocked) {
+      setCompaniesReady(null);
+      return;
+    }
+    fetchCompanies(false)
+      .then((l) => setCompaniesReady(l.companies.length > 0))
+      // Couldn't tell (e.g. Tally down): don't trap the user in setup.
+      .catch(() => setCompaniesReady(true));
   }, [auth?.unlocked]);
 
   // Intercompany links: first-run scan of every company combination, then
   // periodic balance checks — a mismatch raises the alert banner below.
   const ic = useIntercompanyMonitor();
   useEffect(() => {
-    if (auth?.unlocked) return startIntercompanyMonitor();
-  }, [auth?.unlocked]);
+    if (auth?.unlocked && companiesReady) return startIntercompanyMonitor();
+  }, [auth?.unlocked, companiesReady]);
+
+  // Tally status: launch-check once, then re-check every 2 minutes / on focus.
+  const tm = useTallyMonitor();
+  useEffect(() => {
+    if (auth?.unlocked && companiesReady) return startTallyMonitor();
+  }, [auth?.unlocked, companiesReady]);
+  const tStatus = tm.status;
+  const tUnreachable = tStatus?.state === "unreachable";
+  const tMissing = !tUnreachable && tStatus ? tStatus.missing : [];
+  const showMissingAlert = tMissing.length > 0 && missingSignature(tStatus) !== tm.dismissedMissing;
+  const showLaunched = tStatus?.state === "launched" && !tm.dismissedLaunched;
   const icSignature = mismatchSignature(ic.report);
   const showIcAlert = !!ic.report && ic.report.mismatches > 0 && icSignature !== ic.dismissed;
 
@@ -172,6 +207,10 @@ export function App() {
   if (!auth) return null; // checking lock state
   if (!auth.unlocked) return <UnlockView status={auth} onAuthChanged={setAuth} />;
 
+  if (companiesReady === null) return null; // checking company setup
+  if (!companiesReady)
+    return <CompanySetupView onDone={() => setCompaniesReady(true)} onLock={lock} />;
+
   const current = MENU_ITEMS.find((m) => m.id === screen);
 
   return (
@@ -189,11 +228,50 @@ export function App() {
             {ic.report.mismatches === 1 ? "" : "es"}
           </button>
         )}
+        {tMissing.length > 0 && (
+          <button
+            class="title-alert"
+            onClick={() => requestTallyCheck(true)}
+            title="Some Tally Bridge companies aren't open in Tally — click to re-check"
+          >
+            ⚠ {tMissing.length} compan{tMissing.length === 1 ? "y" : "ies"} not open in Tally
+          </button>
+        )}
         <button class="title-lock" onClick={lock} title="Lock (Alt+L)">
           🔒 {withAccessKey("Lock", "l")}
         </button>
       </header>
 
+      {tUnreachable && tStatus && (
+        <div class="app-alert" role="alert">
+          <span>⚠ Tally isn't available: {tStatus.message ?? "it could not be reached."}</span>
+          <button class="link-btn" disabled={tm.checking} onClick={() => requestTallyCheck(true)}>
+            {tm.checking ? "Checking…" : "Start Tally / Retry"}
+          </button>
+        </div>
+      )}
+      {!tUnreachable && showMissingAlert && (
+        <div class="app-alert" role="alert">
+          <span>
+            ⚠ Open {joinNames(tMissing.map((c) => c.name))} in Tally —{" "}
+            {tMissing.length === 1 ? "it is" : "they are"} part of Tally Bridge but not open in Tally.
+          </span>
+          <button class="link-btn" disabled={tm.checking} onClick={() => requestTallyCheck(true)}>
+            {tm.checking ? "Checking…" : "Re-check"}
+          </button>
+          <button class="link-btn" onClick={dismissMissingAlert} title="Hide until the missing companies change">
+            Dismiss
+          </button>
+        </div>
+      )}
+      {showLaunched && (
+        <div class="app-alert info" role="status">
+          <span>Tally wasn't running — started it.</span>
+          <button class="link-btn" onClick={dismissLaunchedNotice}>
+            Dismiss
+          </button>
+        </div>
+      )}
       {showIcAlert && ic.report && (
         <div class="app-alert" role="alert">
           <span>

@@ -599,7 +599,7 @@ mod tests {
     fn suggests_the_account_from_the_file_and_learns_a_correction() {
         let conn = crate::db::open_in_memory().unwrap();
         let co = |g: &str, n: &str| crate::models::TallyCompany { guid: g.into(), name: n.into() };
-        db::cache::upsert_companies(&conn, &[co("A", "Company A"), co("B", "Company B")]).unwrap();
+        db::cache::set_bridge_companies(&conn, &[co("A", "Company A"), co("B", "Company B")]).unwrap();
         let led = |guid: &str, name: &str, acct: Option<&str>| crate::models::TallyLedger {
             guid: guid.into(),
             name: name.into(),

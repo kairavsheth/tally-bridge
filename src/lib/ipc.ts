@@ -37,7 +37,10 @@ import type {
   CaStockMapping,
   BalanceReeval,
   SetupResult,
+  CompanyChoices,
   CompanyList,
+  TallyStatus,
+  TallyCompany,
   ConfirmExpenseArgs,
   ConfirmImportArgs,
   EntryDetail,
@@ -132,6 +135,27 @@ export function removeEnrolledKey(id: string): Promise<AuthStatus> {
 /** Companies (GUID + current name). Every `company` argument below is a GUID. */
 export async function fetchCompanies(refresh = false): Promise<CompanyList> {
   const list = await invoke<CompanyList>("fetch_companies", { refresh });
+  rememberCompanies(list.companies);
+  return list;
+}
+
+/** Check Tally is running (`launch` starts it if not; may take ~60s). */
+export async function tallyStatus(launch: boolean): Promise<TallyStatus> {
+  const st = await invoke<TallyStatus>("tally_status", { launch });
+  rememberCompanies([...st.openCompanies, ...st.missing]);
+  return st;
+}
+
+/** Companies open in Tally now + the current Bridge set (may launch Tally). */
+export async function companyChoices(): Promise<CompanyChoices> {
+  const c = await invoke<CompanyChoices>("company_choices", {});
+  rememberCompanies([...c.open, ...c.bridge]);
+  return c;
+}
+
+/** REPLACE the whole Bridge company set. */
+export async function setBridgeCompanies(companies: TallyCompany[]): Promise<CompanyList> {
+  const list = await invoke<CompanyList>("set_bridge_companies", { companies });
   rememberCompanies(list.companies);
   return list;
 }

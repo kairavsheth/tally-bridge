@@ -1219,6 +1219,30 @@ wire contract in `docs/mobile-protocol/PROTOCOL.md`. Pieces: `sync/` (daemon),
   `dismissed`, `dismissed_comment`) — `mobile_match_work_list`,
   `mobile_txn_candidates`, `mobile_link_manual`, `mobile_dismiss_txn`.
 
+## Companies (setup step + Settings → Companies)
+
+Tally Bridge does **not** take every company open in Tally (extra companies are
+often open). After the first unlock with no companies, `App` shows
+`CompanySetupView`: `company_choices` reads the companies open in Tally
+(launching it if needed) and the user ticks which belong to Bridge →
+`set_bridge_companies` (replaces the whole set; at least one). From then on
+only those are fetched / offered anywhere (`fetch_companies` returns just them —
+empty means "not set up"; corporate actions, intercompany scans, group roles,
+mobile pairing and reference data all read `read_companies`). **Settings →
+Companies** (`CompaniesSection`) adds more (open companies not yet in Bridge)
+or removes one (danger confirm; its data stays, hidden; the last one can't be
+removed).
+
+**Tally status** (`tally_status(launch)` → `TallyStatus { state ready |
+launched | unreachable, message, openCompanies, missing }`, never an error for a
+Tally problem): `lib/tallyStatusMonitor.ts` runs it with `launch: true` once
+after unlock (starts Tally if it isn't running — see *Tally client retries*),
+then with `launch: false` every 2 min and on window focus (a background check
+never reopens a Tally the user closed). Alert strips under the title bar:
+Tally unavailable (message + Start Tally / Retry), **"Open X and Y in Tally"**
+for Bridge companies not loaded in Tally (Re-check / Dismiss until the set
+changes, plus a title-bar badge), and an info strip when we started Tally.
+
 ## Intercompany accounts (Settings → Intercompany Accounts)
 
 A link pairs company A's Family-Loan / Add-on-Card ledger for B with B's ledger
@@ -1458,10 +1482,18 @@ own parent groups are offered too, so the picker works regardless).
   voucher response counts as success only with `CREATED + ALTERED ≥ 1`, no
   `EXCEPTIONS` and recognisable import counters (`parse_voucher_response`) —
   `IGNORED 1` or a non-Tally reply is a failure, never stamped pushed.
-- **Tally client retries**: only a failed *connection* to a **local** endpoint
-  (the request never left) launches an installed Tally (TallyPrime, else ERP 9,
-  if found) and retries once; a timeout after sending is reported, never
-  re-sent (re-pushing is the safe recovery — the stable REMOTEID ALTERs).
+- **Tally client retries**: only a failed *connection* (the request never
+  left) goes through `TallyClient::ensure_running`, then retries once; a
+  timeout after sending is reported, never re-sent (re-pushing is the safe
+  recovery — the stable REMOTEID ALTERs). `ensure_running` (serialised by a
+  launch lock, so a burst launches once): `probe()` — a GET that must return
+  Tally's own "Server is Running" reply (another program on the port is
+  `Foreign`, an accepted-but-silent connection `Busy`, nothing `Down`); on a
+  **local** endpoint a `Down` Tally is launched (TallyPrime, else ERP 9, if
+  found) unless its process is already running (`tasklist` on Windows — then
+  it's waited for, never launched twice), polling every second up to 60 s
+  (20 s for an already-starting one). Every failure is a user-facing message
+  (open Tally / check F1 › Settings › Connectivity / fix the port).
 
 ## Data schema
 
@@ -1479,8 +1511,12 @@ every `company` column holds the **company GUID**; ledgers / stock items /
 godowns are referenced by `*_guid`; a name column beside a GUID is a display
 label refreshed by `db::cache::refresh_display_names` and never a key.
 
-- **`tally_companies`** `(guid PK, name, fetched_at)` — upserted by GUID,
-  never wiped (a company not open in Tally keeps its last known name).
+- **`tally_companies`** `(guid PK, name, in_bridge, fetched_at)` — **only the
+  companies the user chose for Tally Bridge** (see *Companies*), never every
+  company open in Tally. A Tally refresh only renames existing rows by GUID
+  (`cache::upsert_companies` never inserts); `cache::set_bridge_companies`
+  replaces the set. A removed company keeps its row with `in_bridge = 0` (its
+  data keeps a name) and drops out of `read_companies` / every picker.
 - **`tally_ledgers`** `(guid PK, company, name, parent, is_bank, is_od,
   is_cash, link_group, roles, bank_account_no, opening_balance,
   closing_balance, linked_company_guid, linked_ledger_guid, fetched_at)` —

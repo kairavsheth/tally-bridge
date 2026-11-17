@@ -20,6 +20,36 @@ pub struct TallyCompany {
     pub name: String,
 }
 
+/// Is Tally up, and are all of Tally Bridge's companies open in it?
+/// (`tally_status`; drives the "open these companies in Tally" alert.)
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TallyStatus {
+    /// `ready` (Tally answers), `launched` (we started it and it came up) or
+    /// `unreachable` (see `message`).
+    pub state: String,
+    /// Why Tally can't be used and what to do — set when `unreachable`.
+    pub message: Option<String>,
+    /// The configured endpoint, for messages.
+    pub endpoint: String,
+    /// Companies currently open (loaded) in Tally — empty when unreachable.
+    pub open_companies: Vec<TallyCompany>,
+    /// Tally Bridge companies that are **not** open in Tally (only meaningful
+    /// when Tally answered).
+    pub missing: Vec<TallyCompany>,
+}
+
+/// The company picker (initial setup, Settings → Companies): what Tally has
+/// open right now and which companies already belong to Tally Bridge.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyChoices {
+    pub open: Vec<TallyCompany>,
+    pub bridge: Vec<TallyCompany>,
+    /// Set when Tally couldn't be reached (then `open` is empty).
+    pub warning: Option<String>,
+}
+
 /// The configurable Tally connection (host + port). Blank values fall back to
 /// `localhost:9000` when the endpoint is built.
 #[derive(Debug, Clone, Serialize, Deserialize)]

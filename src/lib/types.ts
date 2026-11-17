@@ -56,6 +56,23 @@ export interface CompanyList {
   warning: string | null;
 }
 
+export interface TallyStatus {
+  state: "ready" | "launched" | "unreachable";
+  message: string | null;
+  endpoint: string;
+  openCompanies: TallyCompany[];
+  /** Bridge companies not open in Tally. */
+  missing: TallyCompany[];
+}
+
+export interface CompanyChoices {
+  /** Companies open in Tally right now. */
+  open: TallyCompany[];
+  /** The current Bridge set. */
+  bridge: TallyCompany[];
+  warning: string | null;
+}
+
 export interface LedgerList {
   ledgers: TallyLedger[];
   /** Roles that filter (configured or guessed); see `lib/groupRoles.ts`. */

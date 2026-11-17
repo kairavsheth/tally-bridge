@@ -24,9 +24,58 @@ fn is_local_endpoint(endpoint: &str) -> bool {
     matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1")
 }
 
+/// What answers on the Tally endpoint right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Probe {
+    /// Tally's HTTP server answered ("TallyPrime Server is Running").
+    Tally,
+    /// Something answered, but it isn't Tally (wrong port?).
+    Foreign,
+    /// The connection was accepted but nothing answered in time — Tally is
+    /// running but busy (a dialog / long report open), or wedged.
+    Busy,
+    /// Nothing listens there — Tally isn't running (or its server is off).
+    Down,
+}
+
+/// How [`TallyClient::ensure_running`] found Tally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Startup {
+    /// It was already answering.
+    Running,
+    /// It wasn't running; we launched it and it came up.
+    Launched,
+    /// Its process was already starting; we waited and it came up.
+    Waited,
+}
+
+/// Tally's own GET reply is `<RESPONSE>TallyPrime Server is Running</RESPONSE>`
+/// (ERP 9: "Tally.ERP 9 Server is Running") — anything else answering on the
+/// port is not Tally.
+fn looks_like_tally(body: &str) -> bool {
+    let b = body.to_ascii_lowercase();
+    b.contains("server is running") || b.contains("tally")
+}
+
+fn foreign_message(endpoint: &str) -> String {
+    format!(
+        "Something other than Tally is answering at {endpoint}. Check the port in Settings → Tally \
+         connection matches Tally's (F1 › Settings › Connectivity)."
+    )
+}
+
+fn busy_message() -> String {
+    "Tally is running but not responding — it may be showing a message or a long report. Switch \
+     to Tally, close it, and retry."
+        .into()
+}
+
 pub struct TallyClient {
     http: reqwest::Client,
     endpoint: RwLock<String>,
+    /// Serialises "is Tally up? launch it" so a burst of requests while Tally
+    /// is down launches it once and the rest wait for it to come up.
+    launch_lock: tokio::sync::Mutex<()>,
     /// The last company list seen (GUID → name), for read-path resolution and
     /// friendly errors. Writes always re-fetch.
     companies: RwLock<CompanyMemo>,
@@ -78,8 +127,16 @@ impl TallyClient {
         r"C:\Tally.ERP9\tally.exe",
     ];
 
-    /// How long to wait for Tally to come up after launching it.
-    const LAUNCH_WAIT: Duration = Duration::from_secs(5);
+    /// How long to wait for a freshly launched Tally to start answering
+    /// (a cold TallyPrime start loading companies can take a while).
+    const LAUNCH_WAIT: Duration = Duration::from_secs(60);
+    /// How long to wait when Tally's process is already running but not yet
+    /// answering (it was just started, by us or by hand).
+    const STARTING_WAIT: Duration = Duration::from_secs(20);
+    /// Poll interval while waiting for Tally to come up.
+    const POLL: Duration = Duration::from_millis(1000);
+    /// Timeout of one liveness probe.
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
     pub fn new(endpoint: &str) -> Self {
         Self {
@@ -88,6 +145,7 @@ impl TallyClient {
                 .build()
                 .expect("reqwest client"),
             endpoint: RwLock::new(endpoint.to_string()),
+            launch_lock: tokio::sync::Mutex::new(()),
             companies: RwLock::new(CompanyMemo::default()),
         }
     }
@@ -96,23 +154,24 @@ impl TallyClient {
         *self.endpoint.write().unwrap() = endpoint;
     }
 
-    fn endpoint(&self) -> String {
+    pub fn endpoint(&self) -> String {
         self.endpoint.read().unwrap().clone()
     }
 
     /// POST a raw XML envelope to Tally and return the response body.
     ///
-    /// If nothing answers a **local** endpoint (Tally not running — the
-    /// request never left), launch the installed Tally, wait for it to come
-    /// up, and retry the request once. A timeout after sending is reported,
-    /// never retried: a write may have landed, and a re-push is the safe
-    /// recovery (stable REMOTEIDs make it an ALTER, not a duplicate).
+    /// If nothing answers (Tally not running — the request never left),
+    /// [`ensure_running`](Self::ensure_running) launches the installed Tally on
+    /// a local endpoint and waits until it really answers, then the request is
+    /// retried once. A timeout after sending is reported, never retried: a
+    /// write may have landed, and a re-push is the safe recovery (stable
+    /// REMOTEIDs make it an ALTER, not a duplicate).
     pub async fn post_xml(&self, body: String) -> Result<String> {
         match self.send_xml(&body).await {
-            Err(e) if is_unreachable(&e) && is_local_endpoint(&self.endpoint()) && Self::launch_tally() => {
-                tokio::time::sleep(Self::LAUNCH_WAIT).await;
-                self.send_xml(&body).await
-            }
+            Err(e) if is_unreachable(&e) => match self.ensure_running().await {
+                Ok(_) => self.send_xml(&body).await,
+                Err(why) => Err(Error::Tally(why)),
+            },
             Err(Error::Http(e)) if e.is_timeout() => Err(Error::Tally(
                 "Tally didn't answer in time. A write may still have gone through — check Tally, or \
                  simply push again (re-pushing alters the same voucher, it never duplicates)."
@@ -138,23 +197,127 @@ impl TallyClient {
         Ok(resp.text().await?)
     }
 
+    /// The installed Tally executable, if one is found (TallyPrime first).
+    fn installed_tally() -> Option<&'static str> {
+        Self::TALLY_EXES.iter().copied().find(|p| std::path::Path::new(p).exists())
+    }
+
     /// Spawn the installed Tally executable, if one is found. Returns whether
     /// it was launched (no install found = nothing to wait for or retry).
     fn launch_tally() -> bool {
-        let Some(exe) = Self::TALLY_EXES.iter().find(|p| std::path::Path::new(p).exists()) else {
+        let Some(exe) = Self::installed_tally() else {
             return false;
         };
         std::process::Command::new(exe).spawn().is_ok()
     }
 
-    /// True if something Tally-shaped answers on the configured endpoint.
-    pub async fn ping(&self) -> bool {
-        self.http
-            .get(self.endpoint())
-            .timeout(Duration::from_secs(2))
-            .send()
+    /// Whether a Tally process is running on this machine. `None` where we
+    /// can't tell (non-Windows); used so a Tally that is still starting up
+    /// (port not open yet) is waited for, never launched a second time.
+    async fn tally_process_running() -> Option<bool> {
+        #[cfg(windows)]
+        {
+            tokio::task::spawn_blocking(|| {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let out = std::process::Command::new("tasklist")
+                    .args(["/FI", "IMAGENAME eq tally.exe", "/FO", "CSV", "/NH"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .ok()?;
+                Some(String::from_utf8_lossy(&out.stdout).to_ascii_lowercase().contains("\"tally.exe\""))
+            })
             .await
-            .is_ok()
+            .ok()
+            .flatten()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    /// One liveness probe: a GET that must come back with Tally's own
+    /// "Server is Running" reply (any HTTP answer used to count, so another
+    /// program on the port looked like Tally).
+    pub async fn probe(&self) -> Probe {
+        match self.http.get(self.endpoint()).timeout(Self::PROBE_TIMEOUT).send().await {
+            Ok(resp) => {
+                let body = resp.text().await.unwrap_or_default();
+                if looks_like_tally(&body) {
+                    Probe::Tally
+                } else {
+                    Probe::Foreign
+                }
+            }
+            Err(e) if e.is_timeout() => Probe::Busy,
+            Err(_) => Probe::Down,
+        }
+    }
+
+    /// True if Tally itself answers on the configured endpoint.
+    pub async fn ping(&self) -> bool {
+        self.probe().await == Probe::Tally
+    }
+
+    /// Make sure Tally is up, launching it if it isn't (local endpoint only,
+    /// with the same installed-Tally lookup as always) and waiting until it
+    /// actually answers. A Tally process that is already starting is waited
+    /// for, not launched again. The error is a message for the user saying
+    /// what is wrong and what to do.
+    pub async fn ensure_running(&self) -> std::result::Result<Startup, String> {
+        let _one_at_a_time = self.launch_lock.lock().await;
+        let endpoint = self.endpoint();
+        let port = endpoint.rsplit(':').next().unwrap_or("9000").trim_end_matches('/').to_string();
+        match self.probe().await {
+            Probe::Tally => return Ok(Startup::Running),
+            Probe::Foreign => return Err(foreign_message(&endpoint)),
+            Probe::Busy => return Err(busy_message()),
+            Probe::Down => {}
+        }
+        if !is_local_endpoint(&endpoint) {
+            return Err(format!(
+                "Tally isn't answering at {endpoint}. Start Tally on that computer (with its \
+                 connectivity set to act as a server on port {port}), or fix the address in \
+                 Settings → Tally connection."
+            ));
+        }
+        let (startup, wait) = if Self::tally_process_running().await == Some(true) {
+            (Startup::Waited, Self::STARTING_WAIT)
+        } else if Self::launch_tally() {
+            (Startup::Launched, Self::LAUNCH_WAIT)
+        } else {
+            return Err(format!(
+                "Tally isn't running and no installed Tally was found to start ({}). Open Tally, \
+                 then retry.",
+                Self::TALLY_EXES.join(", ")
+            ));
+        };
+        let deadline = Instant::now() + wait;
+        loop {
+            tokio::time::sleep(Self::POLL).await;
+            match self.probe().await {
+                Probe::Tally => return Ok(startup),
+                Probe::Foreign => return Err(foreign_message(&endpoint)),
+                Probe::Busy | Probe::Down if Instant::now() < deadline => continue,
+                Probe::Busy => return Err(busy_message()),
+                Probe::Down => {
+                    return Err(match startup {
+                        Startup::Launched => format!(
+                            "Tally was started but hasn't begun answering on port {port}. If it is \
+                             waiting on a screen (licence, company selection), finish there. If it \
+                             keeps happening, check F1 › Settings › Connectivity: Tally must act as a \
+                             server (or both) on port {port}."
+                        ),
+                        _ => format!(
+                            "Tally is running but not answering on port {port}. In Tally, check \
+                             F1 › Settings › Connectivity: it must act as a server (or both) on port \
+                             {port} — or set the right port in Settings → Tally connection."
+                        ),
+                    })
+                }
+            }
+        }
     }
 
     // --- company resolution -------------------------------------------------
@@ -162,6 +325,15 @@ impl TallyClient {
     /// The companies loaded in Tally (GUID + current name).
     pub async fn fetch_companies(&self) -> Result<Vec<TallyCompany>> {
         let response = self.post_xml(super::xml::companies_request()).await?;
+        let companies = super::xml::parse_companies(&response)?;
+        self.remember_companies(&companies);
+        Ok(companies)
+    }
+
+    /// The companies loaded in Tally, without ever launching it (background
+    /// status checks must not keep reopening a Tally the user closed).
+    pub async fn fetch_companies_no_launch(&self) -> Result<Vec<TallyCompany>> {
+        let response = self.send_xml(&super::xml::companies_request()).await?;
         let companies = super::xml::parse_companies(&response)?;
         self.remember_companies(&companies);
         Ok(companies)
@@ -534,6 +706,50 @@ mod tests {
         println!("{ledger}: checked {checked} days ({first} .. {last} ± margin), {} mismatches", bad.len());
         assert!(bad.is_empty(), "{}", bad.join("
 "));
+    }
+
+    #[test]
+    fn recognises_tallys_own_reply() {
+        assert!(looks_like_tally("<RESPONSE>TallyPrime Server is Running</RESPONSE>"));
+        assert!(looks_like_tally("<RESPONSE>Tally.ERP 9 Server is Running</RESPONSE>"));
+        assert!(!looks_like_tally("<html><body>It works!</body></html>"));
+        assert!(!looks_like_tally(""));
+    }
+
+    /// Serve one canned HTTP body on a free local port; returns the endpoint.
+    async fn serve(body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// A probe tells Tally from another program on the port and from nothing.
+    #[tokio::test]
+    async fn probe_tells_tally_from_anything_else() {
+        let tally = TallyClient::new(&serve("<RESPONSE>TallyPrime Server is Running</RESPONSE>").await);
+        assert_eq!(tally.probe().await, Probe::Tally);
+        assert_eq!(tally.ensure_running().await, Ok(Startup::Running));
+
+        let other = TallyClient::new(&serve("<html>It works!</html>").await);
+        assert_eq!(other.probe().await, Probe::Foreign);
+        assert!(other.ensure_running().await.unwrap_err().contains("other than Tally"));
+
+        // A port nobody listens on (bind, read the port, drop the listener).
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let down = TallyClient::new(&format!("http://127.0.0.1:{port}"));
+        assert_eq!(down.probe().await, Probe::Down);
     }
 
     #[test]
