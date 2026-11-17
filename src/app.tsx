@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { QueryItem } from "./features/trades/tradeFilter";
 import { authStatus, fetchCompanies, lockDatabase } from "./lib/ipc";
 import { useCompanyNames } from "./lib/companies";
@@ -20,76 +20,106 @@ import {
 import { CompanySetupView } from "./features/settings/CompanySetupView";
 import type { AuthStatus } from "./lib/types";
 import { UnlockView } from "./features/auth/UnlockView";
-import { ImportView } from "./features/import/ImportView";
-import { ExpenseImportView } from "./features/expense/ExpenseImportView";
+import { BankImportPage, type ImportMode } from "./features/import/BankImportPage";
+import { PassbookEntryView } from "./features/passbook/PassbookEntryView";
+import { AuditView } from "./features/audit/AuditView";
+import { ManualTradeEntryView } from "./features/trades/ManualTradeEntryView";
+import { statementClause, type QueryItem as BankQueryItem } from "./features/bank/filterQuery";
 import { TradeImportView } from "./features/trades/TradeImportView";
 import { TradeClassifyView } from "./features/trades/TradeClassifyView";
 import { CorporateActionsView } from "./features/corporateActions/CorporateActionsView";
 import { ClassifyBankView } from "./features/bank/ClassifyBankView";
 import { VouchersView } from "./features/vouchers/VouchersView";
 import { TradeVouchersView } from "./features/vouchers/TradeVouchersView";
-import { DevicesView } from "./features/mobile/DevicesView";
-import { SettingsView } from "./features/settings/SettingsView";
+import { SettingsView, type SettingsSectionId } from "./features/settings/SettingsView";
 
+/** Pages of the four sections. */
 type Screen =
   | "import"
-  | "expense"
-  | "trades"
-  | "tradeClassify"
-  | "corporateActions"
+  | "passbook"
   | "bankClassify"
   | "vouchers"
+  | "trades"
+  | "manualTrades"
+  | "tradeClassify"
+  | "corporateActions"
   | "tradeVouchers"
-  | "devices"
+  | "audit"
   | "settings";
+
+type SectionId = "bank" | "trades" | "audit" | "settings";
 
 interface MenuItem {
   id: Screen;
   label: string;
-  access: string; // access key letter (Alt+letter)
+  /** Access key letter (Alt+letter), jumps to the page from anywhere. */
+  access: string;
+  /** Extra Alt letters that also open the page (kept for muscle memory). */
+  aliases?: string[];
+  /** A short "parked" tag beside the label. */
+  parked?: boolean;
+  /** Key hints for the status bar while the page is open. */
+  hint?: string;
 }
 
-interface MenuGroup {
-  heading: string;
+interface Section {
+  id: SectionId;
+  label: string;
+  /** Ctrl+<n> opens the section (its last-used page). */
+  ctrl: string;
+  /** Alt letter that opens the section itself, if any. */
+  access?: string;
   items: MenuItem[];
 }
 
-// Gateway menu, grouped under Bank / Trades / Config headings.
-const MENU: MenuGroup[] = [
+// The four sections, each listing its pages in workflow order (bring data in →
+// review → push). Only the open section's pages show in the Gateway.
+const SECTIONS: Section[] = [
   {
-    heading: "Bank",
+    id: "bank",
+    label: "Bank",
+    ctrl: "1",
     items: [
-      { id: "import", label: "Import Statement", access: "s" },
-      { id: "expense", label: "Import Expense", access: "e" },
-      { id: "bankClassify", label: "Classify Bank", access: "b" },
+      { id: "import", label: "Import statement", access: "s", hint: "Alt+E expense report" },
+      { id: "passbook", label: "Passbook entry", access: "k", parked: true },
+      { id: "bankClassify", label: "Daybook", access: "d", aliases: ["b"] },
       { id: "vouchers", label: "Push to Tally", access: "p" },
     ],
   },
   {
-    heading: "Trades",
+    id: "trades",
+    label: "Trades",
+    ctrl: "2",
     items: [
-      { id: "trades", label: "Import Trades", access: "t" },
-      { id: "tradeClassify", label: "Classify Trades", access: "c" },
-      { id: "corporateActions", label: "Corporate Actions", access: "a" },
-      { id: "tradeVouchers", label: "Push Trades to Tally", access: "u" },
+      { id: "trades", label: "Import trades", access: "t" },
+      { id: "manualTrades", label: "Manual entry", access: "n" },
+      { id: "tradeClassify", label: "Classify trades", access: "c" },
+      {
+        id: "corporateActions",
+        label: "Corporate actions",
+        access: "a",
+        hint: "↑/↓ action · 1–4 show · M stock mapping · Ctrl+Enter create vouchers",
+      },
+      { id: "tradeVouchers", label: "Push to Tally", access: "u" },
     ],
   },
+  { id: "audit", label: "Audit", ctrl: "3", items: [{ id: "audit", label: "Audit", access: "", parked: true }] },
   {
-    heading: "Config",
-    items: [
-      // Settings moves off "s" (now Import's) to "g" (settinGs).
-      { id: "devices", label: "Devices", access: "m" },
-      { id: "settings", label: "Settings", access: "g" },
-    ],
+    id: "settings",
+    label: "Settings",
+    ctrl: "4",
+    access: "g",
+    items: [{ id: "settings", label: "Settings", access: "g", hint: "↑/↓ section · Enter open · Esc back to the list" }],
   },
 ];
 
-// Flat view of every menu item for keyboard lookup and current-screen labels.
-const MENU_ITEMS: MenuItem[] = MENU.flatMap((g) => g.items);
+const MENU_ITEMS: MenuItem[] = SECTIONS.flatMap((g) => g.items);
+const sectionOf = (s: Screen): Section => SECTIONS.find((g) => g.items.some((m) => m.id === s))!;
+const pageOf = (s: Screen): MenuItem => MENU_ITEMS.find((m) => m.id === s)!;
 
 /** Render a label with its access-key letter highlighted (first match). */
 function withAccessKey(label: string, access: string) {
-  const i = label.toLowerCase().indexOf(access.toLowerCase());
+  const i = access ? label.toLowerCase().indexOf(access.toLowerCase()) : -1;
   if (i < 0) return <>{label}</>;
   return (
     <>
@@ -108,24 +138,53 @@ function joinNames(names: string[]): string {
 
 export function App() {
   const [screen, setScreen] = useState<Screen>("import");
-  // Bumped with each hand-off so Classify Trades remounts on the new filter.
+  // The page last used in each section (Ctrl+<n> / a section click reopens it).
+  const [lastPage, setLastPage] = useState<Record<SectionId, Screen>>({
+    bank: "import",
+    trades: "trades",
+    audit: "audit",
+    settings: "settings",
+  });
+  /** Bank › Import statement's mode (statement file vs expense report). */
+  const [importMode, setImportMode] = useState<ImportMode>("statement");
+  /** Settings' open section (deep links: alerts → Intercompany, Alt+M → devices). */
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionId | undefined>(undefined);
+  // Bumped with each hand-off so Classify Trades / Daybook remount on the new filter.
   const [tradeClassifyOpen, setTradeClassifyOpen] = useState<{ items: QueryItem[]; n: number } | null>(
     null
   );
+  const [daybookOpen, setDaybookOpen] = useState<{ items: BankQueryItem[]; n: number } | null>(null);
 
-  /** Import Trades → Classify Trades, filtered to the just-imported files. */
+  const show = (s: Screen) => {
+    setScreen(s);
+    setLastPage((m) => ({ ...m, [sectionOf(s).id]: s }));
+  };
+
+  /** Import trades → Classify trades, filtered to the just-imported files. */
   const openImportedTrades = (importIds: number[]) => {
     setTradeClassifyOpen((o) => ({
       n: (o?.n ?? 0) + 1,
       items: importIds.map((id) => ({ field: "import", op: "eq", key: null, value: String(id), negate: false })),
     }));
-    setScreen("tradeClassify");
+    show("tradeClassify");
+  };
+
+  /** Import statement → Daybook, filtered to the just-saved statement. */
+  const openImportedStatement = (fileHash: string) => {
+    setDaybookOpen((o) => ({ n: (o?.n ?? 0) + 1, items: [statementClause(fileHash)] }));
+    show("bankClassify");
   };
 
   const go = (s: Screen) => {
-    // A screen switch from the menu opens Classify Trades on its default query.
+    // A switch from the menu opens Classify trades / Daybook on their default query.
     setTradeClassifyOpen(null);
-    setScreen(s);
+    setDaybookOpen(null);
+    show(s);
+  };
+  const goSection = (id: SectionId) => go(lastPage[id]);
+  const goSettings = (section?: SettingsSectionId) => {
+    setSettingsSection(section);
+    go("settings");
   };
   const [auth, setAuth] = useState<AuthStatus | null>(null);
 
@@ -188,8 +247,18 @@ export function App() {
     }
   };
 
-  // Tally-style access keys: Alt+<letter> jumps to a screen, Alt+L locks.
+  // Keys: Ctrl+1…4 open a section; Alt+<letter> jumps to a page (Tally-style
+  // access keys, kept across the regrouping); Alt+L locks.
   const onKeyDown = (e: KeyboardEvent) => {
+    if (!auth?.unlocked || !companiesReady) return; // unlock / setup screens own the keys
+    if (e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+      const sec = SECTIONS.find((g) => g.ctrl === e.key);
+      if (sec) {
+        e.preventDefault();
+        goSection(sec.id);
+      }
+      return;
+    }
     if (!e.altKey) return;
     const k = e.key.toLowerCase();
     if (k === "l") {
@@ -197,11 +266,45 @@ export function App() {
       lock();
       return;
     }
-    const target = MENU_ITEMS.find((m) => m.access === k);
+    if (k === "e") {
+      e.preventDefault();
+      setImportMode("expense");
+      go("import");
+      return;
+    }
+    if (k === "m") {
+      e.preventDefault();
+      goSettings("devices");
+      return;
+    }
+    const target = MENU_ITEMS.find((m) => m.access && (m.access === k || m.aliases?.includes(k)));
     if (target) {
       e.preventDefault();
+      if (target.id === "import") setImportMode("statement");
+      if (target.id === "settings") setSettingsSection(undefined);
       go(target.id);
     }
+  };
+
+  // Listen on the window, not the app div: a key must work even when focus
+  // fell back to <body> (e.g. a screen whose focused control unmounted).
+  const keyHandler = useRef(onKeyDown);
+  keyHandler.current = onKeyDown;
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => keyHandler.current(e);
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, []);
+
+  /** Gateway: ↑/↓ moves between its buttons (Tab still leaves for the page). */
+  const onGatewayKey = (e: KeyboardEvent) => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    const nav = e.currentTarget as HTMLElement;
+    const buttons = [...nav.querySelectorAll<HTMLButtonElement>("button")];
+    const i = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (i < 0) return;
+    e.preventDefault();
+    buttons[Math.max(0, Math.min(buttons.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)))].focus();
   };
 
   if (!auth) return null; // checking lock state
@@ -211,17 +314,18 @@ export function App() {
   if (!companiesReady)
     return <CompanySetupView onDone={() => setCompaniesReady(true)} onLock={lock} />;
 
-  const current = MENU_ITEMS.find((m) => m.id === screen);
+  const current = pageOf(screen);
+  const currentSection = sectionOf(screen);
 
   return (
-    <div class="tally-app" onKeyDown={onKeyDown} tabindex={-1}>
+    <div class="tally-app" tabindex={-1}>
       <header class="titlebar">
         <span class="title-brand">TALLY&nbsp;BRIDGE</span>
         <span class="title-sep">Gateway of Tally Bridge</span>
         {ic.report && ic.report.mismatches > 0 && (
           <button
             class="title-alert"
-            onClick={() => go("settings")}
+            onClick={() => goSettings("intercompany")}
             title="Intercompany ledger balances don't tally — open Settings"
           >
             ⚠ {ic.report.mismatches} intercompany mismatch
@@ -281,7 +385,7 @@ export function App() {
               .map((b) => `${b.ledgerAName} ↔ ${b.ledgerBName}`)
               .join(", ")}
           </span>
-          <button class="link-btn" onClick={() => go("settings")}>
+          <button class="link-btn" onClick={() => goSettings("intercompany")}>
             Review
           </button>
           <button class="link-btn" onClick={dismissIntercompanyAlert} title="Hide until the mismatch changes">
@@ -295,7 +399,7 @@ export function App() {
             Found {ic.scan.discovered.length} intercompany link
             {ic.scan.discovered.length === 1 ? "" : "s"} already set in Tally and added them.
           </span>
-          <button class="link-btn" onClick={() => go("settings")}>
+          <button class="link-btn" onClick={() => goSettings("intercompany")}>
             View
           </button>
           <button class="link-btn" onClick={clearScanNews}>
@@ -305,50 +409,85 @@ export function App() {
       )}
 
       <div class="tally-body">
-        <nav class="gateway" aria-label="Gateway menu">
-          {MENU.map((g) => (
-            <div class="gateway-group" key={g.heading}>
-              <div class="gateway-head">{g.heading}</div>
-              {g.items.map((m) => (
+        <nav class="gateway" aria-label="Gateway menu" onKeyDown={onGatewayKey}>
+          {SECTIONS.map((g) => {
+            const open = g.id === currentSection.id;
+            const single = g.items.length === 1;
+            return (
+              <div class={open ? "gateway-section open" : "gateway-section"} key={g.id}>
                 <button
-                  key={m.id}
-                  class={screen === m.id ? "gateway-item active" : "gateway-item"}
-                  onClick={() => go(m.id)}
+                  class={open ? "gateway-sec active" : "gateway-sec"}
+                  aria-expanded={single ? undefined : open}
+                  aria-current={single && open ? "page" : undefined}
+                  onClick={() => (g.id === "settings" ? goSettings() : goSection(g.id))}
+                  title={`Ctrl+${g.ctrl}${g.access ? ` · Alt+${g.access.toUpperCase()}` : ""}`}
                 >
-                  {withAccessKey(m.label, m.access)}
+                  <span>{g.access ? withAccessKey(g.label, g.access) : g.label}</span>
+                  <kbd class="gateway-kbd">Ctrl+{g.ctrl}</kbd>
                 </button>
-              ))}
-            </div>
-          ))}
+                {open && !single && (
+                  <div class="gateway-pages">
+                    {g.items.map((m) => (
+                      <button
+                        key={m.id}
+                        class={screen === m.id ? "gateway-item active" : "gateway-item"}
+                        aria-current={screen === m.id ? "page" : undefined}
+                        onClick={() => {
+                          if (m.id === "import") setImportMode("statement");
+                          go(m.id);
+                        }}
+                      >
+                        <span>{withAccessKey(m.label, m.access)}</span>
+                        {m.parked && <span class="gateway-tag">parked</span>}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+          <p class="gateway-help">Ctrl+1–4 switch section · Alt+letter jumps to a page</p>
         </nav>
 
         {/*
-          Switching screen (e.g. Alt+S) remounts the view, so each screen is
-          responsible for focusing its first control on mount to keep the
-          keyboard flow going — ImportView autofocuses its Company picker.
-          When the other screens are built out, do the same there.
+          Switching screen remounts the view, so each screen focuses its first
+          control on mount to keep the keyboard flow going.
         */}
-        <main class="content">
-          {screen === "import" && <ImportView />}
-          {screen === "expense" && <ExpenseImportView />}
-          {screen === "trades" && (
-            <TradeImportView onImported={openImportedTrades} onOpenCorporateActions={() => go("corporateActions")} />
+        <main class={screen === "settings" ? "content content-fill" : "content"}>
+          {screen === "import" && (
+            <BankImportPage mode={importMode} onMode={setImportMode} onSaved={openImportedStatement} />
           )}
-          {screen === "corporateActions" && <CorporateActionsView onOpenPush={() => go("tradeVouchers")} />}
+          {screen === "passbook" && <PassbookEntryView />}
+          {screen === "bankClassify" && (
+            <ClassifyBankView key={daybookOpen?.n ?? 0} initialItems={daybookOpen?.items} />
+          )}
+          {screen === "vouchers" && <VouchersView />}
+          {screen === "trades" && (
+            <TradeImportView
+              onImported={openImportedTrades}
+              onOpenCorporateActions={() => go("corporateActions")}
+              onOpenManualEntry={() => go("manualTrades")}
+            />
+          )}
+          {screen === "manualTrades" && (
+            <ManualTradeEntryView onOpenClassify={() => go("tradeClassify")} onOpenPush={() => go("tradeVouchers")} />
+          )}
           {screen === "tradeClassify" && (
             <TradeClassifyView key={tradeClassifyOpen?.n ?? 0} initialItems={tradeClassifyOpen?.items} />
           )}
-          {screen === "bankClassify" && <ClassifyBankView />}
-          {screen === "vouchers" && <VouchersView />}
+          {screen === "corporateActions" && <CorporateActionsView onOpenPush={() => go("tradeVouchers")} />}
           {screen === "tradeVouchers" && <TradeVouchersView />}
-          {screen === "devices" && <DevicesView />}
-          {screen === "settings" && <SettingsView />}
+          {screen === "audit" && <AuditView />}
+          {screen === "settings" && <SettingsView section={settingsSection} onSection={setSettingsSection} />}
         </main>
       </div>
 
       <footer class="fkey-bar">
+        {current.hint && <span class="status-hint">{current.hint}</span>}
         <span class="fkey-spacer" />
-        <span class="statusbar">{current?.label}</span>
+        <span class="statusbar">
+          {currentSection.items.length > 1 ? `${currentSection.label} › ${current.label}` : current.label}
+        </span>
       </footer>
     </div>
   );

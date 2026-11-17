@@ -653,7 +653,7 @@ export function TradeVouchersView() {
   return (
     <section class="push-view">
       <header class="push-head">
-        <h2>Push Trades to Tally</h2>
+        <h2>Push trades to Tally</h2>
         <div class="push-tabs" role="tablist">
           <button
             ref={firstTab}

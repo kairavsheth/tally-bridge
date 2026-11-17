@@ -87,22 +87,33 @@ reason prompt.
 
 ### App shell & keyboard (Tally ERP 9-styled)
 
-`src/app.tsx` renders a title bar, a left **Gateway** menu with highlighted
-access keys (grouped under **Bank** / **Trades** / **Config** headings —
-`MENU` is a list of groups; `MENU_ITEMS` is the flat view used for keyboard
-lookup and the current-screen label), the active screen, and a bottom status
-bar showing only the current screen name on the right (the old function-key
-button row was removed). Screens and hotkeys: **Alt+S** Import Statement,
-**Alt+E** Import Expense, **Alt+T** Import Trades (the old *Review Trades*
-screen / Alt+W was **removed** — Classify Trades replaced it),
-**Alt+B** Classify Bank (`ClassifyBankView` — the bank entries' review /
-edit screen; it replaced the Day Book, Alt+D, removed),
-**Alt+C** Classify Trades (the auto-classify review screen, `TradeClassifyView`),
-**Alt+A** Corporate Actions (`CorporateActionsView` — fetched corporate actions + their inputs, and the Stock mapping list),
-**Alt+P** Push to Tally (the home/summary + voucher-push screen, `VouchersView`),
-**Alt+U** Push Trades to Tally (the trade-voucher push screen,
-`TradeVouchersView`), **Alt+M** Devices (`DevicesView`, Config group — mobile
-pairing + work list), **Alt+G** Settings, **Alt+L** Lock.
+`src/app.tsx` renders a title bar, a left **Gateway** menu of **four
+sections** — `SECTIONS`: **Bank** (Import statement · Passbook entry *(parked)*
+· Daybook · Push to Tally), **Trades** (Import trades · Manual entry · Classify
+trades · Corporate actions · Push to Tally), **Audit** *(parked)* and
+**Settings** — where only the open section lists its pages, the active screen,
+and a bottom status bar (the page's key hints left, `Section › Page` right).
+Design: `docs/ui-rework-spec.md` (2026-11-17). Keys (a `window` keydown
+listener, so they work wherever focus is): **Ctrl+1…4** open a section (its
+last-used page); page access keys **Alt+S** Import statement, **Alt+E** the
+same page in expense-report mode (`BankImportPage`: a Statement / Expense
+report switch over `ImportView` / `ExpenseImportView`), **Alt+K** Passbook entry
+(parked, `docs/manual-passbook-entry.md`), **Alt+D** (alias Alt+B) Daybook
+(`ClassifyBankView`, formerly "Classify Bank"), **Alt+P** Push to Tally,
+**Alt+T** Import trades, **Alt+N** Manual entry (`ManualTradeEntryView`: IPO /
+FPO / OFS and Off-market & gifts — formerly Corporate Actions tabs), **Alt+C**
+Classify trades, **Alt+A** Corporate actions (inbox: To do / Done / Skipped /
+All, detail in steps, Stock mapping as a secondary view), **Alt+U** Trades ›
+Push to Tally, **Alt+G** Settings, **Alt+M** Settings › Mobile devices,
+**Alt+L** Lock. **Settings** (`SettingsView({section, onSection})`) is a
+sub-menu (General: Tally connection, Companies, Security & keys · Tally
+masters: Group roles, Intercompany accounts · Bank: Mobile devices, Classifier
+starting knowledge · Trades: Default ledgers & charges, Contract-note import,
+Corporate actions API) showing one section at a time; alerts deep-link to a
+section. **Hand-offs**: Import trades → Classify trades filtered to the new
+files; **Import statement → Daybook filtered to the saved statement**
+(`statementClause(fileHash)`, which also suppresses the implicit date window).
+Shared widgets: `PageHeader`, `Segmented`, `ParkedScreen`.
 Switching screens remounts the
 view; each screen autofocuses its first control on mount (ImportView focuses
 the Statement file button) — replicate this for new screens.

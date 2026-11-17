@@ -1,5 +1,7 @@
 import { Fragment } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import "./settings.css";
+import { DevicesView } from "../mobile/DevicesView";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { CaSettingsSection } from "../corporateActions/CaSettingsSection";
 import { GroupRolesSection } from "./GroupRolesSection";
 import { TradeDefaultsSection } from "../trades/TradeDefaultsSection";
@@ -52,7 +54,7 @@ function keyKindLabel(k: EnrolledKeyInfo): string {
   return k.role === "primary" ? "Passkey" : "Backup key";
 }
 
-export function SettingsView() {
+function SecuritySection() {
   const [status, setStatus] = useState<AuthStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -105,10 +107,7 @@ export function SettingsView() {
     status?.keys.filter((k) => k.kind !== "recoveryCode").length ?? 0;
 
   return (
-    <section>
-      <h2>Settings</h2>
-
-      <h3>Security</h3>
+    <>
       {!status && !error && <p class="placeholder">Loading…</p>}
       {status && (
         <>
@@ -183,22 +182,7 @@ export function SettingsView() {
         </>
       )}
       {error && <p class="error">{error}</p>}
-
-      <CompaniesSection />
-
-      <TallyConnectionSection />
-
-      <GroupRolesSection />
-
-      <IntercompanyLinksSection />
-
-      <TradeConverterSection />
-
-      <TradeAiFixSection />
-      <TradeDefaultsSection />
-      <BankSeedSection />
-      <CaSettingsSection />
-    </section>
+    </>
   );
 }
 
@@ -279,7 +263,6 @@ function CompaniesSection() {
 
   return (
     <>
-      <h3>Companies</h3>
       <p class="placeholder small">The companies that are part of Tally Bridge.</p>
       {!bridge && !error && <p class="placeholder">Loading…</p>}
       {bridge && (
@@ -385,7 +368,6 @@ function TallyConnectionSection() {
 
   return (
     <>
-      <h3>Tally connection</h3>
       <p class="placeholder small">
         The local Tally XML API endpoint. Tally Prime / ERP 9 listens on{" "}
         <code>localhost:9000</code> by default — change the host/port only if Tally runs on
@@ -820,7 +802,6 @@ function IntercompanyLinksSection() {
 
   return (
     <>
-      <h3>Intercompany Accounts</h3>
       <p class="placeholder small">
         Links a "Family Loans" or "Add-on Cards" ledger in one company to its
         counterpart in another. Linking writes the LINKEDCOMPANY/LINKEDLEDGER
@@ -1092,9 +1073,8 @@ function BankSeedSection() {
 
   return (
     <>
-      <h3>Bank classifier — starting knowledge</h3>
       <p class="placeholder small">
-        Classify Bank learns from your reviews. To start with knowledge, import a seed of historical
+        Daybook learns from your reviews. To start with knowledge, import a seed of historical
         decisions extracted from Tally (a Claude Code CLI agent produces it — see{" "}
         <code>docs/daybook-seed.md</code>). Every ledger and company in it is checked against the
         masters cached here (refresh them first); unknown ones are skipped. A seed counts half a
@@ -1121,5 +1101,178 @@ function BankSeedSection() {
       {note && <p class="cache-note">{note}</p>}
       {error && <p class="error">{error}</p>}
     </>
+  );
+}
+
+export type SettingsSectionId =
+  | "tally"
+  | "companies"
+  | "security"
+  | "groups"
+  | "intercompany"
+  | "devices"
+  | "bankSeed"
+  | "tradeDefaults"
+  | "tradeImport"
+  | "caApi";
+
+export const SETTINGS_SECTIONS: {
+  group: string;
+  items: { id: SettingsSectionId; title: string; desc: string }[];
+}[] = [
+  {
+    group: "General",
+    items: [
+      { id: "tally", title: "Tally connection", desc: "Where Tally's XML API listens. Applied as soon as you save." },
+      { id: "companies", title: "Companies", desc: "Which Tally companies are part of Tally Bridge." },
+      { id: "security", title: "Security & keys", desc: "Security keys that unlock the encrypted database, and backup enrolment." },
+    ],
+  },
+  {
+    group: "Tally masters",
+    items: [
+      { id: "groups", title: "Group roles", desc: "Tell Tally Bridge which Tally groups play which role." },
+      { id: "intercompany", title: "Intercompany accounts", desc: "Link Family Loans and Add-on Cards ledgers across companies." },
+    ],
+  },
+  {
+    group: "Bank",
+    items: [
+      { id: "devices", title: "Mobile devices", desc: "Phones paired to sync with this computer." },
+      { id: "bankSeed", title: "Classifier starting knowledge", desc: "Seed the bank classifier with historical decisions from Tally." },
+    ],
+  },
+  {
+    group: "Trades",
+    items: [
+      { id: "tradeDefaults", title: "Default ledgers & charges", desc: "Default ledgers and deductible charges used for trade vouchers." },
+      { id: "tradeImport", title: "Contract-note import", desc: "PDF converter and the Claude Code fallback for contract notes." },
+      { id: "caApi", title: "Corporate actions API", desc: "API key for fetching corporate actions." },
+    ],
+  },
+];
+
+const ALL_ITEMS = SETTINGS_SECTIONS.flatMap((g) => g.items);
+let lastSection: SettingsSectionId = "tally";
+
+function renderSection(id: SettingsSectionId) {
+  switch (id) {
+    case "tally": return <TallyConnectionSection />;
+    case "companies": return <CompaniesSection />;
+    case "security": return <SecuritySection />;
+    case "groups": return <GroupRolesSection />;
+    case "intercompany": return <IntercompanyLinksSection />;
+    case "devices": return <DevicesView embedded />;
+    case "bankSeed": return <BankSeedSection />;
+    case "tradeDefaults": return <TradeDefaultsSection />;
+    case "tradeImport":
+      return (
+        <>
+          <TradeConverterSection />
+          <TradeAiFixSection />
+        </>
+      );
+    case "caApi": return <CaSettingsSection />;
+  }
+}
+
+export function SettingsView({
+  section,
+  onSection,
+}: {
+  section?: SettingsSectionId;
+  onSection?: (s: SettingsSectionId) => void;
+}) {
+  const [inner, setInner] = useState<SettingsSectionId>(lastSection);
+  const active = section ?? inner;
+  const ic = useIntercompanyMonitor();
+  const icMismatches = ic.report?.mismatches ?? 0;
+  const navRef = useRef<HTMLElement>(null);
+  const paneRef = useRef<HTMLDivElement>(null);
+
+  const focusItem = (id: SettingsSectionId) =>
+    navRef.current?.querySelector<HTMLButtonElement>(`[data-sid="${id}"]`)?.focus();
+
+  useEffect(() => {
+    focusItem(active);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const open = (id: SettingsSectionId, focusPane: boolean) => {
+    lastSection = id;
+    setInner(id);
+    onSection?.(id);
+    if (focusPane) {
+      setTimeout(() => {
+        paneRef.current
+          ?.querySelector<HTMLElement>(
+            "input:not([disabled]),select:not([disabled]),textarea:not([disabled]),button:not([disabled]),[tabindex]:not([tabindex='-1'])",
+          )
+          ?.focus();
+      }, 0);
+    }
+  };
+
+  const onNavKey = (e: KeyboardEvent, id: SettingsSectionId) => {
+    const i = ALL_ITEMS.findIndex((x) => x.id === id);
+    let n = -1;
+    if (e.key === "ArrowDown") n = Math.min(ALL_ITEMS.length - 1, i + 1);
+    else if (e.key === "ArrowUp") n = Math.max(0, i - 1);
+    else if (e.key === "Home") n = 0;
+    else if (e.key === "End") n = ALL_ITEMS.length - 1;
+    else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      open(id, true);
+      return;
+    } else return;
+    e.preventDefault();
+    focusItem(ALL_ITEMS[n].id);
+  };
+
+  const cur = ALL_ITEMS.find((x) => x.id === active) ?? ALL_ITEMS[0];
+
+  return (
+    <div class="settings-layout">
+      <nav class="settings-nav" aria-label="Settings sections" ref={navRef}>
+        {SETTINGS_SECTIONS.map((g) => (
+          <div class="settings-nav-group" key={g.group}>
+            <div class="settings-nav-heading">{g.group}</div>
+            {g.items.map((it) => (
+              <button
+                type="button"
+                key={it.id}
+                data-sid={it.id}
+                class={"settings-nav-item" + (it.id === cur.id ? " active" : "")}
+                tabIndex={it.id === cur.id ? 0 : -1}
+                aria-current={it.id === cur.id ? "page" : undefined}
+                onClick={() => open(it.id, false)}
+                onKeyDown={(e) => onNavKey(e as KeyboardEvent, it.id)}
+              >
+                {it.title}
+                {it.id === "intercompany" && icMismatches > 0 && (
+                  <span class="settings-nav-badge">⚠ {icMismatches}</span>
+                )}
+              </button>
+            ))}
+          </div>
+        ))}
+      </nav>
+      <div
+        class="settings-pane"
+        ref={paneRef}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            e.stopPropagation();
+            focusItem(cur.id);
+          }
+        }}
+      >
+        <div class="settings-pane-head">
+          <h2>{cur.title}</h2>
+          <p class="settings-pane-desc">{cur.desc}</p>
+        </div>
+        <div key={cur.id}>{renderSection(cur.id)}</div>
+      </div>
+    </div>
   );
 }

@@ -3856,3 +3856,270 @@ button.primary.danger-bg {
 .company-list li > span {
   flex: 1;
 }
+
+/* --- UI rework (2026-11): sections, page header, segmented, parked --- */
+
+/* Gateway: four sections; only the open one lists its pages. */
+.gateway-section {
+  display: flex;
+  flex-direction: column;
+}
+.gateway-section + .gateway-section {
+  margin-top: 6px;
+}
+.gateway-sec {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  padding: 9px 12px;
+  border: 1px solid #2e4a72;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+.gateway-sec:hover {
+  background: #1c3f6e;
+}
+.gateway-sec.active {
+  background: var(--cream);
+  color: var(--navy);
+  border-color: var(--cream);
+}
+.gateway-sec.active .ak {
+  color: #b00020;
+}
+.gateway-kbd {
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  opacity: 0.65;
+}
+.gateway-pages {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 4px 0 6px 8px;
+  padding-left: 6px;
+  border-left: 2px solid var(--accent-2);
+}
+.gateway-pages .gateway-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.gateway-tag {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  background: #3b5478;
+  color: #e6ecf5;
+  border-radius: 8px;
+  padding: 0 6px;
+}
+.gateway-item.active .gateway-tag {
+  background: #d9d6c3;
+  color: var(--navy);
+}
+.gateway-help {
+  margin: auto 4px 4px;
+  padding-top: 14px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #9fb3d4;
+}
+
+/* Status bar: the open page's key hints on the left. */
+.status-hint {
+  white-space: nowrap;
+  opacity: 0.9;
+}
+
+/* A page that manages its own scrolling (Settings' two columns). */
+.content.content-fill {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+}
+.content.content-fill > * {
+  flex: 1;
+  min-height: 0;
+}
+
+/* Page header: title + subtitle on the left, actions on the right. */
+.page-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px 16px;
+  margin: 0 0 14px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+.page-head-text {
+  flex: 1;
+  min-width: 240px;
+}
+.page-head h2 {
+  margin: 0;
+  font-size: 18px;
+  color: var(--navy);
+}
+.page-head-sub {
+  margin: 3px 0 0;
+  color: #5a6475;
+  font-size: 13px;
+}
+.page-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+/* Segmented switch (tabs). */
+.segmented {
+  display: inline-flex;
+  border: 1px solid var(--field-border);
+  border-radius: 5px;
+  overflow: hidden;
+  background: var(--field-bg);
+  margin-bottom: 10px;
+  align-self: flex-start;
+}
+.page-head .segmented {
+  margin-bottom: 0;
+}
+.segmented-item {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  padding: 6px 14px;
+  cursor: pointer;
+}
+.segmented-item + .segmented-item {
+  border-left: 1px solid var(--field-border);
+}
+.segmented-item:hover {
+  background: var(--field-bg-hover);
+}
+.segmented-item.active {
+  background: var(--navy);
+  color: #fff;
+}
+.segmented-badge {
+  margin-left: 6px;
+  font-size: 12px;
+  opacity: 0.7;
+}
+
+/* Empty state: a sentence and the next-step links. */
+.empty-state {
+  color: #4f5a6b;
+  max-width: 760px;
+}
+.next-steps {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+/* Parked screens. */
+.parked-screen:focus {
+  outline: none;
+}
+.pill-parked {
+  background: #e6e3d2;
+  color: #5a5130;
+}
+.parked-card {
+  max-width: 820px;
+  background: #fff;
+  border: 1px dashed var(--field-border);
+  border-radius: 8px;
+  padding: 16px 20px;
+  color: #4f5a6b;
+  line-height: 1.55;
+}
+.parked-card p {
+  margin: 0 0 12px;
+}
+.parked-preview {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+/* Corporate actions: numbered steps in the detail, facts collapsed. */
+.ca-step {
+  margin: 14px 0 6px;
+  padding-top: 10px;
+  border-top: 1px solid #eeece0;
+  font-size: 12px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  color: #5a6475;
+}
+.ca-detail-inner {
+  counter-reset: ca-step 1;
+}
+.ca-step::before {
+  counter-increment: ca-step;
+  content: counter(ca-step) " · ";
+}
+.ca-facts summary {
+  cursor: pointer;
+  color: #5a6475;
+  font-size: 13px;
+}
+.btn-kbd {
+  font: inherit;
+  font-size: 11px;
+  opacity: 0.75;
+  margin-left: 4px;
+}
+
+/* "More ▾" menu for rarely used / risky actions. */
+.more-menu {
+  position: relative;
+}
+.more-menu > summary {
+  list-style: none;
+  cursor: pointer;
+  border: 1px solid var(--field-border);
+  background: var(--field-bg);
+  border-radius: 4px;
+  padding: 6px 12px;
+}
+.more-menu > summary::-webkit-details-marker {
+  display: none;
+}
+.more-menu-list {
+  position: absolute;
+  bottom: calc(100% + 4px);
+  left: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  min-width: 220px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12);
+  padding: 4px;
+}
+.more-menu-list button {
+  text-align: left;
+  border: none;
+  background: transparent;
+}
+.more-menu-list button:hover:not(:disabled) {
+  background: var(--field-bg-hover);
+}

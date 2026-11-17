@@ -234,7 +234,7 @@ export function IpoTab({ onBooked }: { onBooked: (msg: string) => void }) {
         one stock item: the one Tally already has for the share (by ticker, else name) is pre-selected — e.g. a
         pre-IPO off-market holding — else “create new” (created in Tally with its NSE / BSE tickers); either can
         be changed. Each allotment books Shares / ETF Dr into a “date IPO” batch against the ledger
-        it was paid from — pushed from Push Trades to Tally.
+        it was paid from — pushed from Trades › Push to Tally.
       </p>
       {error && <p class="error">{error}</p>}
 

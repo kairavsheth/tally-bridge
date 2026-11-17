@@ -72,7 +72,13 @@ interface Recon {
   messages: string[];
 }
 
-export function ImportView() {
+/** `onSaved` receives the saved statement's file hash (the app then opens
+ *  Daybook filtered to it, as Import trades does for Classify trades);
+ *  `embedded` hides the title (the Bank › Import statement page shows it). */
+export function ImportView({
+  onSaved,
+  embedded,
+}: { onSaved?: (fileHash: string) => void; embedded?: boolean } = {}) {
   const dialogs = useDialogs();
   const [companies, setCompanies] = useState<TallyCompany[]>([]);
   const [company, setCompany] = useState("");
@@ -506,6 +512,7 @@ export function ImportView() {
         rows,
       });
       setSaved(result);
+      onSaved?.(preview.fileHash);
     } catch (err) {
       setError(String(err));
     } finally {
@@ -558,7 +565,7 @@ export function ImportView() {
 
   return (
     <section class="import-screen">
-      <h2 class="screen-title">Import Bank Statement</h2>
+      {!embedded && <h2 class="screen-title">Import Bank Statement</h2>}
 
       {/* Inputs row — company, ledger, file side by side (wraps when narrow). */}
       <div class="import-inputs">

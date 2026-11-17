@@ -68,7 +68,7 @@ function isAccountLedger(l: TallyLedger): boolean {
   return l.isBank || l.linkGroup === "addonCard";
 }
 
-export function DevicesView() {
+export function DevicesView({ embedded = false }: { embedded?: boolean } = {}) {
   const companyName = useCompanyNames();
   const { prompt, confirm } = useDialogs();
   const [status, setStatus] = useState<MobileSyncStatus | null>(null);
@@ -136,7 +136,7 @@ export function DevicesView() {
 
   return (
     <section>
-      <h2>Devices</h2>
+      {!embedded && <h2>Devices</h2>}
 
       <SyncStrip status={status} />
 

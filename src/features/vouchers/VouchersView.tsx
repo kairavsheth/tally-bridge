@@ -34,7 +34,7 @@ function readiness(a: PushAccountStatus) {
   }
   if (a.toReview > 0) {
     return (
-      <span class="push-badge blocked" title="Complete but not yet reviewed on Classify Bank (Alt+B)">
+      <span class="push-badge blocked" title="Complete but not yet reviewed on Daybook (Alt+D)">
         {a.toReview} to review
       </span>
     );
@@ -157,7 +157,7 @@ export function VouchersView() {
               <span class="push-card-n">{summary.totalBlocked}</span>
               <span class="push-card-l">
                 blocking (unclassified / unresolved
-                {summary.totalToReview > 0 && ` / ${summary.totalToReview} to review on Classify Bank`})
+                {summary.totalToReview > 0 && ` / ${summary.totalToReview} to review on Daybook`})
               </span>
             </div>
             <div class="push-card">
@@ -268,7 +268,7 @@ export function VouchersView() {
                             : c.incomplete + c.potential > 0
                               ? "Classify this company's blocking entries first"
                               : c.toReview > 0
-                                ? `Review ${c.toReview} entr(y/ies) on Classify Bank (Alt+B) first`
+                                ? `Review ${c.toReview} entr(y/ies) on Daybook (Alt+D) first`
                                 : "Nothing to push"
                         }
                         onClick={() => doPush(c.company)}
@@ -292,7 +292,7 @@ export function VouchersView() {
             {cutoff && !summary.readyToPush && summary.totalBlocked > 0 && (
               <span class="push-hint">
                 {summary.totalBlocked} entr(y/ies) must be classified
-                {summary.totalToReview > 0 && ` (${summary.totalToReview} reviewed on Classify Bank)`} before pushing
+                {summary.totalToReview > 0 && ` (${summary.totalToReview} reviewed on Daybook)`} before pushing
                 {summary.companies.length > 1 ? " everything — ready companies can push on their own above." : "."}
               </span>
             )}

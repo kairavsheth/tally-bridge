@@ -56,7 +56,8 @@ function missingRequired(m: ExpenseColumnMapping | null): string[] {
   return out;
 }
 
-export function ExpenseImportView() {
+/** `embedded` hides the title (the Bank › Import statement page shows it). */
+export function ExpenseImportView({ embedded }: { embedded?: boolean } = {}) {
   const [companies, setCompanies] = useState<TallyCompany[]>([]);
   const [company, setCompany] = useState("");
   const [companyNote, setCompanyNote] = useState<string | null>(null);
@@ -273,7 +274,7 @@ export function ExpenseImportView() {
 
   return (
     <section class="import-screen">
-      <h2 class="screen-title">Import Expense Report</h2>
+      {!embedded && <h2 class="screen-title">Import Expense Report</h2>}
 
       <div class="import-inputs">
         <div class="field">
@@ -539,12 +540,12 @@ export function ExpenseImportView() {
           <div class="import-footer">
             <span class="hints">
               Matched rows are linked to their statement entries and enriched (category, tags, comment) — ledgers and narration are
-              decided on Classify Bank. Unmatched rows (e.g. cash expenses) are shown but not stored.
+              decided on Daybook. Unmatched rows (e.g. cash expenses) are shown but not stored.
             </span>
             <span class="footer-spacer" />
             {saved ? (
               <span class="success inline">
-                Linked and enriched {saved.enriched} entr{saved.enriched === 1 ? "y" : "ies"} — classify them on Classify Bank (Alt+B).
+                Linked and enriched {saved.enriched} entr{saved.enriched === 1 ? "y" : "ies"} — classify them on Daybook (Alt+D).
               </span>
             ) : (
               <button

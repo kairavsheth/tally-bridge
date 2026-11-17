@@ -33,7 +33,6 @@ export function TradeDefaultsSection() {
 
   return (
     <>
-      <h3>Trade defaults</h3>
       <DefaultLedgers onChanged={report} onError={fail} />
       <DeductibleDefaults onChanged={report} onError={fail} />
       {note && <p class="cache-note">{note}</p>}
@@ -111,7 +110,7 @@ function DefaultLedgers({
     <>
       <h4>Default ledgers</h4>
       <p class="placeholder small">
-        Set once per company — every unpushed trade group uses these without review, and Classify Trades lists
+        Set once per company — every unpushed trade group uses these without review, and Classify trades lists
         the ones a group used. A group whose slot you already reviewed keeps your choice.
       </p>
       <div class="import-inputs">

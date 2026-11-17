@@ -1201,7 +1201,7 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
 
   return (
     <section class="import-screen classify-trades" ref={rootRef} tabIndex={-1} onKeyDown={onKeyDown}>
-      <h2 class="screen-title">Classify Trades</h2>
+      <h2 class="screen-title">Classify trades</h2>
       <TradeQueryBar
         items={items}
         onItemsChange={setItems}

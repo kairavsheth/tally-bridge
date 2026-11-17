@@ -10,7 +10,7 @@ import type {
   TradeImportProgress,
 } from "../../lib/types";
 import { formatRate, formatRupees } from "./format";
-import { CaFetchButton } from "../corporateActions/CaFetchButton";
+import { PageHeader } from "../../components/PageHeader";
 
 const EXTENSIONS = ["pdf", "xml", "xlsx", "xls", "csv", "md"];
 
@@ -47,9 +47,11 @@ function effectiveDuplicate(f: TradeImportFile, removedNames: Set<string>): Trad
 export function TradeImportView({
   onImported,
   onOpenCorporateActions,
+  onOpenManualEntry,
 }: {
   onImported: (importIds: number[]) => void;
   onOpenCorporateActions?: () => void;
+  onOpenManualEntry?: () => void;
 }) {
   const dialogs = useDialogs();
   const [preview, setPreview] = useState<TradeImportPreview | null>(null);
@@ -185,7 +187,10 @@ export function TradeImportView({
 
   return (
     <section class="import-screen">
-      <h2 class="screen-title">Import Trades</h2>
+      <PageHeader
+        title="Import trades"
+        subtitle="Broker contract notes (pdf, xml, xlsx, xls, csv, md); each is reconciled before it is saved."
+      />
 
       <div class="import-inputs">
         <div class="field">
@@ -197,17 +202,24 @@ export function TradeImportView({
       </div>
 
       {!preview && !error && (
-        <p class="placeholder">
-          Only broker contract notes are imported. Every note is reconciled (trades vs the pay-in/pay-out
-          obligation, charges vs the net amount); one that doesn't reconcile is corrected with Claude Code
-          and checked again. Corporate actions are fetched from the market-data API below (not imported from
-          files); IPO allotments and off-market transfers are not imported.
-        </p>
-      )}
-      {!preview && (
-        <div class="ca-import-box">
-          <h3>Corporate actions</h3>
-          <CaFetchButton onOpen={onOpenCorporateActions} />
+        <div class="empty-state">
+          <p>
+            Only broker contract notes are imported. Every note is reconciled (trades vs the pay-in/pay-out
+            obligation, charges vs the net amount); one that doesn't reconcile is corrected with Claude Code
+            and checked again. After import, Classify trades opens on just these files.
+          </p>
+          <p class="next-steps">
+            {onOpenCorporateActions && (
+              <button type="button" class="link-btn" onClick={onOpenCorporateActions}>
+                Corporate actions (bonus, split, buyback…) — fetched, not imported →
+              </button>
+            )}
+            {onOpenManualEntry && (
+              <button type="button" class="link-btn" onClick={onOpenManualEntry}>
+                IPO allotments, off-market trades &amp; gifts — Manual entry →
+              </button>
+            )}
+          </p>
         </div>
       )}
       {error && <p class="error">{error}</p>}

@@ -216,7 +216,7 @@ export function OffMarketTab({ onBooked }: { onBooked: (msg: string) => void }) 
           : `${lotQty} ${itemLabel(stockItemGuid)} received from ${counterparty.trim()} at the donor's cost ₹${formatRupees(lotCost)}`;
     const ok = await dialogs.confirm({
       title: `Book this ${KIND_LABEL[mode === "trade" ? "offMarket" : mode].toLowerCase()}`,
-      message: `${companyName(company)}: ${what}. It is pushed from Push Trades to Tally.`,
+      message: `${companyName(company)}: ${what}. It is pushed from Trades › Push to Tally.`,
       confirmLabel: "Book",
     });
     if (!ok) return;
@@ -305,7 +305,7 @@ export function OffMarketTab({ onBooked }: { onBooked: (msg: string) => void }) 
         gains on a sale. A <strong>gift given</strong> takes the shares out FIFO at their cost against the gift ledger
         you choose; a <strong>gift received</strong> takes in the donor's lots at the donor's cost, each in a
         “donor batch · date Gift” batch so the donor's acquisition date (and holding period) carries over. Pushed from
-        Push Trades to Tally.
+        Trades › Push to Tally.
       </p>
       {error && <p class="error">{error}</p>}
 

@@ -176,9 +176,11 @@ interface TypeChange {
   chips: Record<string, boolean>;
 }
 
-export function ClassifyBankView() {
+/** `initialItems` overrides the opening query (Import statement opens this
+ *  filtered to the just-saved statement). */
+export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] } = {}) {
   const dialogs = useDialogs();
-  const [items, setItems] = useState<QueryItem[]>(DEFAULT_ITEMS);
+  const [items, setItems] = useState<QueryItem[]>(initialItems ?? DEFAULT_ITEMS);
   const [rows, setRows] = useState<LedgerEntryRow[]>([]);
   const [reviewMap, setReviewMap] = useState<Record<number, BankReviewItem>>({});
   const [total, setTotal] = useState(0);
@@ -1065,7 +1067,7 @@ export function ClassifyBankView() {
 
   return (
     <section class="import-screen classify-trades classify-bank" ref={rootRef} tabIndex={-1} onKeyDown={onKeyDown}>
-      <h2 class="screen-title">Classify Bank</h2>
+      <h2 class="screen-title">Daybook</h2>
       <QueryBar
         items={items}
         onItemsChange={setItems}
