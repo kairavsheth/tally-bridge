@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { companyChoices, setBridgeCompanies } from "../../lib/ipc";
 import type { CompanyChoices } from "../../lib/types";
 import { CompanyPicker, toggleIn } from "./CompanyPicker";
+import { TallyConnectionSection } from "./TallyConnectionSection";
 
 /** First-run step: pick which of the companies open in Tally belong to Tally Bridge. */
 export function CompanySetupView(props: { onDone: () => void; onLock?: () => void }) {
@@ -82,6 +83,14 @@ export function CompanySetupView(props: { onDone: () => void; onLock?: () => voi
         {!loading && open.length > 0 && (
           <p class="small">Missing one? Open it in Tally, then refresh the list.</p>
         )}
+        <details class="setup-connection" open={!loading && !!choices?.warning}>
+          <summary>Tally connection (address and port)</summary>
+          <p class="small">
+            Change these if Tally runs on another computer or a different port. Saving re-reads the
+            companies from the new address.
+          </p>
+          <TallyConnectionSection heading={false} onSaved={load} />
+        </details>
         <div class="btn-row">
           <button type="button" ref={retryRef} disabled={loading || saving} onClick={load}>
             {choices?.warning ? "↻ Retry" : "↻ Refresh list"}

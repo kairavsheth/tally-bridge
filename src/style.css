@@ -4123,3 +4123,12 @@ button.primary.danger-bg {
 .more-menu-list button:hover:not(:disabled) {
   background: var(--field-bg-hover);
 }
+
+/* Tally connection editor on the first-run company step. */
+.setup-connection {
+  margin: 8px 0 12px;
+}
+.setup-connection summary {
+  cursor: pointer;
+  font-size: 0.9em;
+}

@@ -4,6 +4,7 @@ import { DevicesView } from "../mobile/DevicesView";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { CaSettingsSection } from "../corporateActions/CaSettingsSection";
 import { GroupRolesSection } from "./GroupRolesSection";
+import { TallyConnectionSection } from "./TallyConnectionSection";
 import { TradeDefaultsSection } from "../trades/TradeDefaultsSection";
 import { Combobox, type ComboOption } from "../../components/Combobox";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -20,8 +21,6 @@ import {
   setBridgeCompanies,
   fetchLedgers,
   getSetting,
-  getTallyConnection,
-  setTallyConnection,
   listIntercompanyLinks,
   removeEnrolledKey,
   saveIntercompanyLink,
@@ -326,86 +325,6 @@ function CompaniesSection() {
           </div>
         </div>
       )}
-      {error && <p class="error">{error}</p>}
-    </>
-  );
-}
-
-/** The Tally XML API endpoint (host + port). Tally Prime / ERP 9 listens on
- *  localhost:9000 by default; point this elsewhere when Tally runs on another
- *  machine or a custom port. Applied to the live client on save. */
-function TallyConnectionSection() {
-  const [host, setHost] = useState("");
-  const [port, setPort] = useState("");
-  const [loaded, setLoaded] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    getTallyConnection()
-      .then((c) => {
-        setHost(c.host);
-        setPort(c.port);
-      })
-      .catch((e) => setError(String(e)))
-      .finally(() => setLoaded(true));
-  }, []);
-
-  const save = async () => {
-    setBusy(true);
-    setError(null);
-    setNote(null);
-    try {
-      await setTallyConnection(host.trim(), port.trim());
-      setNote("Saved.");
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <>
-      <p class="placeholder small">
-        The local Tally XML API endpoint. Tally Prime / ERP 9 listens on{" "}
-        <code>localhost:9000</code> by default — change the host/port only if Tally runs on
-        another machine or a custom port (enable "Act as Server" in Tally's F1 → Settings →
-        Connectivity). Leave a field blank to use its default.
-      </p>
-      <div class="import-inputs">
-        <div class="field">
-          <label for="tally-host">Host</label>
-          <input
-            id="tally-host"
-            class="text-input mono"
-            type="text"
-            placeholder="localhost"
-            value={host}
-            disabled={!loaded}
-            onInput={(e) => setHost((e.target as HTMLInputElement).value)}
-          />
-        </div>
-        <div class="field">
-          <label for="tally-port">Port</label>
-          <input
-            id="tally-port"
-            class="text-input mono"
-            type="text"
-            placeholder="9000"
-            value={port}
-            disabled={!loaded}
-            onInput={(e) => setPort((e.target as HTMLInputElement).value)}
-          />
-        </div>
-      </div>
-      <div class="btn-row">
-        <button class="primary" disabled={busy || !loaded} onClick={save}>
-          {busy ? "Saving…" : "Save"}
-        </button>
-      </div>
-      {note && <p class="cache-note">{note}</p>}
       {error && <p class="error">{error}</p>}
     </>
   );
@@ -1157,7 +1076,7 @@ let lastSection: SettingsSectionId = "tally";
 
 function renderSection(id: SettingsSectionId) {
   switch (id) {
-    case "tally": return <TallyConnectionSection />;
+    case "tally": return <TallyConnectionSection heading={false} />;
     case "companies": return <CompaniesSection />;
     case "security": return <SecuritySection />;
     case "groups": return <GroupRolesSection />;

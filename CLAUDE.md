@@ -1241,7 +1241,10 @@ wire contract in `docs/mobile-protocol/PROTOCOL.md`. Pieces: `sync/` (daemon),
 Tally Bridge does **not** take every company open in Tally (extra companies are
 often open). After the first unlock with no companies, `App` shows
 `CompanySetupView`: `company_choices` reads the companies open in Tally
-(launching it if needed) and the user ticks which belong to Bridge →
+(launching it if needed) and the user ticks which belong to Bridge (the
+Tally address / port can be changed right there — the shared
+`TallyConnectionSection`, also Settings → Tally connection — and saving
+re-reads the list) →
 `set_bridge_companies` (replaces the whole set; at least one). From then on
 only those are fetched / offered anywhere (`fetch_companies` returns just them —
 empty means "not set up"; corporate actions, intercompany scans, group roles,
