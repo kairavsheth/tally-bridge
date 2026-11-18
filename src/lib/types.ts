@@ -1146,6 +1146,12 @@ export interface ScoredCandidate {
   /** Name-match component, 0..1 (+ exact bonus). */
   nameMatch: number;
   neighbours: number;
+  /** Facet votes: a single strong input's own past mappings (category,
+   *  payee, merchant, on-behalf-of company …); may be negative. */
+  facet?: number;
+  /** The strongest supporting facet, e.g. "category “Food” → this in 3 of 3
+   *  past decisions". */
+  facetBasis?: string;
 }
 
 export type SlotState = "auto" | "suggested" | "conflict" | "reviewed" | "routine";

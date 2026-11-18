@@ -264,6 +264,59 @@ An infeasible type never gets a vote or a chip.
 payee, FY tokens. **No required phrases** (bank text rarely carries a
 ledger's exact words).
 
+#### Phone (Kharcha) inputs
+
+Every field a paired phone syncs is an input (`MobileContext`, built from
+`metadata.mobile` + the linked `mobile_txns` row). Weights per field:
+
+| Namespace | counterLedger / crossPostHead | cashLedger | type | crossPostCompany | pairs | narration |
+|---|---|---|---|---|---|---|
+| `given` given name (text) | = `cp` | — | — | — | — | = `cp` |
+| `obo` on behalf of (exact GUID, or `self`) | — | — | 0.6 (self 0.42) | 0.9 | 0.5 | — |
+| `mk` merchant key (exact) | 0.8 | 0.2 | 0.5 | 0.5 | 0.2 | 0.6 |
+| `smscp` SMS counterparty (text) | 0.7 × `cp` | 0.2 | 0.3 | 0.3 | 0.2 | 0.7 × `cp` |
+| `smsch` SMS channel | 0.5 × `chan` | ← | ← | ← | ← | ← |
+| `mkind` user's kind | 0.5 | 0.3 | 0.8 | 0.2 | 0.3 | 0.3 |
+| `rt` / `sr` receipt type / settlement reason | 0.8 / 0.6 | — | 0.4 / 0.3 | 0.2 / 0.15 | — | 0.5 / 0.375 |
+| `tod` / `wkend` time of day / weekend (IST) | 0.1 | — | — | — | — | — |
+
+Category, tags and notes arrive as `metadata.expense` (`cat` / `tag` /
+`cmt` above). Not used: the SMS reference (a UTR — pure noise), amount /
+direction / date (the statement's own), the SMS sender (identifies the
+bank, i.e. the account we already know). Location is not on the wire.
+
+#### Facets — a strong input's own past mappings
+
+The kNN hears an input only through the whole context's cosine: a
+"Staff food" spend from a different card, channel and amount band than its
+past examples falls below the 0.35 similarity floor, and the category's
+history is lost. A **facet** (`learn::Facet`) re-scores the past decisions
+through one input alone:
+
+- sub-vectors of the query and each example restricted to the facet's
+  feature keys, re-normalised; examples with cosine ≥ 0.7 count;
+- `scope` keys (the direction on ledger rows) must agree exactly;
+- each counts `reward × sim²` for its label; the facet's score for a label
+  is `weight × vote / (positive mass + 1)`, clamped to ±weight. One
+  consistent decision ⇒ ½·weight, three ⇒ ¾·weight; a 50/50 split ⇒ each
+  ≈ weight/2·(n/(n+1)) and the leader rule abstains; a rejection ⇒ negative
+  and auto-assign is blocked.
+
+| Field | Facets (weight) |
+|---|---|
+| counterLedger / crossPostHead | category 1.2, merchant 1.0, payee 0.9, UPI handle 0.8, counterparty 0.6, tags 0.4 — all scoped to direction |
+| type | on behalf of 1.2, phone kind 0.8, merchant 0.6 |
+| crossPostCompany | on behalf of 1.5, card holder 0.6, tags 0.5, merchant 0.4, category 0.4 |
+| transferPair / crossPostPair | on behalf of 0.8, card holder 0.5 |
+| narration | payee 0.6, merchant 0.6, category 0.5 |
+
+A positive facet counts as history support for auto-assign (the usual score
+≥ 0.6, margin 0.25, share 0.6 still apply); the type row keeps its 1.5
+threshold. Direct proposals sit above the learner: on behalf of another
+linked company ⇒ "Change to Cross-posting → X"; on behalf of the entry's own
+company ⇒ a history cross-posting proposal is withdrawn to a chip; kind
+`cashWithdrawal` ⇒ "Change to Cash contra".
+
 ### 5.3 Order within an entry
 
 `type` → `crossPostCompany` → pairs / `cashLedger` / `opposite` →

@@ -1875,29 +1875,49 @@ import assign nothing — the expense import will become pure matching).
   reviewed and taught); an entry an action doesn't fit is skipped with the
   reason (`BankBulkResult.skipped`).
 - **Phone inputs** (mobile sync; `metadata.mobile` beside `metadata.expense`
-  with `source: "mobile"`): `db::daybook::context` reads `givenName` and
-  `onBehalfOf` (a company GUID). The given name is a text feature at the
-  counterparty's weight for `counterLedger` / `crossPostHead` / `narration`
-  (and a name keyword) and the **`@Payee`** template field; `onBehalfOf`
-  (when another company than the entry's own) is an exact feature for `type`
-  and `crossPostCompany`. It also raises a **direct proposal**
-  (`classify::direct_cross_post`): on a normal entry whose company is linked
-  to that company, the `type` row is a `conflict` "Change to Cross-posting →
-  Company B" at once (and `crossPostCompany` pre-picks it) — never applied
-  except through `convert_bank_entry` on accept. After every enrichment write
-  or removal `db::mobile_match::reclassify_after_enrichment` runs
-  `db::bank_classify::classify_entries(conn, ids, rerun = true)` (the
+  with `source: "mobile"`): **every Kharcha field is a classifier input**
+  (`db::daybook::context` → `Context.given_name` / `on_behalf_of` +
+  `Context.mobile: MobileContext`, the rest read from the linked
+  `mobile_txns` row by `metadata.mobile.uuid`): category / tags / notes (as
+  `metadata.expense`), given name, on behalf of, the SMS **merchant key**
+  (`mk=`), SMS counterparty (`smscp~`) and channel (`smsch=`), the user's
+  **kind** (`mkind=`: expense / income / ownTransfer / cashWithdrawal /
+  notMine), **receipt type** + **settlement reason** (`rt=` / `sr=`, money
+  received), and time of day / weekend (`tod=` / `wkend=`, IST). Weights per
+  field are in `classify::query`; the SMS reference (a UTR) is noise and the
+  amount / direction / date duplicate the statement's. On top of the
+  full-context kNN, **facets** (`learn::Facet`, `classify::facets`) give a
+  strong single input its own vote from its past mappings — the smoothed
+  share `weight × vote / (mass + 1)` of decisions that input alone matches
+  (≥ 0.7 cosine on its sub-vector; `scope` keys like the direction must
+  agree): ledger rows weigh the **category** 1.2, merchant 1.0, payee 0.9,
+  UPI handle 0.8, counterparty 0.6, tags 0.4 (all scoped to the direction);
+  the type row **on behalf of** 1.2 and the phone kind 0.8; the cross-posted
+  company **on behalf of** 1.5 (+ holder, tags …); the linked pair on behalf
+  of 0.8. A facet counts as history support for auto-assign and its reason
+  ("category “Food” → this in 3 of 3 past decisions", `Scored.facet_basis`)
+  shows on the slot. `onBehalfOf` (another company) also raises a **direct
+  proposal** (`classify::direct_cross_post`): on a normal entry whose company
+  is linked to that company, the `type` row is a `conflict` "Change to
+  Cross-posting → Company B" at once (and `crossPostCompany` pre-picks it);
+  `onBehalfOf` = the entry's **own** company is a deliberate "not a
+  cross-posting" (`obo=self` feature, and a history-based cross-posting
+  proposal is withdrawn to a chip); kind **cashWithdrawal** proposes **Cash
+  contra** directly (`classify::direct_cash_contra`). Proposals are never
+  applied except through `convert_bank_entry` on accept. The given name is
+  also a name keyword (as are the merchant key and SMS counterparty) and the
+  **`@Payee`** template field; `@Merchant` (SMS counterparty) and
+  `@Received` ("Settlement (refund)") are template fields too. After every
+  enrichment write or removal `db::mobile_match::reclassify_after_enrichment`
+  runs `db::bank_classify::classify_entries(conn, ids, rerun = true)` (the
   reusable, Tally-free body of `classify_bank_entries`; errors are logged and
   undone, never fail matching) — reviewed slots are untouched, values land as
   `auto`. The phone teaches the learner nothing (no `db::learn::record` in the
-  mobile path); only review on Classify Bank does. Money received also carries
-  the phone's `receiptType` (`income` / `settlement`) and `settlementReason`
-  (`refund` / `split` / …, free text) in `metadata.mobile` (null when absent),
-  shown as "Received as: Settlement (refund)" in the source column's phone
-  block; nothing else reads them yet. UI: 📱 badge + given name on
+  mobile path); only review on Classify Bank does. Location is not on the
+  wire yet (protocol v1), so it is not an input. UI: 📱 badge + given name on
   list rows / entry header, the SMS (`mobile_txns.sms`, via
-  `EntryDetail.mobile`) in the source column, and a `mobile` smart term
-  (`expense.source:mobile`).
+  `EntryDetail.mobile`) in the source column (incl. "Received as: Settlement
+  (refund)"), and a `mobile` smart term (`expense.source:mobile`).
 - **Void whole statement…** (action bar, reason + red confirm →
   `void_statement`), the original statement / expense rows of the entry
   **and of its linked entry**, and its override / deletion / statement
