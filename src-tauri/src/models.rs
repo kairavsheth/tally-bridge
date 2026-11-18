@@ -407,6 +407,33 @@ pub struct ParsedStatement {
     pub warnings: Vec<String>,
 }
 
+/// One passbook line typed on Bank › Passbook entry (paise; exactly one of
+/// `withdrawal` / `deposit`). `balance` is the printed balance in the app's
+/// sign convention: positive in credit, negative when overdrawn.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PassbookRow {
+    pub date: NaiveDate,
+    pub particulars: String,
+    #[serde(default)]
+    pub reference: Option<String>,
+    #[serde(default)]
+    pub withdrawal: Option<i64>,
+    #[serde(default)]
+    pub deposit: Option<i64>,
+    #[serde(default)]
+    pub balance: Option<i64>,
+}
+
+/// The balance a passbook entry should open at (`passbook_opening`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PassbookOpening {
+    /// Statement sign (positive = credit balance); `None` when unknown.
+    pub expected_opening: Option<i64>,
+    pub warning: Option<String>,
+}
+
 // --- Import preview (enriched) ---------------------------------------------
 
 /// Outcome of confirming the statement's account against the chosen ledger.

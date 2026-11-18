@@ -134,15 +134,40 @@ pub async fn import_statement(
     }
     let bytes = std::fs::read(&path)?;
     let text = csv_import::read_text(std::path::Path::new(&path), &bytes)?;
-    let mut parsed = csv_import::parse(&text)?;
+    let parsed = csv_import::parse(&text)?;
     let file_hash = hex_sha256(&bytes);
     let file_name = std::path::Path::new(&path)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.clone());
+    preview_parsed(&state, parsed, file_hash, file_name, company, bank_ledger_guid, PreviewSource::File).await
+}
+
+/// Where a preview's rows came from. A statement **file** prints an OD
+/// account's balances negated and names its account itself; a **passbook**
+/// typed by hand (Bank › Passbook entry) is already in the app's sign
+/// convention and is entered against the account the user picked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreviewSource {
+    File,
+    Passbook,
+}
+
+/// The reconciled preview of parsed (or typed) statement rows — shared by
+/// statement import and passbook entry, so both get exactly the same account,
+/// duplicate, transfer and balance checks.
+pub(crate) async fn preview_parsed(
+    state: &State<'_, AppState>,
+    mut parsed: crate::models::ParsedStatement,
+    file_hash: String,
+    file_name: String,
+    company: String,
+    bank_ledger_guid: String,
+    source: PreviewSource,
+) -> Result<ImportPreview> {
     let first_date = parsed.transactions.iter().map(|t| t.txn_date).min();
     // Live, before taking the DB lock (never held across the network).
-    let anchor = opening_anchor(&state, &company, &bank_ledger_guid, first_date).await;
+    let anchor = opening_anchor(state, &company, &bank_ledger_guid, first_date).await;
     if let Some(w) = &anchor.warning {
         parsed.warnings.push(w.clone());
     }
@@ -162,7 +187,7 @@ pub async fn import_statement(
     // closing so they are in the same convention as the transactions
     // (deposits/payments +, withdrawals/purchases −). Negating only the
     // opening left the closing comparing against a sign-flipped computed value.
-    if ledger.is_od {
+    if ledger.is_od && source == PreviewSource::File {
         let mut adjusted = false;
         if let Some(o) = parsed.balances.opening {
             parsed.balances.opening = Some(-o);
@@ -180,10 +205,19 @@ pub async fn import_statement(
         }
     }
 
-    let entity_match: EntityMatch = ingest::entity::match_account(
-        parsed.entity.as_deref(),
-        ledger.bank_account_no.as_deref(),
-    );
+    let entity_match: EntityMatch = match source {
+        PreviewSource::File => ingest::entity::match_account(
+            parsed.entity.as_deref(),
+            ledger.bank_account_no.as_deref(),
+        ),
+        // Typed against the account the user picked — nothing to confirm.
+        PreviewSource::Passbook => EntityMatch {
+            extracted: None,
+            ledger_account: ledger.bank_account_no.clone(),
+            status: "matched".into(),
+            message: "Entered by hand from this account's passbook".into(),
+        },
+    };
 
     let keys = ingest::dedupe::compute(&bank_ledger_guid, &parsed.transactions);
     let existing = db::store::active_dedupe_keys(conn, &bank_ledger_guid)?;
@@ -502,8 +536,10 @@ pub async fn confirm_import(
     }
 
     let result = db::store::save_import(conn, &args, &flagged)?;
-    // The learner must never fail an import that is already saved.
-    if let Err(e) = learn_account(conn, &args) {
+    // The learner must never fail an import that is already saved. A typed
+    // passbook says nothing about which account a *file* belongs to.
+    let typed = args.file_hash.starts_with(crate::ingest::passbook::HASH_PREFIX);
+    if let Err(e) = if typed { Ok(()) } else { learn_account(conn, &args) } {
         eprintln!("statement-account learning failed: {e}");
     }
     // Phone transactions waiting for this statement (never fails the import).
@@ -518,13 +554,13 @@ pub async fn confirm_import(
 /// pending entries dated before that day. When Tally can't answer (offline),
 /// falls back to the account's current (cached) balance + every pending entry,
 /// with a warning.
-struct OpeningAnchor {
+pub(crate) struct OpeningAnchor {
     book: Option<i64>,
     before: Option<NaiveDate>,
-    warning: Option<String>,
+    pub(crate) warning: Option<String>,
 }
 
-async fn opening_anchor(
+pub(crate) async fn opening_anchor(
     state: &State<'_, AppState>,
     company: &str,
     bank_ledger_guid: &str,
@@ -549,7 +585,7 @@ impl OpeningAnchor {
     /// `leading_duplicates` = the net of the statement's leading rows that are
     /// already imported (dated on/after the anchor day, so outside the as-of
     /// balance and the pending net, yet before the first new row).
-    fn expected(
+    pub(crate) fn expected(
         &self,
         conn: &rusqlite::Connection,
         bank_ledger_guid: &str,

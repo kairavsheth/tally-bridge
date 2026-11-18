@@ -81,6 +81,7 @@ export function ImportView({
   embedded,
   path,
   onPickMany,
+  preset,
 }: {
   onSaved?: (fileHash: string) => void;
   embedded?: boolean;
@@ -88,6 +89,9 @@ export function ImportView({
   path?: string | null;
   /** Several files picked at once: the page queues them (else the first is used). */
   onPickMany?: (paths: string[]) => void;
+  /** Review an already-built preview instead of a file (Bank › Passbook
+   *  entry): no file / account pickers, the same grid, checks and save. */
+  preset?: { preview: ImportPreview; onBack: () => void };
 } = {}) {
   const dialogs = useDialogs();
   const [companies, setCompanies] = useState<TallyCompany[]>([]);
@@ -196,6 +200,16 @@ export function ImportView({
   useEffect(() => {
     if (path) loadPath(path);
   }, [path]);
+
+  useEffect(() => {
+    if (!preset) return;
+    setPreview(preset.preview);
+    setDecisions(preset.preview.rows.map((r) => ({ skip: r.skip, comment: "", clearTransfer: false })));
+    setSaved(null);
+    setActiveRow(0);
+    // Land on the grid, ready for ↑/↓ / Space.
+    setTimeout(() => document.getElementById("prow-0")?.focus(), 0);
+  }, [preset?.preview]);
 
   const loadPath = async (selected: string) => {
     setFilePath(selected);
@@ -588,6 +602,7 @@ export function ImportView({
       {!embedded && <h2 class="screen-title">Import Bank Statement</h2>}
 
       {/* Inputs row — company, ledger, file side by side (wraps when narrow). */}
+      {!preset && (
       <div class="import-inputs">
         <div class="field">
           <label>Statement file</label>
@@ -636,8 +651,9 @@ export function ImportView({
         </div>
 
       </div>
+      )}
 
-      {guess && filePath && (
+      {!preset && guess && filePath && (
         <AccountSuggestions guess={guess} company={company} ledger={ledgerGuid} onApply={applySuggestion} />
       )}
 
@@ -787,6 +803,11 @@ export function ImportView({
             <Legend />
             <span class="hints">↑/↓ move · Space skip · Enter reason · O view link · Tab leaves grid</span>
             <span class="footer-spacer" />
+            {preset && !saved && (
+              <button type="button" disabled={busy} onClick={preset.onBack}>
+                ← Back to entry
+              </button>
+            )}
             {saved ? (
               <span class="success inline">
                 Saved {saved.saved}, skipped {saved.skipped}

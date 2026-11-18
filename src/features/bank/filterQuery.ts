@@ -364,7 +364,10 @@ function isStatementFileClause(c: Clause): boolean {
 
 export function clauseChipLabel(c: Clause): string {
   const not = c.negate ? "not " : "";
-  if (c.field === "statement" && c.key === "fileHash") return `${not}imported statement ${c.value.slice(0, 8)}…`;
+  if (c.field === "statement" && c.key === "fileHash")
+    return c.value.startsWith("passbook:")
+      ? `${not}passbook entry ${c.value.slice(9, 17)}…`
+      : `${not}imported statement ${c.value.slice(0, 8)}…`;
   // Friendly concepts (direction/period/type/status) read as their label.
   const term = smartTerm(c.field, c.value, c.key);
   if (term) return `${not}${term.label}`;

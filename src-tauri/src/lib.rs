@@ -66,6 +66,8 @@ pub fn run() {
             commands::import::suggest_statement_account,
             commands::import::reevaluate_balance,
             commands::import::confirm_import,
+            commands::passbook::passbook_opening,
+            commands::passbook::preview_passbook,
             commands::expense::import_expense_report,
             commands::expense::confirm_expense_import,
             commands::transactions::get_entry,

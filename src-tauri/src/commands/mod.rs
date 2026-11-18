@@ -12,6 +12,7 @@ pub mod import;
 pub mod intercompany;
 pub mod ipo;
 pub mod offmarket;
+pub mod passbook;
 pub mod mobile;
 pub mod stock_items;
 pub mod tally;

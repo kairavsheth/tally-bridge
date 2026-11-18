@@ -50,6 +50,8 @@ import type {
   ExpenseImportOverrides,
   ExpenseImportPreview,
   ImportPreview,
+  PassbookOpening,
+  PassbookRow,
   ImportSaveResult,
   ConfirmTradeImportArgs,
   TallyMasterList,
@@ -230,6 +232,27 @@ export function confirmImport(args: ConfirmImportArgs): Promise<ImportSaveResult
  * first transaction date; `leadingDuplicateNet` = net of its leading rows that
  * are already imported (paise, statement sign).
  */
+/** Bank › Passbook entry: the balance a passbook starting on `firstDate` should open at. */
+export function passbookOpening(
+  company: string,
+  bankLedgerGuid: string,
+  firstDate: string | null
+): Promise<PassbookOpening> {
+  return invoke("passbook_opening", { company, bankLedgerGuid, firstDate });
+}
+
+/** Bank › Passbook entry: preview typed rows exactly like a statement file
+ *  (save with `confirmImport`). */
+export function previewPassbook(
+  company: string,
+  bankLedgerGuid: string,
+  label: string | null,
+  opening: number | null,
+  rows: PassbookRow[]
+): Promise<ImportPreview> {
+  return invoke("preview_passbook", { company, bankLedgerGuid, label, opening, rows });
+}
+
 export function reevaluateBalance(
   company: string,
   bankLedgerGuid: string,

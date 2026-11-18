@@ -91,7 +91,7 @@ reason prompt.
 status dot — no fixed slogan), a left **Gateway** menu (collapsible to an icon
 rail, `app.gatewayRail` in browser storage) of **Home + four sections** —
 `SECTIONS`: **Home** (Alt+H, the landing screen), **Bank** (Import statement ·
-Statements · Passbook entry *(parked)* · Daybook · Phone transactions · Push to
+Statements · Passbook entry · Daybook · Phone transactions · Push to
 Tally), **Trades** (Import trades · Manual entry · Trade review · Corporate
 actions · Push to Tally), **Audit** *(parked)* and **Settings** — where only
 the open section lists its pages, and a bottom status bar (the page's key
@@ -108,8 +108,22 @@ of them; the **Import Expense screen was removed** 2026-11-18 — expenses arriv
 from the paired Kharcha phones), **Alt+E** Statements (`StatementsView`:
 every imported statement — `list_statements` → `StatementSummary` — with
 per-account coverage + gaps, Open entries → Daybook, and **Void statement…**,
-moved here from the Daybook entry panel), **Alt+K** Passbook entry (parked,
-`docs/manual-passbook-entry.md`), **Alt+D** (alias Alt+B) Daybook
+moved here from the Daybook entry panel), **Alt+K** Passbook entry
+(`PassbookEntryView`, `docs/manual-passbook-entry.md`: for passbook-only
+accounts — company · bank ledger · optional page label · opening prefilled by
+`passbook_opening` (the statement import's opening anchor); a spreadsheet-like
+Date · Particulars · Chq/Ref · Withdrawal · Deposit · Balance grid with a live
+running balance (blank balance shows the computed one as ghost text, a typed
+one that disagrees flags the row), dd/mm with the year inferred from the row
+above; Enter next cell, Ctrl+D copy from above, Ctrl+Ins/Del rows,
+Ctrl+Enter review. **Review** = `preview_passbook` → `ingest::passbook::build`
+turns the rows into a `ParsedStatement` and runs the statement import's own
+preview (`commands::import::preview_parsed`, `PreviewSource::Passbook`: no OD
+sign flip, account "matched"), shown in `ImportView`'s `preset` mode and saved
+by `confirm_import` — so duplicates, transfers, balance overrides and the
+Daybook hand-off are identical. File hash `passbook:<sha256 of the rows>`
+(the account learner skips it); the draft lives in settings
+`passbook.draft.<ledger GUID>` + `passbook.lastLedger`), **Alt+D** (alias Alt+B) Daybook
 (`ClassifyBankView`), **Alt+O** Phone transactions (`PhoneTransactionsView`:
 accounts to bind, then every phone txn by tab — Needs you / Waiting for
 statement / Matched / Dismissed / All, `mobile_txn_list` → `MobileTxnRow` — and

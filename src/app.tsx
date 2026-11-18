@@ -99,7 +99,7 @@ const SECTIONS: Section[] = [
     items: [
       { id: "import", label: "Import statement", access: "s" },
       { id: "statements", label: "Statements", access: "e", hint: "↑/↓ statement · Enter opens its entries in the Daybook" },
-      { id: "passbook", label: "Passbook entry", access: "k", parked: true },
+      { id: "passbook", label: "Passbook entry", access: "k" },
       { id: "bankClassify", label: "Daybook", access: "d", aliases: ["b"], hint: "↑/↓ row · Enter open · A accept · L ledger · N narration · Space select · Esc close — in the entry: Enter ✓ row · Shift+Enter all · 1–9 chip · E edit" },
       { id: "phoneTxns", label: "Phone transactions", access: "o", hint: "↑/↓ transaction · Enter open · 1–5 tab · Esc close" },
       { id: "vouchers", label: "Push to Tally", access: "p" },
@@ -561,7 +561,7 @@ export function App() {
               onOpenDaybook={openDaybook}
             />
           )}
-          {screen === "passbook" && <PassbookEntryView />}
+          {screen === "passbook" && <PassbookEntryView onSaved={openImportedStatement} />}
           {screen === "bankClassify" && (
             <ClassifyBankView key={daybookOpen?.n ?? 0} initialItems={daybookOpen?.items} />
           )}

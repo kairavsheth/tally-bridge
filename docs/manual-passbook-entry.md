@@ -1,7 +1,15 @@
-# Manual passbook entry (Bank › Passbook entry) — parked
+# Manual passbook entry (Bank › Passbook entry)
 
-Status: **parked**. The screen exists as a placeholder (Alt+K); nothing below
-is implemented yet.
+Status: **built** (2026-11-18), as designed below. Code: `src/features/passbook/`
+(`PassbookEntryView.tsx` + pure `passbook.ts`), `src-tauri/src/ingest/passbook.rs`,
+`src-tauri/src/commands/passbook.rs` (`passbook_opening`, `preview_passbook`),
+`commands::import::preview_parsed` (the statement preview, shared). Differences
+from the sketch: the review step is the statement import's own preview grid
+(`ImportView` with a `preset`), so skips, override reasons and the balance
+override work exactly as for a file; balances are typed in the app's sign
+(Cr positive, Dr / OD negative) for regular and OD accounts alike; the
+statement's file hash is `passbook:<sha256>`; the draft also remembers the last
+account (`passbook.lastLedger`).
 
 ## Why
 
@@ -39,7 +47,7 @@ matching, coverage, Push to Tally) works unchanged.
    fund-transfer checks and override-with-reason rules. Then, like statement
    import, it opens the Daybook filtered to what was just entered.
 
-## Design notes for when it's built
+## Design notes
 
 - Reuse `ingest::balance` and `db::store::save_import`; the only new backend
   piece is a command that turns typed rows into a `ParsedStatement` (no file).

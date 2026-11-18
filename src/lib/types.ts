@@ -189,6 +189,22 @@ export interface PreviewRow {
   skip: boolean;
 }
 
+/** One typed passbook line (paise; exactly one of withdrawal / deposit).
+ *  `balance`: positive in credit, negative when overdrawn. */
+export interface PassbookRow {
+  date: string;
+  particulars: string;
+  reference: string | null;
+  withdrawal: number | null;
+  deposit: number | null;
+  balance: number | null;
+}
+
+export interface PassbookOpening {
+  expectedOpening: number | null;
+  warning: string | null;
+}
+
 export interface ImportPreview {
   fileName: string;
   fileHash: string;

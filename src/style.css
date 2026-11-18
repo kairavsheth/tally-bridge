@@ -4990,3 +4990,24 @@ button.push-card.link:disabled {
   cursor: pointer;
   font-size: 0.9em;
 }
+
+/* Bank › Passbook entry: a spreadsheet-like grid of plain inputs. */
+.passbook-grid td { padding: 0; }
+.passbook-grid td.pb-n, .passbook-grid th.pb-n { width: 2.5em; text-align: right; padding: 0 6px; }
+.passbook-grid .pb-cell {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  padding: 4px 6px;
+  font: inherit;
+}
+.passbook-grid .pb-cell.num { text-align: right; font-variant-numeric: tabular-nums; }
+.passbook-grid .pb-cell:focus { border-color: var(--accent, #2b6cb0); background: var(--bg, #fff); outline: none; }
+.passbook-grid .pb-cell::placeholder { opacity: 0.55; font-style: italic; }
+.passbook-grid th:nth-child(2) { width: 8.5em; }
+.passbook-grid th:nth-child(4) { width: 9em; }
+.passbook-grid th:nth-child(5), .passbook-grid th:nth-child(6) { width: 9em; }
+.passbook-grid th:nth-child(7) { width: 11em; }
+.pb-totals { font-variant-numeric: tabular-nums; }
