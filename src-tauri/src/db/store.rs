@@ -35,6 +35,45 @@ pub fn find_statement_by_hash(conn: &Connection, file_hash: &str) -> Result<Opti
 /// (renamed `{hash}~voided~{id}`) so the same file can be re-imported, and it
 /// no longer counts toward coverage. Refused when any of its entries — or a
 /// linked partner — is already pushed to Tally.
+/// Every imported statement (newest period first), skipping the synthetic
+/// cross-posting statements. For Bank › Statements.
+pub fn list_statements(conn: &Connection) -> Result<Vec<crate::models::StatementSummary>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.id, s.file_name, s.file_hash, s.company, s.bank_ledger_guid, l.name,
+                s.from_date, s.to_date, s.imported_at,
+                (SELECT COUNT(*) FROM ledger_entries e WHERE e.statement_id = s.id AND e.deleted = 0),
+                (SELECT COUNT(*) FROM ledger_entries e WHERE e.statement_id = s.id AND e.deleted = 0
+                    AND e.tally_voucher_id IS NOT NULL),
+                (SELECT COUNT(*) FROM ledger_entries e WHERE e.statement_id = s.id AND e.deleted = 1),
+                s.overridden, s.voided, s.voided_comment
+         FROM statements s LEFT JOIN tally_ledgers l ON l.guid = s.bank_ledger_guid
+         WHERE s.file_hash NOT LIKE '__generated__:%'
+         ORDER BY COALESCE(s.to_date, s.imported_at) DESC, s.id DESC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(crate::models::StatementSummary {
+                id: r.get(0)?,
+                file_name: r.get(1)?,
+                file_hash: r.get(2)?,
+                company: r.get(3)?,
+                bank_ledger_guid: r.get(4)?,
+                bank_ledger_name: r.get(5)?,
+                from_date: r.get(6)?,
+                to_date: r.get(7)?,
+                imported_at: r.get(8)?,
+                entries: r.get(9)?,
+                pushed: r.get(10)?,
+                deleted: r.get(11)?,
+                overridden: r.get::<_, i64>(12)? != 0,
+                voided: r.get::<_, i64>(13)? != 0,
+                voided_comment: r.get(14)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 pub fn void_statement(conn: &mut Connection, statement_id: i64, comment: &str) -> Result<usize> {
     let comment = comment.trim();
     if comment.is_empty() {
@@ -1139,6 +1178,8 @@ fn read_raw_entry(r: &rusqlite::Row) -> rusqlite::Result<RawEntry> {
             entry_type,
             transfer_detection: None,
             expense: expense_from_metadata(&metadata),
+            counterparty: statement_narration_from_metadata(&metadata)
+                .and_then(|n| crate::daybook::narration::parse(&n).counterparty),
             statement_narration: statement_narration_from_metadata(&metadata),
             company: r.get(22)?,
             statement_overridden: r.get::<_, i64>(27)? != 0,
@@ -3369,6 +3410,25 @@ pub(crate) mod tests {
     /// A row carrying a transfer decision.
     fn row_t(amount: i64, particulars: &str, dedupe: &str, t: crate::models::ConfirmTransfer) -> ConfirmRow {
         ConfirmRow { transfer: Some(t), ..row(amount, particulars, dedupe) }
+    }
+
+    #[test]
+    fn list_statements_counts_entries_and_reads_counterparty() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        save_import(
+            &mut conn,
+            &args(vec![row(-45_000, "UPI/DR/412345678/SWIGGY/YESB/swiggy@yesbank/Payment", "k1"), row(100, "X", "k2")]),
+            &[],
+        )
+        .unwrap();
+        conn.execute("UPDATE ledger_entries SET tally_voucher_id = 'V1' WHERE dedupe_key = 'k2'", []).unwrap();
+        let list = list_statements(&conn).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].entries, list[0].pushed, list[0].deleted), (2, 1, 0));
+        assert!(!list[0].voided);
+        let id: i64 = conn.query_row("SELECT id FROM ledger_entries WHERE dedupe_key = 'k1'", [], |r| r.get(0)).unwrap();
+        let e = get_entry(&conn, id).unwrap().unwrap();
+        assert!(e.counterparty.as_deref().unwrap_or("").to_lowercase().contains("swiggy"));
     }
 
     #[test]

@@ -110,7 +110,7 @@ function DefaultLedgers({
     <>
       <h4>Default ledgers</h4>
       <p class="placeholder small">
-        Set once per company — every unpushed trade group uses these without review, and Classify trades lists
+        Set once per company — every unpushed trade group uses these without review, and Trade review lists
         the ones a group used. A group whose slot you already reviewed keeps your choice.
       </p>
       <div class="import-inputs">

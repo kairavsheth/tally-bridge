@@ -1,42 +1,71 @@
 import { useEffect, useRef, useState } from "preact/hooks";
+import { DateInput } from "../../components/DateInput";
+import { endOfLastMonthIso, formatDate, rupee, todayIso } from "../../lib/format";
 import { pushSummary, pushVouchers } from "../../lib/ipc";
+import type { QueryItem as BankQueryItem } from "../bank/filterQuery";
 import { requestIntercompanyCheck } from "../../lib/intercompanyMonitor";
 import type { PushAccountStatus, PushSummary, VoucherResult } from "../../lib/types";
 import { useDialogs } from "../../components/dialogs";
 import { companyHue } from "../bank/transactionType";
 import { companyName } from "../../lib/companies";
 
-function formatAmount(paise: number): string {
-  return (Math.abs(paise) / 100).toLocaleString("en-IN", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
+const review = (value: string): BankQueryItem => ({ field: "review", op: "eq", key: null, value, negate: false });
+const clause = (field: string, value: string): BankQueryItem => ({ field, op: "eq", key: null, value, negate: false });
+
+/** The statements' closing vs Tally's book balance as one verdict. Both are
+ *  in the statement's sign convention (the backend negates Tally's), so
+ *  equal means they agree — no Dr/Cr to compare by eye. */
+function BalanceVerdict({ a }: { a: PushAccountStatus }) {
+  if (a.computedClosing == null || a.tallyClosingBalance == null) {
+    return <span class="hints" title="One of the two balances isn't known (no statement, or Tally unreachable)">—</span>;
+  }
+  const diff = a.computedClosing - a.tallyClosingBalance;
+  const title = `Statements: ${rupee(a.computedClosing)} · Tally: ${rupee(a.tallyClosingBalance)} (Tally's balance is today's; the statements' is as of the date above)`;
+  if (Math.abs(diff) < 1) {
+    return (
+      <span class="verdict ok" title={title}>
+        ✓ matches · {rupee(a.computedClosing)}
+      </span>
+    );
+  }
+  return (
+    <span class="verdict bad" title={title}>
+      ✗ differs by {rupee(diff)}
+    </span>
+  );
 }
 
-/** Paise -> a signed rupee string with a Dr/Cr suffix for closing balances. */
-function formatBalance(paise: number | null): string {
-  if (paise == null) return "—";
-  const cls = paise < 0 ? "Dr" : "Cr";
-  return `₹ ${formatAmount(paise)} ${cls}`;
+/** The latest date every account still being worked on is covered to, else
+ *  the end of last month (never in the future). */
+function defaultCutoff(s: PushSummary): string {
+  const ends = s.accounts
+    .filter((a) => a.total - a.alreadyPushed > 0 && a.statementTo)
+    .map((a) => a.statementTo!)
+    .sort();
+  const d = ends[0] ?? endOfLastMonthIso();
+  const today = todayIso();
+  return d > today ? today : d;
 }
 
-function formatDate(iso: string | null): string {
-  if (!iso) return "—";
-  const d = new Date(iso + "T00:00:00");
-  if (isNaN(d.getTime())) return iso;
-  return d.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
-}
-
-/** Readiness badge for one account. */
-function readiness(a: PushAccountStatus) {
+/** Readiness badge for one account; a blocker opens the Daybook on it. */
+function readiness(a: PushAccountStatus, open: (items: BankQueryItem[]) => void) {
+  const scope = [clause("company", a.company), clause("ledger", a.ledgerName)];
   if (a.incomplete > 0 || a.potential > 0) {
-    return <span class="push-badge blocked">{a.incomplete + a.potential} blocking</span>;
+    return (
+      <button
+        class="push-badge blocked link"
+        title="Open these entries in the Daybook"
+        onClick={() => open([...scope, review("toAssign"), review("toReview"), review("potential")])}
+      >
+        {a.incomplete + a.potential} need a ledger or the other side →
+      </button>
+    );
   }
   if (a.toReview > 0) {
     return (
-      <span class="push-badge blocked" title="Complete but not yet reviewed on Daybook (Alt+D)">
-        {a.toReview} to review
-      </span>
+      <button class="push-badge blocked link" title="Open these entries in the Daybook" onClick={() => open([...scope, review("toReview")])}>
+        {a.toReview} to check →
+      </button>
     );
   }
   if (a.toPush > 0) return <span class="push-badge ready">{a.toPush} ready</span>;
@@ -46,7 +75,13 @@ function readiness(a: PushAccountStatus) {
   return <span class="push-badge none">nothing to push</span>;
 }
 
-export function VouchersView() {
+export function VouchersView({
+  onOpenDaybook,
+  onOpenStatements,
+}: {
+  onOpenDaybook: (items: BankQueryItem[]) => void;
+  onOpenStatements: () => void;
+}) {
   const dialogs = useDialogs();
   const dateRef = useRef<HTMLInputElement>(null);
 
@@ -70,10 +105,23 @@ export function VouchersView() {
     }
   };
 
-  // Initial load + focus the date picker (screen-mount focus convention).
+  // Initial load with a default date (the latest date every open account is
+  // covered to), then focus the date (screen-mount focus convention).
   useEffect(() => {
     dateRef.current?.focus();
-    load("");
+    (async () => {
+      setLoading(true);
+      try {
+        const first = await pushSummary(null);
+        const d = defaultCutoff(first);
+        setCutoff(d);
+        setSummary(await pushSummary(d));
+      } catch (e) {
+        setError(String(e));
+      } finally {
+        setLoading(false);
+      }
+    })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -95,11 +143,11 @@ export function VouchersView() {
     const ok = await dialogs.confirm({
       title: "Create vouchers in Tally",
       message:
-        `This will create ${count} voucher(s) in Tally${scope} for every ready ` +
+        `This will create ${count} voucher${count === 1 ? "" : "s"} in Tally${scope} for every ready ` +
         `entry up to ${formatDate(cutoff)}, in date order.\n\n` +
         `This step CANNOT be undone — once created, vouchers live in Tally. ` +
         `Already-pushed entries are skipped automatically.`,
-      confirmLabel: `Create ${count} voucher(s)`,
+      confirmLabel: `Create ${count} voucher${count === 1 ? "" : "s"}`,
       cancelLabel: "Cancel",
       danger: true,
     });
@@ -130,15 +178,10 @@ export function VouchersView() {
         <h2>Push to Tally</h2>
         <label class="push-cutoff">
           Push transactions up to:{" "}
-          <input
-            ref={dateRef}
-            type="date"
-            value={cutoff}
-            onInput={(e) => onCutoffChange((e.target as HTMLInputElement).value)}
-          />
-          {cutoff && (
-            <button class="link-btn" onClick={() => onCutoffChange("")} title="Clear date">
-              clear
+          <DateInput inputRef={dateRef} value={cutoff} onChange={onCutoffChange} max={todayIso()} />
+          {summary && cutoff !== defaultCutoff(summary) && (
+            <button class="link-btn" onClick={() => onCutoffChange(defaultCutoff(summary))} title="The latest date every account is covered to">
+              reset
             </button>
           )}
         </label>
@@ -153,13 +196,19 @@ export function VouchersView() {
               <span class="push-card-n">{summary.totalToPush}</span>
               <span class="push-card-l">ready to push</span>
             </div>
-            <div class={"push-card" + (summary.totalBlocked > 0 ? " warn" : "")}>
+            <button
+              class={"push-card link" + (summary.totalBlocked > 0 ? " warn" : "")}
+              disabled={summary.totalBlocked === 0}
+              title="Open the blocking entries in the Daybook"
+              onClick={() => onOpenDaybook([review("toAssign"), review("toReview"), review("potential")])}
+            >
               <span class="push-card-n">{summary.totalBlocked}</span>
               <span class="push-card-l">
-                blocking (unclassified / unresolved
-                {summary.totalToReview > 0 && ` / ${summary.totalToReview} to review on Daybook`})
+                holding the push back
+                {summary.totalToReview > 0 && ` (${summary.totalToReview} to check)`}
+                {summary.totalBlocked > 0 && " →"}
               </span>
-            </div>
+            </button>
             <div class="push-card">
               <span class="push-card-n">{summary.crossPostingJournals}</span>
               <span class="push-card-l">cross-posting journals</span>
@@ -184,8 +233,7 @@ export function VouchersView() {
                 <th>Company</th>
                 <th>Account</th>
                 <th>Coverage</th>
-                <th>Closing (statements)</th>
-                <th>Closing (Tally)</th>
+                <th>Balance vs Tally</th>
                 <th>Status</th>
                 <th class="num">To push</th>
               </tr>
@@ -211,26 +259,26 @@ export function VouchersView() {
                       </span>
                     )}
                     {a.coverageGaps.length > 0 && (
-                      <span
-                        class="push-flag"
-                        title={a.coverageGaps
-                          .map((g) => `${formatDate(g.after)} → ${formatDate(g.before)}`)
-                          .join(", ")}
+                      <button
+                        class="push-flag link-btn"
+                        title={`Missing: ${a.coverageGaps.map((g) => `${formatDate(g.after)} → ${formatDate(g.before)}`).join(", ")} — open Statements`}
+                        onClick={onOpenStatements}
                       >
                         {" "}
-                        {a.coverageGaps.length} gap(s)
-                      </span>
+                        {a.coverageGaps.length === 1 ? "1 gap" : `${a.coverageGaps.length} gaps`} →
+                      </button>
                     )}
                   </td>
-                  <td class="num">{formatBalance(a.computedClosing)}</td>
-                  <td class="num">{formatBalance(a.tallyClosingBalance)}</td>
-                  <td>{readiness(a)}</td>
+                  <td>
+                    <BalanceVerdict a={a} />
+                  </td>
+                  <td>{readiness(a, onOpenDaybook)}</td>
                   <td class="num">{a.toPush}</td>
                 </tr>
               ))}
               {summary.accounts.length === 0 && (
                 <tr>
-                  <td colSpan={7} class="push-empty">
+                  <td colSpan={6} class="push-empty">
                     No imported statements yet.
                   </td>
                 </tr>
@@ -238,7 +286,7 @@ export function VouchersView() {
             </tbody>
           </table>
 
-          {cutoff && summary.companies.length > 1 && (
+          {summary.companies.length > 1 && (
             <table class="push-table push-companies">
               <thead>
                 <tr>
@@ -257,18 +305,30 @@ export function VouchersView() {
                       </span>
                     </td>
                     <td class="num">{c.toPush}</td>
-                    <td class="num">{c.incomplete + c.potential + c.toReview || ""}</td>
+                    <td class="num">
+                      {c.incomplete + c.potential + c.toReview > 0 ? (
+                        <button
+                          class="link-btn"
+                          title="Open this company's blocking entries in the Daybook"
+                          onClick={() => onOpenDaybook([clause("company", c.company), review("toAssign"), review("toReview"), review("potential")])}
+                        >
+                          {c.incomplete + c.potential + c.toReview} →
+                        </button>
+                      ) : (
+                        ""
+                      )}
+                    </td>
                     <td class="num">
                       <button
-                        class="push-btn push-btn-sm"
-                        disabled={!c.readyToPush || pushing}
+                        class="primary"
+                        disabled={!cutoff || !c.readyToPush || pushing}
                         title={
                           c.readyToPush
                             ? undefined
                             : c.incomplete + c.potential > 0
                               ? "Classify this company's blocking entries first"
                               : c.toReview > 0
-                                ? `Review ${c.toReview} entr(y/ies) on Daybook (Alt+D) first`
+                                ? `Check ${c.toReview} entr${c.toReview === 1 ? "y" : "ies"} on the Daybook first`
                                 : "Nothing to push"
                         }
                         onClick={() => doPush(c.company)}
@@ -283,7 +343,7 @@ export function VouchersView() {
           )}
 
           <div class="push-actions">
-            <button class="push-btn" disabled={!canPush} onClick={() => doPush()}>
+            <button class="primary push-main" disabled={!canPush} onClick={() => doPush()}>
               {pushing ? "Pushing…" : summary.companies.length > 1 ? "Create vouchers — all companies" : "Create vouchers in Tally"}
             </button>
             {!cutoff && (
@@ -291,8 +351,8 @@ export function VouchersView() {
             )}
             {cutoff && !summary.readyToPush && summary.totalBlocked > 0 && (
               <span class="push-hint">
-                {summary.totalBlocked} entr(y/ies) must be classified
-                {summary.totalToReview > 0 && ` (${summary.totalToReview} reviewed on Daybook)`} before pushing
+                {summary.totalBlocked} entr{summary.totalBlocked === 1 ? "y" : "ies"} must be finished on the Daybook
+                {summary.totalToReview > 0 && ` (${summary.totalToReview} to check)`} before pushing
                 {summary.companies.length > 1 ? " everything — ready companies can push on their own above." : "."}
               </span>
             )}

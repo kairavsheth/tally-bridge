@@ -15,6 +15,7 @@
 // collapsed "Used defaults" panel lists the ones the selected group used.
 // Edit mode changes assignments only; Advanced edit — behind a critical
 // warning and an audited reason — changes the parsed values and lines.
+import { formatDate } from "../../lib/format";
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { Combobox, type ComboOption } from "../../components/Combobox";
@@ -770,7 +771,7 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
     if (!g) return;
     const reason = await dialogs.prompt({
       title: "Delete trade group",
-      message: `Delete the ${g.trades.length}-trade group of ${g.tradeDate} (${g.investor})?`,
+      message: `Delete the ${g.trades.length}-trade group of ${formatDate(g.tradeDate)} (${g.investor})?`,
       placeholder: "Why is it being deleted…",
       required: true,
       danger: true,
@@ -993,7 +994,7 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
             onClick={() => select(x.id)}
           >
             <div class="ri-top">
-              <span>{x.tradeDate}</span>
+              <span>{formatDate(x.tradeDate)}</span>
               <ReviewTags status={st} item={it} />
             </div>
             <div class="ri-main">{x.investor || "—"}</div>
@@ -1013,7 +1014,7 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
       <div class="review-entry-head">
         <div>
           <div class="ri-title">
-            {g.investor} · {g.tradeDate}
+            {g.investor} · {formatDate(g.tradeDate)}
           </div>
           <div class="hints">
             {g.broker || "unknown broker"}
@@ -1201,7 +1202,7 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
 
   return (
     <section class="import-screen classify-trades" ref={rootRef} tabIndex={-1} onKeyDown={onKeyDown}>
-      <h2 class="screen-title">Classify trades</h2>
+      <h2 class="screen-title">Trade review</h2>
       <TradeQueryBar
         items={items}
         onItemsChange={setItems}
@@ -1243,10 +1244,9 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
       <div class="import-footer">
         <span class="hints">↑/↓ row (in the list: group) · PgUp/PgDn group · Enter ✓ row · Shift+Enter all · 1–9 chip · U un-review · E edit · Esc cancel</span>
         <span class="footer-spacer" />
-        <span class="muted-dark">
-          {counts.toAssign} to assign · {counts.toReview} to review
-          {counts.unclassified > 0 && ` · ${counts.unclassified} new`} · learned from {learned} decision
-          {learned === 1 ? "" : "s"}
+        <span class="muted-dark" title={`The classifier has learned from ${learned} decision${learned === 1 ? "" : "s"}`}>
+          {counts.toAssign} need input · {counts.toReview} to check
+          {counts.unclassified > 0 && ` · ${counts.unclassified} new`}
         </span>
       </div>
     </section>
@@ -1256,16 +1256,14 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
 /** The list tag: "x to review · y to assign" while a group is open, else its
  *  status. "to assign" = the classifier wasn't definitive — pick a chip. */
 function ReviewTags({ status, item }: { status: ReturnType<typeof tradeStatus>; item?: TradeReviewItem }) {
-  if ((status === "toAssign" || status === "toReview") && item) {
-    return (
-      <span class="ri-tags">
-        {item.toReview > 0 && <span class="badge badge-auto">{item.toReview} to review</span>}
-        {item.toAssign > 0 && <span class="badge badge-pick">{item.toAssign} to assign</span>}
-      </span>
-    );
-  }
-  if (status === "reviewed") return <span class="badge badge-ok">✓ reviewed</span>;
-  return <span class="badge">{STATUS_LABEL[status]}</span>;
+  // One status word per group, like the Daybook (the slot counts stay in the tooltip).
+  const title = item && (item.toReview || item.toAssign) ? `${item.toAssign} to choose · ${item.toReview} to check` : undefined;
+  const cls = status === "toAssign" ? "st st-need" : status === "toReview" ? "st st-check" : status === "reviewed" ? "st st-done" : status === "pushed" ? "st st-pushed" : status === "deleted" ? "st st-deleted" : "st st-new";
+  return (
+    <span class={cls} title={title}>
+      {STATUS_LABEL[status]}
+    </span>
+  );
 }
 
 /** Expense ledgers (one per charge): reviewed after the main assignments, in

@@ -334,6 +334,27 @@ export interface LedgerEntryRow {
   statementOverridden: boolean;
   /** Who used the card (card statements' primary / add-on holder). */
   cardHolder?: string | null;
+  /** Cleaned payee parsed from the statement narration ("Swiggy"). */
+  counterparty?: string | null;
+}
+
+/** One imported statement (Bank › Statements). */
+export interface StatementSummary {
+  id: number;
+  fileName: string;
+  fileHash: string;
+  company: string;
+  bankLedgerGuid: string;
+  bankLedgerName: string | null;
+  fromDate: string | null;
+  toDate: string | null;
+  importedAt: string;
+  entries: number;
+  pushed: number;
+  deleted: number;
+  overridden: boolean;
+  voided: boolean;
+  voidedComment: string | null;
 }
 
 export interface ExpenseEnrichment {
@@ -1869,6 +1890,34 @@ export interface MobileUnboundAccount {
 }
 
 /** A phone transaction the desktop user has to resolve (tied or unmatched). */
+/** One phone transaction (Bank › Phone transactions), any state. */
+export interface MobileTxnRow {
+  uuid: string;
+  deviceName: string;
+  company: string;
+  entryDate: string;
+  /** Epoch ms. */
+  txnAt: number;
+  amount: number;
+  deposit: boolean;
+  counterparty: string | null;
+  givenName: string | null;
+  notes: string | null;
+  reference: string | null;
+  currency: string;
+  institution: string | null;
+  accountTail: string | null;
+  ledgerName: string | null;
+  /** unbound | pending | ambiguous | matched | unmatched | duplicate | ignored */
+  status: string;
+  reason: string | null;
+  matchedEntry: EntryRef | null;
+  matchedOn: string | null;
+  dismissedComment: string | null;
+  sms: string | null;
+  smsSender: string | null;
+}
+
 export interface MobileMatchItem {
   uuid: string;
   deviceName: string;

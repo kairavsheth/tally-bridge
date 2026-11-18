@@ -1,3 +1,4 @@
+import { HelpToggle } from "../../components/Menu";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { Combobox, type ComboOption } from "../../components/Combobox";
 import { useDialogs } from "../../components/dialogs";
@@ -300,12 +301,15 @@ export function OffMarketTab({ onBooked }: { onBooked: (msg: string) => void }) 
   return (
     <div class="ca-ipo ca-offmarket">
       <p class="placeholder small">
-        Shares that moved without a contract note. An <strong>off-market trade</strong> books like any other trade —
+        Shares that moved without a contract note: off-market trades and gifts.{" "}
+        <HelpToggle>
+        An <strong>off-market trade</strong> books like any other trade —
         Shares / ETF against the ledger it was paid from or received in, with its charges (if any), FIFO, and capital
         gains on a sale. A <strong>gift given</strong> takes the shares out FIFO at their cost against the gift ledger
         you choose; a <strong>gift received</strong> takes in the donor's lots at the donor's cost, each in a
         “donor batch · date Gift” batch so the donor's acquisition date (and holding period) carries over. Pushed from
         Trades › Push to Tally.
+        </HelpToggle>
       </p>
       {error && <p class="error">{error}</p>}
 

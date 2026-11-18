@@ -87,33 +87,64 @@ reason prompt.
 
 ### App shell & keyboard (Tally ERP 9-styled)
 
-`src/app.tsx` renders a title bar, a left **Gateway** menu of **four
-sections** — `SECTIONS`: **Bank** (Import statement · Passbook entry *(parked)*
-· Daybook · Push to Tally), **Trades** (Import trades · Manual entry · Classify
-trades · Corporate actions · Push to Tally), **Audit** *(parked)* and
-**Settings** — where only the open section lists its pages, the active screen,
-and a bottom status bar (the page's key hints left, `Section › Page` right).
-Design: `docs/ui-rework-spec.md` (2026-11-17). Keys (a `window` keydown
+`src/app.tsx` renders a title bar (the current `Section › Page` + a Tally
+status dot — no fixed slogan), a left **Gateway** menu (collapsible to an icon
+rail, `app.gatewayRail` in browser storage) of **Home + four sections** —
+`SECTIONS`: **Home** (Alt+H, the landing screen), **Bank** (Import statement ·
+Statements · Passbook entry *(parked)* · Daybook · Phone transactions · Push to
+Tally), **Trades** (Import trades · Manual entry · Trade review · Corporate
+actions · Push to Tally), **Audit** *(parked)* and **Settings** — where only
+the open section lists its pages, and a bottom status bar (the page's key
+hints). Section buttons carry **count badges** (Bank / Trades: work waiting;
+Settings: intercompany mismatches) from `lib/attention.ts`. Design:
+`docs/ui-rework-spec.md` (2026-11-17) + the UX pass of 2026-11-18
+(`/mnt/project-files/docs/desktop-ux-eval/`). Keys (a `window` keydown
 listener, so they work wherever focus is): **Ctrl+1…4** open a section (its
-last-used page); page access keys **Alt+S** Import statement
-(`BankImportPage` over `ImportView`; the **Import Expense screen was removed**
-2026-11-18 — expenses arrive from the paired Kharcha phones), **Alt+K** Passbook entry
-(parked, `docs/manual-passbook-entry.md`), **Alt+D** (alias Alt+B) Daybook
-(`ClassifyBankView`, formerly "Classify Bank"), **Alt+P** Push to Tally,
-**Alt+T** Import trades, **Alt+N** Manual entry (`ManualTradeEntryView`: IPO /
-FPO / OFS and Off-market & gifts — formerly Corporate Actions tabs), **Alt+C**
-Classify trades, **Alt+A** Corporate actions (inbox: To do / Done / Skipped /
-All, detail in steps, Stock mapping as a secondary view), **Alt+U** Trades ›
-Push to Tally, **Alt+G** Settings, **Alt+M** Settings › Mobile devices,
-**Alt+L** Lock. **Settings** (`SettingsView({section, onSection})`) is a
-sub-menu (General: Tally connection, Companies, Security & keys · Tally
-masters: Group roles, Intercompany accounts · Bank: Mobile devices, Classifier
-starting knowledge · Trades: Default ledgers & charges, Contract-note import,
-Corporate actions API) showing one section at a time; alerts deep-link to a
-section. **Hand-offs**: Import trades → Classify trades filtered to the new
-files; **Import statement → Daybook filtered to the saved statement**
-(`statementClause(fileHash)`, which also suppresses the implicit date window).
-Shared widgets: `PageHeader`, `Segmented`, `ParkedScreen`.
+last-used page); page access keys **Alt+H** Home (`HomeView`), **Alt+S** Import
+statement (`BankImportPage` over `ImportView`; several files picked or
+**dropped on the window** — `getCurrentWebview().onDragDropEvent` — form a
+per-file queue, each previewed / saved in turn, then the Daybook opens on all
+of them; the **Import Expense screen was removed** 2026-11-18 — expenses arrive
+from the paired Kharcha phones), **Alt+E** Statements (`StatementsView`:
+every imported statement — `list_statements` → `StatementSummary` — with
+per-account coverage + gaps, Open entries → Daybook, and **Void statement…**,
+moved here from the Daybook entry panel), **Alt+K** Passbook entry (parked,
+`docs/manual-passbook-entry.md`), **Alt+D** (alias Alt+B) Daybook
+(`ClassifyBankView`), **Alt+O** Phone transactions (`PhoneTransactionsView`:
+accounts to bind, then every phone txn by tab — Needs you / Waiting for
+statement / Matched / Dismissed / All, `mobile_txn_list` → `MobileTxnRow` — and
+a drawer with the SMS, link / tied candidates and Dismiss), **Alt+P** Push to
+Tally, **Alt+T** Import trades, **Alt+N** Manual entry (`ManualTradeEntryView`:
+IPO / FPO / OFS and Off-market & gifts), **Alt+R** (alias Alt+C) Trade review
+(`TradeClassifyView`, formerly "Classify trades"), **Alt+A** Corporate actions
+(inbox: To do / Done / Skipped / All, detail in steps, Stock mapping as a
+secondary view), **Alt+U** Trades › Push to Tally, **Alt+G** Settings, **Alt+M**
+Settings › Mobile devices, **Alt+L** Lock. **Home** ("What needs attention")
+is an inbox of counts, each a link into the filtered view (Daybook review
+chips, Statements, Phone transactions, Push, Trade review, Corporate actions;
+Tally status), composed client-side by `lib/attention.ts` from existing
+commands (bank review counts over this FY, `push_summary`, the mobile work
+lists, `trade_review_items`, `ca_overview`), refreshed on every screen switch
+and every 2 min. **Settings** (`SettingsView({section, onSection,
+onOpenPhoneTxns})`) is a sub-menu (General: Tally connection, Companies,
+Security & keys · Tally masters: Group roles, Intercompany accounts · Bank:
+Mobile devices — pairing / revoking only; its counts link to Phone
+transactions —, Classifier starting knowledge · Trades: Default ledgers &
+charges, Contract-note import, Corporate actions API) showing one section at a
+time (selection follows focus); alerts deep-link to a section. **Hand-offs**
+(`App.openDaybook(items)` / `openTradeReview` / `openPhone(tab)`): Import
+trades → Trade review filtered to the new files; **Import statement → Daybook
+filtered to the saved statement(s)** (`statementClause(fileHash)`, which also
+suppresses the implicit date window); every blocker count on Push to Tally /
+Home → the Daybook on that company · account · status.
+Shared widgets: `PageHeader`, `Segmented`, `ParkedScreen`, `Menu` (`MenuButton`
+— a real action menu, never a `<select>` used as one; `HelpToggle` — a "?"
+that reveals long help under a one-line summary), `DateInput` (dd/mm/yyyy text
++ calendar button; the native date input follows the OS locale). Dates and
+money are shown through `lib/format.ts` only (`formatDate` "1 Oct 2026",
+`formatDateTime`, `rupee`, `signedRupee` "−₹150.00") — never
+`toLocaleDateString`. Status words are the same four everywhere: **Needs
+ledger / Needs input · Check · Waiting · Done** (+ New / Pushed / Deleted).
 Switching screens remounts the
 view; each screen autofocuses its first control on mount (ImportView focuses
 the Statement file button) — replicate this for new screens.
@@ -1230,7 +1261,8 @@ wire contract in `docs/mobile-protocol/PROTOCOL.md`. Pieces: `sync/` (daemon),
   the survivor's txns matched through the revived entry's ledger and re-matches
   them (they re-link to the revived entry); restore / statement import re-match the
   ledger over the date range padded by `CANDIDATE_DAYS` (7).
-- **Match work list** (Devices): tied matches (pick one of the candidate entries)
+- **Match work list** (Bank › Phone transactions, moved out of Settings
+  2026-11-18): tied matches (pick one of the candidate entries)
   and unmatched / foreign-currency rows (link by hand from the free entries of that
   ledger ±7 days, or **Dismiss…** with a required comment → `ignored`, reason
   `dismissed`, `dismissed_comment`) — `mobile_match_work_list`,
@@ -1862,6 +1894,24 @@ status filter; review chips count as a filter for the implicit date window);
 `commands/bank_classify.rs`; **import is untouched** (statement / expense
 import assign nothing — the expense import will become pure matching).
 
+
+**Two views** (`classifyBank.view`, browser storage): the **grid** (default) —
+one compact row per entry: date · payee (the cleaned **counterparty**,
+`LedgerEntryRow.counterparty` from `daybook::narration::parse` on the
+preserved statement narration; the raw narration small underneath) · company ·
+signed amount · an **inline ledger picker** for the counterpart / cash ledger
+(suggestions first with their %, a pick = a learned decision) · inline
+narration · one status word · ✓ (accept what the row shows, then the next
+row needing work) or **Open** (a disagreement, a proposed type change, a
+waiting transfer, or an empty non-ledger slot). Keys ↑/↓ row, Enter open, A
+accept, L ledger, N narration, Space select. **Enter / ⋯ opens the entry in a
+drawer** over the grid (or **pinned beside** it, `classifyBank.drawerPinned`)
+with every row, the type change, ⋯ More (Re-classify, Un-review all, Delete…)
+and the statement row / similar decisions in a collapsible section. The
+**detail** view is the three-column `ReviewLayout` (which slides the source
+column over the entry when the window is too narrow for three columns).
+Status tabs (Needs you · Needs ledger · Check · Waiting · Done · Pushed · All,
+counts before the status filter) replace the review chips.
 - **Entity** = an imported `ledger_entries` row (`is_mirror = 0`), learner
   domain `daybook`. **Slots** by type (`daybook::classify::slots`): `type`
   (always), then normal → `counterLedger`; cash contra → `cashLedger`; contra
@@ -1951,8 +2001,9 @@ import assign nothing — the expense import will become pure matching).
   list rows / entry header, the SMS (`mobile_txns.sms`, via
   `EntryDetail.mobile`) in the source column, and a `mobile` smart term
   (`expense.source:mobile`).
-- **Void whole statement…** (action bar, reason + red confirm →
-  `void_statement`), the original statement / expense rows of the entry
+- **Void statement…** lives on **Bank › Statements** (reason + red confirm →
+  `void_statement`; it was on this screen's action bar until 2026-11-18). The
+  original statement / expense rows of the entry
   **and of its linked entry**, and its override / deletion / statement
   balance-override reasons are in the source column; ↻ (Ctrl+R) in an edit
   picker re-reads the ledgers from Tally.

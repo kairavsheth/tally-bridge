@@ -32,10 +32,17 @@ import { ClassifyBankView } from "./features/bank/ClassifyBankView";
 import { VouchersView } from "./features/vouchers/VouchersView";
 import { TradeVouchersView } from "./features/vouchers/TradeVouchersView";
 import { SettingsView, type SettingsSectionId } from "./features/settings/SettingsView";
+import { HomeView } from "./features/home/HomeView";
+import { StatementsView } from "./features/import/StatementsView";
+import { PhoneTransactionsView } from "./features/mobile/PhoneTransactionsView";
+import { refreshAttention, sectionBadges, startAttentionMonitor, useAttention } from "./lib/attention";
 
 /** Pages of the four sections. */
 type Screen =
+  | "home"
   | "import"
+  | "statements"
+  | "phoneTxns"
   | "passbook"
   | "bankClassify"
   | "vouchers"
@@ -47,7 +54,7 @@ type Screen =
   | "audit"
   | "settings";
 
-type SectionId = "bank" | "trades" | "audit" | "settings";
+type SectionId = "home" | "bank" | "trades" | "audit" | "settings";
 
 interface MenuItem {
   id: Screen;
@@ -66,7 +73,9 @@ interface Section {
   id: SectionId;
   label: string;
   /** Ctrl+<n> opens the section (its last-used page). */
-  ctrl: string;
+  ctrl?: string;
+  /** Letter shown on the collapsed icon rail. */
+  icon: string;
   /** Alt letter that opens the section itself, if any. */
   access?: string;
   items: MenuItem[];
@@ -76,13 +85,23 @@ interface Section {
 // review → push). Only the open section's pages show in the Gateway.
 const SECTIONS: Section[] = [
   {
+    id: "home",
+    label: "Home",
+    icon: "⌂",
+    access: "h",
+    items: [{ id: "home", label: "Home", access: "h", hint: "Tab / ↑↓ between items · Enter opens the filtered list" }],
+  },
+  {
     id: "bank",
     label: "Bank",
     ctrl: "1",
+    icon: "B",
     items: [
       { id: "import", label: "Import statement", access: "s" },
+      { id: "statements", label: "Statements", access: "e", hint: "↑/↓ statement · Enter opens its entries in the Daybook" },
       { id: "passbook", label: "Passbook entry", access: "k", parked: true },
-      { id: "bankClassify", label: "Daybook", access: "d", aliases: ["b"] },
+      { id: "bankClassify", label: "Daybook", access: "d", aliases: ["b"], hint: "↑/↓ row · Enter open · A accept · L ledger · N narration · Space select · Esc close — in the entry: Enter ✓ row · Shift+Enter all · 1–9 chip · E edit" },
+      { id: "phoneTxns", label: "Phone transactions", access: "o", hint: "↑/↓ transaction · Enter open · 1–5 tab · Esc close" },
       { id: "vouchers", label: "Push to Tally", access: "p" },
     ],
   },
@@ -90,10 +109,11 @@ const SECTIONS: Section[] = [
     id: "trades",
     label: "Trades",
     ctrl: "2",
+    icon: "T",
     items: [
       { id: "trades", label: "Import trades", access: "t" },
       { id: "manualTrades", label: "Manual entry", access: "n" },
-      { id: "tradeClassify", label: "Classify trades", access: "c" },
+      { id: "tradeClassify", label: "Trade review", access: "r", aliases: ["c"] },
       {
         id: "corporateActions",
         label: "Corporate actions",
@@ -103,11 +123,12 @@ const SECTIONS: Section[] = [
       { id: "tradeVouchers", label: "Push to Tally", access: "u" },
     ],
   },
-  { id: "audit", label: "Audit", ctrl: "3", items: [{ id: "audit", label: "Audit", access: "", parked: true }] },
+  { id: "audit", label: "Audit", ctrl: "3", icon: "A", items: [{ id: "audit", label: "Audit", access: "", parked: true }] },
   {
     id: "settings",
     label: "Settings",
     ctrl: "4",
+    icon: "⚙",
     access: "g",
     items: [{ id: "settings", label: "Settings", access: "g", hint: "↑/↓ section · Enter open · Esc back to the list" }],
   },
@@ -137,9 +158,10 @@ function joinNames(names: string[]): string {
 }
 
 export function App() {
-  const [screen, setScreen] = useState<Screen>("import");
+  const [screen, setScreen] = useState<Screen>("home");
   // The page last used in each section (Ctrl+<n> / a section click reopens it).
   const [lastPage, setLastPage] = useState<Record<SectionId, Screen>>({
+    home: "home",
     bank: "import",
     trades: "trades",
     audit: "audit",
@@ -152,6 +174,24 @@ export function App() {
     null
   );
   const [daybookOpen, setDaybookOpen] = useState<{ items: BankQueryItem[]; n: number } | null>(null);
+  const [phoneTab, setPhoneTab] = useState<{ tab?: string; n: number }>({ n: 0 });
+  // The Gateway collapses to an icon rail (remembered per viewer).
+  const [railed, setRailed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("app.gatewayRail") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const toggleRail = () =>
+    setRailed((r) => {
+      try {
+        localStorage.setItem("app.gatewayRail", r ? "0" : "1");
+      } catch {
+        /* storage unavailable */
+      }
+      return !r;
+    });
 
   const show = (s: Screen) => {
     setScreen(s);
@@ -168,9 +208,20 @@ export function App() {
   };
 
   /** Import statement → Daybook, filtered to the just-saved statement. */
-  const openImportedStatement = (fileHash: string) => {
-    setDaybookOpen((o) => ({ n: (o?.n ?? 0) + 1, items: [statementClause(fileHash)] }));
+  const openImportedStatement = (fileHash: string) => openDaybook([statementClause(fileHash)]);
+
+  /** Any hand-off into the Daybook with a filter (Home, Push, Statements…). */
+  const openDaybook = (items: BankQueryItem[]) => {
+    setDaybookOpen((o) => ({ n: (o?.n ?? 0) + 1, items }));
     show("bankClassify");
+  };
+  const openTradeReview = (items: QueryItem[]) => {
+    setTradeClassifyOpen((o) => ({ n: (o?.n ?? 0) + 1, items }));
+    show("tradeClassify");
+  };
+  const openPhone = (tab?: string) => {
+    setPhoneTab((p) => ({ tab, n: p.n + 1 }));
+    show("phoneTxns");
   };
 
   const go = (s: Screen) => {
@@ -179,7 +230,7 @@ export function App() {
     setDaybookOpen(null);
     show(s);
   };
-  const goSection = (id: SectionId) => go(lastPage[id]);
+  const goSection = (id: SectionId) => (id === "settings" ? goSettings() : go(lastPage[id]));
   const goSettings = (section?: SettingsSectionId) => {
     setSettingsSection(section);
     go("settings");
@@ -223,6 +274,17 @@ export function App() {
   useEffect(() => {
     if (auth?.unlocked && companiesReady) return startIntercompanyMonitor();
   }, [auth?.unlocked, companiesReady]);
+
+  // "What needs attention" counts (Home + section badges): re-read on every
+  // screen switch and every 2 minutes.
+  const att = useAttention();
+  useEffect(() => {
+    if (auth?.unlocked && companiesReady) return startAttentionMonitor();
+  }, [auth?.unlocked, companiesReady]);
+  useEffect(() => {
+    if (auth?.unlocked && companiesReady) refreshAttention();
+  }, [screen]);
+  const badges = sectionBadges(att);
 
   // Tally status: launch-check once, then re-check every 2 minutes / on focus.
   const tm = useTallyMonitor();
@@ -312,7 +374,15 @@ export function App() {
     <div class="tally-app" tabindex={-1}>
       <header class="titlebar">
         <span class="title-brand">TALLY&nbsp;BRIDGE</span>
-        <span class="title-sep">Gateway of Tally Bridge</span>
+        <span class="title-sep">
+          {currentSection.items.length > 1 ? `${currentSection.label} › ${current.label}` : current.label}
+        </span>
+        <span
+          class={`title-tally ${tUnreachable ? "down" : tStatus ? "up" : ""}`}
+          title={tStatus ? tStatus.endpoint : "Checking Tally…"}
+        >
+          ● Tally {tUnreachable ? "offline" : tStatus ? "connected" : "…"}
+        </span>
         {ic.report && ic.report.mismatches > 0 && (
           <button
             class="title-alert"
@@ -400,21 +470,37 @@ export function App() {
       )}
 
       <div class="tally-body">
-        <nav class="gateway" aria-label="Gateway menu" onKeyDown={onGatewayKey}>
+        <nav class={railed ? "gateway railed" : "gateway"} aria-label="Gateway menu" onKeyDown={onGatewayKey}>
+          <button
+            class="gateway-rail-toggle"
+            onClick={toggleRail}
+            title={railed ? "Show the full menu" : "Collapse the menu to icons"}
+            aria-label={railed ? "Show the full menu" : "Collapse the menu"}
+          >
+            {railed ? "»" : "« Collapse"}
+          </button>
           {SECTIONS.map((g) => {
             const open = g.id === currentSection.id;
             const single = g.items.length === 1;
+            const badge =
+              g.id === "bank" ? badges.bank : g.id === "trades" ? badges.trades : g.id === "settings" ? (ic.report?.mismatches ?? 0) : 0;
+            const keys = [g.ctrl ? `Ctrl+${g.ctrl}` : "", g.access ? `Alt+${g.access.toUpperCase()}` : ""].filter(Boolean).join(" · ");
             return (
               <div class={open ? "gateway-section open" : "gateway-section"} key={g.id}>
                 <button
                   class={open ? "gateway-sec active" : "gateway-sec"}
                   aria-expanded={single ? undefined : open}
                   aria-current={single && open ? "page" : undefined}
-                  onClick={() => (g.id === "settings" ? goSettings() : goSection(g.id))}
-                  title={`Ctrl+${g.ctrl}${g.access ? ` · Alt+${g.access.toUpperCase()}` : ""}`}
+                  onClick={() => goSection(g.id)}
+                  title={`${g.label}${keys ? ` (${keys})` : ""}${badge ? ` — ${badge} to do` : ""}`}
                 >
-                  <span>{g.access ? withAccessKey(g.label, g.access) : g.label}</span>
-                  <kbd class="gateway-kbd">Ctrl+{g.ctrl}</kbd>
+                  {railed ? (
+                    <span class="gateway-icon">{g.icon}</span>
+                  ) : (
+                    <span>{g.access ? withAccessKey(g.label, g.access) : g.label}</span>
+                  )}
+                  {badge > 0 && <span class="gateway-badge">{badge > 999 ? "999+" : badge}</span>}
+                  {!railed && g.ctrl && <kbd class="gateway-kbd">Ctrl+{g.ctrl}</kbd>}
                 </button>
                 {open && !single && (
                   <div class="gateway-pages">
@@ -424,9 +510,16 @@ export function App() {
                         class={screen === m.id ? "gateway-item active" : "gateway-item"}
                         aria-current={screen === m.id ? "page" : undefined}
                         onClick={() => go(m.id)}
+                        title={railed ? `${m.label}${m.access ? ` (Alt+${m.access.toUpperCase()})` : ""}` : undefined}
                       >
-                        <span>{withAccessKey(m.label, m.access)}</span>
-                        {m.parked && <span class="gateway-tag">parked</span>}
+                        {railed ? (
+                          <span class="gateway-icon small">{m.label.slice(0, 2)}</span>
+                        ) : (
+                          <>
+                            <span>{withAccessKey(m.label, m.access)}</span>
+                            {m.parked && <span class="gateway-tag">parked</span>}
+                          </>
+                        )}
                       </button>
                     ))}
                   </div>
@@ -434,7 +527,7 @@ export function App() {
               </div>
             );
           })}
-          <p class="gateway-help">Ctrl+1–4 switch section · Alt+letter jumps to a page</p>
+          {!railed && <p class="gateway-help">Ctrl+1–4 switch section · Alt+letter jumps to a page</p>}
         </nav>
 
         {/*
@@ -442,14 +535,37 @@ export function App() {
           control on mount to keep the keyboard flow going.
         */}
         <main class={screen === "settings" ? "content content-fill" : "content"}>
+          {screen === "home" && (
+            <HomeView
+              nav={{
+                daybook: openDaybook,
+                statements: () => go("statements"),
+                phone: openPhone,
+                push: () => go("vouchers"),
+                trades: openTradeReview,
+                corporateActions: () => go("corporateActions"),
+                importStatement: () => go("import"),
+                importTrades: () => go("trades"),
+              }}
+            />
+          )}
           {screen === "import" && (
-            <BankImportPage onSaved={openImportedStatement} />
+            <BankImportPage onDone={(hashes) => openDaybook(hashes.map(statementClause))} onOpenStatements={() => go("statements")} />
+          )}
+          {screen === "statements" && <StatementsView onOpenEntries={(hash) => openImportedStatement(hash)} onImport={() => go("import")} />}
+          {screen === "phoneTxns" && (
+            <PhoneTransactionsView
+              key={phoneTab.n}
+              initialTab={phoneTab.tab}
+              onOpenSettings={() => goSettings("devices")}
+              onOpenDaybook={openDaybook}
+            />
           )}
           {screen === "passbook" && <PassbookEntryView />}
           {screen === "bankClassify" && (
             <ClassifyBankView key={daybookOpen?.n ?? 0} initialItems={daybookOpen?.items} />
           )}
-          {screen === "vouchers" && <VouchersView />}
+          {screen === "vouchers" && <VouchersView onOpenDaybook={openDaybook} onOpenStatements={() => go("statements")} />}
           {screen === "trades" && (
             <TradeImportView
               onImported={openImportedTrades}
@@ -466,16 +582,14 @@ export function App() {
           {screen === "corporateActions" && <CorporateActionsView onOpenPush={() => go("tradeVouchers")} />}
           {screen === "tradeVouchers" && <TradeVouchersView />}
           {screen === "audit" && <AuditView />}
-          {screen === "settings" && <SettingsView section={settingsSection} onSection={setSettingsSection} />}
+          {screen === "settings" && <SettingsView section={settingsSection} onSection={setSettingsSection} onOpenPhoneTxns={openPhone} />}
         </main>
       </div>
 
       <footer class="fkey-bar">
         {current.hint && <span class="status-hint">{current.hint}</span>}
         <span class="fkey-spacer" />
-        <span class="statusbar">
-          {currentSection.items.length > 1 ? `${currentSection.label} › ${current.label}` : current.label}
-        </span>
+        <span class="statusbar">Alt+H home · Alt+L lock</span>
       </footer>
     </div>
   );

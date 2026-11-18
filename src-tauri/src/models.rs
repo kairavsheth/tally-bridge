@@ -740,6 +740,38 @@ pub struct LedgerEntryRow {
     /// `metadata.cardHolder`).
     #[serde(default)]
     pub card_holder: Option<String>,
+    /// The payee / payer read from the statement narration
+    /// (`daybook::narration::parse`), for the Daybook grid's first column.
+    #[serde(default)]
+    pub counterparty: Option<String>,
+}
+
+/// One imported statement, for the Bank › Statements list (coverage,
+/// what's left to do, and the place to void a wrong import).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatementSummary {
+    pub id: i64,
+    pub file_name: String,
+    /// The file hash as stored (a voided statement's is renamed); the
+    /// Daybook's `statement.fileHash` filter takes it as is.
+    pub file_hash: String,
+    /// Company GUID.
+    pub company: String,
+    pub bank_ledger_guid: String,
+    pub bank_ledger_name: Option<String>,
+    pub from_date: Option<NaiveDate>,
+    pub to_date: Option<NaiveDate>,
+    pub imported_at: String,
+    /// Active (not deleted) entries.
+    pub entries: i64,
+    /// Active entries already pushed to Tally.
+    pub pushed: i64,
+    /// Soft-deleted entries (skipped duplicates included).
+    pub deleted: i64,
+    pub overridden: bool,
+    pub voided: bool,
+    pub voided_comment: Option<String>,
 }
 
 /// The full original statement / expense detail behind a single entry, fetched
@@ -2643,6 +2675,39 @@ pub struct MobileUnboundAccount {
     pub proposed_ledger_name: Option<String>,
     /// Transactions waiting for the binding.
     pub txn_count: i64,
+}
+
+/// One phone transaction for Bank › Phone transactions (every state, newest
+/// first): what the phone sent, where it stands and what it is linked to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileTxnRow {
+    pub uuid: String,
+    pub device_name: String,
+    pub company: String,
+    pub entry_date: String,
+    /// Epoch milliseconds of the SMS / transaction.
+    pub txn_at: i64,
+    /// Absolute paise.
+    pub amount: i64,
+    pub deposit: bool,
+    pub counterparty: Option<String>,
+    pub given_name: Option<String>,
+    pub notes: Option<String>,
+    pub reference: Option<String>,
+    pub currency: String,
+    pub institution: Option<String>,
+    pub account_tail: Option<String>,
+    pub ledger_name: Option<String>,
+    /// unbound | pending | ambiguous | matched | unmatched | duplicate | ignored
+    pub status: String,
+    pub reason: Option<String>,
+    pub matched_entry: Option<EntryRef>,
+    pub matched_on: Option<String>,
+    pub dismissed_comment: Option<String>,
+    /// The SMS text, when the phone sent it.
+    pub sms: Option<String>,
+    pub sms_sender: Option<String>,
 }
 
 /// A phone transaction the desktop user has to resolve: a tied match or an

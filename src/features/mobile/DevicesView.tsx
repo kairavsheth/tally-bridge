@@ -2,17 +2,14 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { Combobox, type ComboOption } from "../../components/Combobox";
 import { Modal } from "../../components/Modal";
 import { useDialogs } from "../../components/dialogs";
-import { TxnRef, txnRefText } from "../../components/TxnRef";
 import { useCompanyNames } from "../../lib/companies";
+import { formatDay } from "../../lib/format";
 import {
   fetchCompanies,
   fetchLedgers,
   mobileBindAccount,
   mobileDevices,
-  mobileDismissTxn,
-  mobileLinkManual,
   mobileMatchWorkList,
-  mobileTxnCandidates,
   mobilePairStart,
   mobilePairStatus,
   mobileRevokeDevice,
@@ -20,7 +17,6 @@ import {
   mobileUnboundAccounts,
 } from "../../lib/ipc";
 import type {
-  EntryRef,
   MobileDevice,
   MobileMatchItem,
   MobilePairStart,
@@ -32,7 +28,7 @@ import type {
 
 const POLL_MS = 2000;
 
-const KIND_LABELS: Record<string, string> = {
+export const KIND_LABELS: Record<string, string> = {
   bank: "Bank account",
   creditCard: "Credit card",
   debitCard: "Debit card",
@@ -50,7 +46,7 @@ export function relativeTime(ms: number | null, now = Date.now()): string {
   if (s < 3600) return `${Math.floor(s / 60)} min ago`;
   if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
   if (s < 30 * 86400) return `${Math.floor(s / 86400)} d ago`;
-  return new Date(ms).toLocaleDateString();
+  return formatDay(ms);
 }
 
 function fmtCountdown(ms: number): string {
@@ -68,7 +64,14 @@ function isAccountLedger(l: TallyLedger): boolean {
   return l.isBank || l.linkGroup === "addonCard";
 }
 
-export function DevicesView({ embedded = false }: { embedded?: boolean } = {}) {
+export function DevicesView({
+  embedded = false,
+  onOpenPhoneTxns,
+}: {
+  embedded?: boolean;
+  /** Open Bank › Phone transactions (on a tab: "needs" / "waiting" …). */
+  onOpenPhoneTxns?: (tab?: string) => void;
+} = {}) {
   const companyName = useCompanyNames();
   const { prompt, confirm } = useDialogs();
   const [status, setStatus] = useState<MobileSyncStatus | null>(null);
@@ -182,16 +185,24 @@ export function DevicesView({ embedded = false }: { embedded?: boolean } = {}) {
                 <td>
                   <span class="pill pill-soft">{companyName(d.company)}</span>
                 </td>
-                <td>{new Date(d.pairedAt).toLocaleDateString()}</td>
+                <td>{formatDay(d.pairedAt)}</td>
                 <td title={d.lastAddr ? `from ${d.lastAddr}` : undefined}>{relativeTime(d.lastSyncAt)}</td>
                 <td>
                   {d.appVersion ?? "—"}
                   {d.rulesVersion ? <span class="muted"> · rules {d.rulesVersion}</span> : null}
                 </td>
-                <td class="center">{d.pendingCount}</td>
-                <td class="center">{d.unboundCount}</td>
-                <td class="center">{d.unmatchedCount}</td>
-                <td class="center">{d.ambiguousCount}</td>
+                <td class="center">
+                  <CountLink n={d.pendingCount} tab="waiting" open={onOpenPhoneTxns} />
+                </td>
+                <td class="center">
+                  <CountLink n={d.unboundCount} tab="needs" open={onOpenPhoneTxns} />
+                </td>
+                <td class="center">
+                  <CountLink n={d.unmatchedCount} tab="needs" open={onOpenPhoneTxns} />
+                </td>
+                <td class="center">
+                  <CountLink n={d.ambiguousCount} tab="needs" open={onOpenPhoneTxns} />
+                </td>
                 <td>{!d.revoked && <button class="link-btn" onClick={() => revoke(d)}>Revoke…</button>}</td>
               </tr>
             ))}
@@ -199,15 +210,21 @@ export function DevicesView({ embedded = false }: { embedded?: boolean } = {}) {
         </table>
       )}
 
-      <h3>Work list — accounts to bind</h3>
-      {loaded && work.length === 0 && <p class="placeholder">Nothing waiting. Accounts the phones report show up here until each is bound to a ledger.</p>}
-      {work.length > 0 && <WorkList work={work} onBound={reload} onError={setError} />}
-
-      <h3>Work list — transactions to match</h3>
-      {loaded && matches.length === 0 && (
-        <p class="placeholder">No tied or unmatched phone transactions.</p>
+      {(work.length > 0 || matches.length > 0) && (
+        <p class="app-alert info inline-alert">
+          <span>
+            {work.length > 0 && `${work.length} account${work.length === 1 ? "" : "s"} to bind`}
+            {work.length > 0 && matches.length > 0 && " · "}
+            {matches.length > 0 && `${matches.length} transaction${matches.length === 1 ? "" : "s"} to match`}
+            {" "}— the daily work with phone transactions is under Bank › Phone transactions.
+          </span>
+          {onOpenPhoneTxns && (
+            <button class="link-btn" onClick={() => onOpenPhoneTxns("needs")}>
+              Open →
+            </button>
+          )}
+        </p>
       )}
-      {matches.length > 0 && <MatchWorkList items={matches} onChanged={reload} onError={setError} />}
 
       <PairModal open={pairing} onClose={() => setPairing(false)} onPaired={reload} />
     </section>
@@ -244,7 +261,7 @@ function SyncStrip({ status }: { status: MobileSyncStatus | null }) {
   );
 }
 
-function WorkList(props: {
+export function WorkList(props: {
   work: MobileUnboundAccount[];
   onBound: () => void;
   onError: (e: string) => void;
@@ -345,126 +362,24 @@ function WorkList(props: {
   );
 }
 
-function fmtMoney(paise: number, currency: string): string {
+export function fmtMoney(paise: number, currency: string): string {
   const n = (paise / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   return currency === "INR" ? `₹${n}` : `${n} ${currency}`;
 }
 
-const REASON_LABELS: Record<string, string> = {
+export const REASON_LABELS: Record<string, string> = {
   tie: "Several statement rows fit",
   noCandidate: "No statement row found",
   foreignCurrency: "Foreign currency — match by hand",
 };
 
-/** Tied matches (pick the entry) and unmatched rows (link by hand or dismiss). */
-function MatchWorkList(props: {
-  items: MobileMatchItem[];
-  onChanged: () => void;
-  onError: (e: string) => void;
-}) {
-  const companyName = useCompanyNames();
-  const { prompt } = useDialogs();
-  const [busy, setBusy] = useState<string | null>(null);
-  // Free candidates loaded on demand for an unmatched row.
-  const [open, setOpen] = useState<Record<string, EntryRef[]>>({});
-
-  const run = async (uuid: string, f: () => Promise<void>) => {
-    setBusy(uuid);
-    try {
-      await f();
-      setOpen((o) => {
-        const { [uuid]: _gone, ...rest } = o;
-        return rest;
-      });
-      props.onChanged();
-    } catch (e) {
-      props.onError(String(e));
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const showCandidates = async (uuid: string) => {
-    try {
-      setOpen((o) => ({ ...o, [uuid]: [] }));
-      const c = await mobileTxnCandidates(uuid);
-      setOpen((o) => ({ ...o, [uuid]: c }));
-    } catch (e) {
-      props.onError(String(e));
-    }
-  };
-
-  const dismiss = async (it: MobileMatchItem) => {
-    const comment = await prompt({
-      title: "Dismiss transaction",
-      message: `${it.counterparty ?? "Transaction"} · ${fmtMoney(it.amount, it.currency)} · ${it.entryDate} will leave the work list and stay unlinked. Why?`,
-      placeholder: "e.g. cash refund, not in this statement",
-      confirmLabel: "Dismiss",
-      required: true,
-    });
-    if (comment == null) return;
-    run(it.uuid, () => mobileDismissTxn(it.uuid, comment.trim()));
-  };
-
-  const link = (it: MobileMatchItem, e: EntryRef) => run(it.uuid, () => mobileLinkManual(it.uuid, e.id));
-
+/** A device-table count that opens Bank › Phone transactions on its tab. */
+function CountLink({ n, tab, open }: { n: number; tab: string; open?: (tab?: string) => void }) {
+  if (!n || !open) return <>{n}</>;
   return (
-    <table class="txn-table">
-      <thead>
-        <tr>
-          <th>Transaction</th>
-          <th>Device</th>
-          <th>Why</th>
-          <th>Statement entries</th>
-        </tr>
-      </thead>
-      <tbody>
-        {props.items.map((it) => {
-          const loaded = open[it.uuid];
-          const choices = it.status === "ambiguous" ? it.candidates : loaded;
-          return (
-            <tr key={it.uuid}>
-              <td>
-                <div>
-                  {it.counterparty ?? "—"} · {fmtMoney(it.amount, it.currency)} {it.deposit ? "Cr" : "Dr"}
-                </div>
-                <div class="muted small">
-                  {it.entryDate} · {it.ledgerName ?? "?"}
-                  {it.accountTail ? ` ····${it.accountTail}` : ""}
-                  {it.reference ? ` · ref ${it.reference}` : ""}
-                </div>
-              </td>
-              <td>
-                {it.deviceName}
-                <div class="muted small">{companyName(it.company)}</div>
-              </td>
-              <td>{REASON_LABELS[it.reason ?? ""] ?? it.reason ?? it.status}</td>
-              <td>
-                {choices && choices.length === 0 && loaded && <span class="muted">No free entries within 7 days.</span>}
-                {choices?.map((e) => (
-                  <div key={e.id} class="btn-row">
-                    <TxnRef r={e} />
-                    <button class="link-btn" disabled={busy === it.uuid} title={txnRefText(e)} onClick={() => link(it, e)}>
-                      Link this
-                    </button>
-                  </div>
-                ))}
-                <div class="btn-row">
-                  {it.status !== "ambiguous" && !loaded && (
-                    <button class="link-btn" onClick={() => showCandidates(it.uuid)}>
-                      Link to an entry…
-                    </button>
-                  )}
-                  <button class="link-btn" disabled={busy === it.uuid} onClick={() => dismiss(it)}>
-                    Dismiss…
-                  </button>
-                </div>
-              </td>
-            </tr>
-          );
-        })}
-      </tbody>
-    </table>
+    <button class="link-btn" onClick={() => open(tab)} title="Open in Bank › Phone transactions">
+      {n}
+    </button>
   );
 }
 

@@ -62,6 +62,18 @@ export function ReviewLayout({
 
   useEffect(() => saveWidths(storageKey, w), [w]);
 
+  // On a narrow window (an ordinary laptop) the open source column would
+  // squeeze the entry — it slides over the entry instead of taking a column.
+  const [width, setWidth] = useState(0);
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => setWidth(el.clientWidth));
+    ro.observe(el);
+    setWidth(el.clientWidth);
+    return () => ro.disconnect();
+  }, []);
+
   const onPointerDown = (which: "list" | "source") => (e: PointerEvent) => {
     e.preventDefault();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -88,8 +100,9 @@ export function ReviewLayout({
   const toggleSource = () => setW((cur) => ({ ...cur, sourceOpen: !cur.sourceOpen }));
 
   const open = !!source && w.sourceOpen;
+  const overlay = open && width > 0 && width < w.list + w.source + MIN_DETAIL + 12 + 160;
   const cols = source
-    ? `${w.list}px 6px minmax(${MIN_DETAIL}px, 1fr) 6px ${open ? `${w.source}px` : "34px"}`
+    ? `${w.list}px 6px minmax(${MIN_DETAIL}px, 1fr) 6px ${open && !overlay ? `${w.source}px` : "34px"}`
     : `${w.list}px 6px minmax(${MIN_DETAIL}px, 1fr)`;
 
   return (
@@ -112,8 +125,14 @@ export function ReviewLayout({
             onPointerDown={open ? onPointerDown("source") : undefined}
             title={open ? "Drag to resize" : ""}
           />
+          {open && overlay && (
+            <button type="button" class="review-source-bar" onClick={toggleSource} title="Hide the source document">
+              <Icon name="chevronsRight" />
+              <span>Source document</span>
+            </button>
+          )}
           {open ? (
-            <div class="review-source open">
+            <div class={overlay ? "review-source open overlay" : "review-source open"} style={overlay ? { width: `${Math.min(w.source, width - 80)}px` } : undefined}>
               <div class="review-source-head">
                 <button type="button" class="icon-btn" onClick={toggleSource} title="Collapse the document" aria-label="Collapse the document">
                   <Icon name="chevronsRight" />

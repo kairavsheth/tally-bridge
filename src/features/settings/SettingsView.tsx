@@ -1155,14 +1155,14 @@ export const SETTINGS_SECTIONS: {
 const ALL_ITEMS = SETTINGS_SECTIONS.flatMap((g) => g.items);
 let lastSection: SettingsSectionId = "tally";
 
-function renderSection(id: SettingsSectionId) {
+function renderSection(id: SettingsSectionId, onOpenPhoneTxns?: (tab?: string) => void) {
   switch (id) {
     case "tally": return <TallyConnectionSection />;
     case "companies": return <CompaniesSection />;
     case "security": return <SecuritySection />;
     case "groups": return <GroupRolesSection />;
     case "intercompany": return <IntercompanyLinksSection />;
-    case "devices": return <DevicesView embedded />;
+    case "devices": return <DevicesView embedded onOpenPhoneTxns={onOpenPhoneTxns} />;
     case "bankSeed": return <BankSeedSection />;
     case "tradeDefaults": return <TradeDefaultsSection />;
     case "tradeImport":
@@ -1179,9 +1179,11 @@ function renderSection(id: SettingsSectionId) {
 export function SettingsView({
   section,
   onSection,
+  onOpenPhoneTxns,
 }: {
   section?: SettingsSectionId;
   onSection?: (s: SettingsSectionId) => void;
+  onOpenPhoneTxns?: (tab?: string) => void;
 }) {
   const [inner, setInner] = useState<SettingsSectionId>(lastSection);
   const active = section ?? inner;
@@ -1226,8 +1228,17 @@ export function SettingsView({
       return;
     } else return;
     e.preventDefault();
+    // Selection follows focus (like a tab list), so the focused item and the
+    // open section are never two different items.
+    open(ALL_ITEMS[n].id, false);
     focusItem(ALL_ITEMS[n].id);
   };
+
+  // A section opened from outside (an alert, Alt+M) moves the focus with it.
+  useEffect(() => {
+    if (!navRef.current?.contains(document.activeElement)) return;
+    focusItem(active);
+  }, [active]);
 
   const cur = ALL_ITEMS.find((x) => x.id === active) ?? ALL_ITEMS[0];
 
@@ -1271,7 +1282,7 @@ export function SettingsView({
           <h2>{cur.title}</h2>
           <p class="settings-pane-desc">{cur.desc}</p>
         </div>
-        <div key={cur.id}>{renderSection(cur.id)}</div>
+        <div key={cur.id}>{renderSection(cur.id, onOpenPhoneTxns)}</div>
       </div>
     </div>
   );

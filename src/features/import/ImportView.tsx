@@ -1,3 +1,4 @@
+import { formatDate } from "../../lib/format";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Combobox } from "../../components/Combobox";
@@ -78,7 +79,16 @@ interface Recon {
 export function ImportView({
   onSaved,
   embedded,
-}: { onSaved?: (fileHash: string) => void; embedded?: boolean } = {}) {
+  path,
+  onPickMany,
+}: {
+  onSaved?: (fileHash: string) => void;
+  embedded?: boolean;
+  /** Start on this file (the Bank › Import statement queue hands each one in). */
+  path?: string | null;
+  /** Several files picked at once: the page queues them (else the first is used). */
+  onPickMany?: (paths: string[]) => void;
+} = {}) {
   const dialogs = useDialogs();
   const [companies, setCompanies] = useState<TallyCompany[]>([]);
   const [company, setCompany] = useState("");
@@ -169,15 +179,25 @@ export function ImportView({
   }, [company]);
 
   const pickFile = async () => {
-    const selected = await open({
-      multiple: false,
-      title: "Select bank statement",
+    const picked = await open({
+      multiple: true,
+      title: "Select bank statements",
       filters: [
         { name: "Statement exports", extensions: ["csv", "txt", "tsv", "xls", "xlsx"] },
         { name: "All files", extensions: ["*"] },
       ],
     });
-    if (typeof selected !== "string") return;
+    const paths = Array.isArray(picked) ? picked : typeof picked === "string" ? [picked] : [];
+    if (!paths.length) return;
+    if (paths.length > 1 && onPickMany) return onPickMany(paths);
+    loadPath(paths[0]);
+  };
+
+  useEffect(() => {
+    if (path) loadPath(path);
+  }, [path]);
+
+  const loadPath = async (selected: string) => {
     setFilePath(selected);
     setPreview(null);
     setSaved(null);
@@ -670,7 +690,7 @@ export function ImportView({
                       onFocus={() => setActiveRow(i)}
                       onKeyDown={(e) => onRowKey(e, i)}
                     >
-                      <td>{r.txnDate}</td>
+                      <td>{formatDate(r.txnDate)}</td>
                       <td class="particulars">
                         {r.particulars}
                         {r.cardHolder && (
@@ -887,7 +907,7 @@ function EntryDetail({ state }: { state: LedgerEntryRow | "loading" | "missing" 
       <dt>Entry</dt>
       <dd>#{e.id} {e.deleted && <span class="pill pill-dup">deleted</span>}</dd>
       <dt>Date</dt>
-      <dd>{e.entryDate}</dd>
+      <dd>{formatDate(e.entryDate)}</dd>
       <dt>Amount</dt>
       <dd class={signed < 0 ? "amount-dr" : "amount-cr"}>{formatAmount(signed)}</dd>
       <dt>Debit</dt>

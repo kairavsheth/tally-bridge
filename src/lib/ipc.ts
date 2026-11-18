@@ -70,6 +70,8 @@ import type {
   IntercompanyLinkInput,
   IntercompanyScan,
   LedgerEntryRow,
+  StatementSummary,
+  MobileTxnRow,
   LedgerList,
   PushSummary,
   TallyConnection,
@@ -335,6 +337,11 @@ export function deleteEntry(entryId: number, comment: string): Promise<void> {
 }
 
 /** Void a whole imported statement; returns how many entries were voided. */
+/** Every imported statement, newest period first (Bank › Statements). */
+export function listStatements(): Promise<StatementSummary[]> {
+  return invoke("list_statements");
+}
+
 export function voidStatement(statementId: number, comment: string): Promise<number> {
   return invoke("void_statement", { statementId, comment });
 }
@@ -843,6 +850,11 @@ export function mobileBindAccount(
 /** Tied matches and unmatched / foreign-currency phone transactions. */
 export function mobileMatchWorkList(): Promise<MobileMatchItem[]> {
   return invoke("mobile_match_work_list");
+}
+
+/** Every phone transaction, newest first (at most 2,000). */
+export function mobileTxnList(): Promise<MobileTxnRow[]> {
+  return invoke("mobile_txn_list");
 }
 
 /** Free statement entries a transaction can be linked to by hand (its account, ±7 days). */

@@ -12,7 +12,7 @@ use crate::db::{cache, mobile as store, mobile_match, store as entries};
 use crate::error::{Error, Result};
 use crate::mobile::pairing;
 use crate::models::{
-    EntryRef, LinkGroupKind, MobileDevice, MobileMatchItem, MobilePairStart, MobilePairStatus, MobileSyncStatus, MobileUnboundAccount,
+    EntryRef, LinkGroupKind, MobileDevice, MobileMatchItem, MobilePairStart, MobilePairStatus, MobileSyncStatus, MobileTxnRow, MobileUnboundAccount,
 };
 use crate::state::AppState;
 use crate::sync::{self, identity, protocol::{AccountKind, BindingSource}};
@@ -242,6 +242,54 @@ pub async fn mobile_match_work_list(state: State<'_, AppState>) -> Result<Vec<Mo
                 ledger_name: w.ledger_name,
                 status: w.status,
                 reason: w.reason,
+            })
+        })
+        .collect()
+}
+
+/// Every phone transaction (newest first, at most 2,000) for Bank › Phone
+/// transactions.
+#[tauri::command]
+pub async fn mobile_txn_list(state: State<'_, AppState>) -> Result<Vec<MobileTxnRow>> {
+    let guard = state.db.lock().unwrap();
+    let conn = guard.as_ref().ok_or_else(locked)?;
+    let str_of = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+    store::txn_list(conn, 2000)?
+        .into_iter()
+        .map(|t| {
+            let input: serde_json::Value = serde_json::from_str(&t.input).unwrap_or_default();
+            let sms: serde_json::Value = t.sms.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+            let ledger_name = match &t.match_ledger_guid {
+                Some(g) => cache::ledger_name(conn, g)?,
+                None => None,
+            };
+            let matched_entry = match t.matched_entry_id {
+                Some(id) => entries::entry_ref(conn, id)?,
+                None => None,
+            };
+            Ok(MobileTxnRow {
+                given_name: str_of(&input, "givenName"),
+                notes: str_of(&input, "notes"),
+                sms: str_of(&sms, "body"),
+                sms_sender: str_of(&sms, "sender"),
+                uuid: t.uuid,
+                device_name: t.device_name,
+                company: t.company,
+                entry_date: t.entry_date,
+                txn_at: t.txn_at,
+                amount: t.amount,
+                deposit: t.deposit,
+                counterparty: t.counterparty,
+                reference: t.reference,
+                currency: t.currency,
+                institution: t.institution,
+                account_tail: t.account_tail,
+                ledger_name,
+                status: t.status,
+                reason: t.reason,
+                matched_entry,
+                matched_on: t.matched_on,
+                dismissed_comment: t.dismissed_comment,
             })
         })
         .collect()
