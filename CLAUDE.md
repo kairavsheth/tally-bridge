@@ -95,9 +95,9 @@ trades · Corporate actions · Push to Tally), **Audit** *(parked)* and
 and a bottom status bar (the page's key hints left, `Section › Page` right).
 Design: `docs/ui-rework-spec.md` (2026-11-17). Keys (a `window` keydown
 listener, so they work wherever focus is): **Ctrl+1…4** open a section (its
-last-used page); page access keys **Alt+S** Import statement, **Alt+E** the
-same page in expense-report mode (`BankImportPage`: a Statement / Expense
-report switch over `ImportView` / `ExpenseImportView`), **Alt+K** Passbook entry
+last-used page); page access keys **Alt+S** Import statement
+(`BankImportPage` over `ImportView`; the **Import Expense screen was removed**
+2026-11-18 — expenses arrive from the paired Kharcha phones), **Alt+K** Passbook entry
 (parked, `docs/manual-passbook-entry.md`), **Alt+D** (alias Alt+B) Daybook
 (`ClassifyBankView`, formerly "Classify Bank"), **Alt+P** Push to Tally,
 **Alt+T** Import trades, **Alt+N** Manual entry (`ManualTradeEntryView`: IPO /
@@ -292,6 +292,12 @@ mirrors this on the backend).
   the row right after a skipped run (accepted friction).
 
 ## Expense module — end-to-end flow
+
+> **UI removed (2026-11-18).** The Import Expense screen is gone — expenses
+> come from paired phones (*Mobile sync*). The `expense/` module stays: its
+> matching / routing is shared with mobile sync, and the
+> `import_expense_report` / `confirm_expense_import` commands are still
+> registered (no frontend caller) until a backend clean-up removes them.
 
 An expense report (from an expense-tracker app) carries the classification a
 bank statement lacks — which **home account** paid, plus category, tags and a

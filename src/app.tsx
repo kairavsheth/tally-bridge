@@ -20,7 +20,7 @@ import {
 import { CompanySetupView } from "./features/settings/CompanySetupView";
 import type { AuthStatus } from "./lib/types";
 import { UnlockView } from "./features/auth/UnlockView";
-import { BankImportPage, type ImportMode } from "./features/import/BankImportPage";
+import { BankImportPage } from "./features/import/BankImportPage";
 import { PassbookEntryView } from "./features/passbook/PassbookEntryView";
 import { AuditView } from "./features/audit/AuditView";
 import { ManualTradeEntryView } from "./features/trades/ManualTradeEntryView";
@@ -80,7 +80,7 @@ const SECTIONS: Section[] = [
     label: "Bank",
     ctrl: "1",
     items: [
-      { id: "import", label: "Import statement", access: "s", hint: "Alt+E expense report" },
+      { id: "import", label: "Import statement", access: "s" },
       { id: "passbook", label: "Passbook entry", access: "k", parked: true },
       { id: "bankClassify", label: "Daybook", access: "d", aliases: ["b"] },
       { id: "vouchers", label: "Push to Tally", access: "p" },
@@ -145,8 +145,6 @@ export function App() {
     audit: "audit",
     settings: "settings",
   });
-  /** Bank › Import statement's mode (statement file vs expense report). */
-  const [importMode, setImportMode] = useState<ImportMode>("statement");
   /** Settings' open section (deep links: alerts → Intercompany, Alt+M → devices). */
   const [settingsSection, setSettingsSection] = useState<SettingsSectionId | undefined>(undefined);
   // Bumped with each hand-off so Classify Trades / Daybook remount on the new filter.
@@ -266,12 +264,6 @@ export function App() {
       lock();
       return;
     }
-    if (k === "e") {
-      e.preventDefault();
-      setImportMode("expense");
-      go("import");
-      return;
-    }
     if (k === "m") {
       e.preventDefault();
       goSettings("devices");
@@ -280,7 +272,6 @@ export function App() {
     const target = MENU_ITEMS.find((m) => m.access && (m.access === k || m.aliases?.includes(k)));
     if (target) {
       e.preventDefault();
-      if (target.id === "import") setImportMode("statement");
       if (target.id === "settings") setSettingsSection(undefined);
       go(target.id);
     }
@@ -432,10 +423,7 @@ export function App() {
                         key={m.id}
                         class={screen === m.id ? "gateway-item active" : "gateway-item"}
                         aria-current={screen === m.id ? "page" : undefined}
-                        onClick={() => {
-                          if (m.id === "import") setImportMode("statement");
-                          go(m.id);
-                        }}
+                        onClick={() => go(m.id)}
                       >
                         <span>{withAccessKey(m.label, m.access)}</span>
                         {m.parked && <span class="gateway-tag">parked</span>}
@@ -455,7 +443,7 @@ export function App() {
         */}
         <main class={screen === "settings" ? "content content-fill" : "content"}>
           {screen === "import" && (
-            <BankImportPage mode={importMode} onMode={setImportMode} onSaved={openImportedStatement} />
+            <BankImportPage onSaved={openImportedStatement} />
           )}
           {screen === "passbook" && <PassbookEntryView />}
           {screen === "bankClassify" && (

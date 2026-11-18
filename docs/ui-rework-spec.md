@@ -28,7 +28,7 @@ entry, review, push), which is the main uniformity win.
 | Today | Moves to |
 | --- | --- |
 | Bank · Import Statement (Alt+S) | Bank › Import statement |
-| Bank · Import Expense (Alt+E) | Bank › Import statement, second mode "Expense report" (a two-way switch in the page header). Kept until mobile sync replaces it; then the switch is deleted. |
+| Bank · Import Expense (Alt+E) | **Removed** (Kishan, 2026-11-18): expenses now come from the paired Kharcha phones (Settings › Mobile devices). The backend commands stay for now — the `expense/` matching is shared with mobile sync. |
 | Bank · Classify Bank (Alt+B) | Bank › **Daybook** (same screen, renamed — the accountant's word) |
 | Bank · Push to Tally (Alt+P) | Bank › Push to Tally |
 | — | Bank › Passbook entry *(new, parked)* |
@@ -71,7 +71,7 @@ already know it and it costs nothing.
   | Ctrl+3 | Audit | | Alt+C | Trades › Classify trades |
   | Ctrl+4 / Alt+G | Settings | | Alt+A | Trades › Corporate actions |
   | Alt+S | Bank › Import statement | | Alt+U | Trades › Push to Tally |
-  | Alt+E | Bank › Import statement (expense mode) | | Alt+M | Settings › Mobile devices |
+  | | | | Alt+M | Settings › Mobile devices |
   | Alt+K | Bank › Passbook entry | | Alt+L | Lock |
   | Alt+D (and Alt+B) | Bank › Daybook | | | |
   | Alt+P | Bank › Push to Tally | | | |
@@ -174,7 +174,7 @@ actions. New layout — a **work inbox**:
 - `components/PageHeader.tsx`: `<header class="page-head">` with `h2`, an
   optional muted subtitle and a right-aligned actions slot.
 - `components/Segmented.tsx`: a two/three-way switch (`role="tablist"`,
-  ←/→ moves) used by Import statement (statement / expense), Manual entry,
+  ←/→ moves) used by Manual entry,
   the CA inbox filters and Push trades tabs.
 - `components/ParkedScreen.tsx`: the placeholder layout for parked pages.
 - Buttons: one primary per view; secondary actions as plain buttons; rarely
@@ -197,7 +197,7 @@ All build on the company-selection branch. WP1 lands first (it owns
 
 | WP | Content | Files | Size |
 | --- | --- | --- | --- |
-| 1 | Shell: sections, Gateway, keys, `navigate`, status bar; `PageHeader`, `Segmented`, `ParkedScreen`; Audit + Passbook placeholders; Import statement/expense switch | `app.tsx`, `components/*`, `features/audit/`, `features/passbook/`, `style.css` | complex |
+| 1 | Shell: sections, Gateway, keys, `navigate`, status bar; `PageHeader`, `Segmented`, `ParkedScreen`; Audit + Passbook placeholders; Import statement page | `app.tsx`, `components/*`, `features/audit/`, `features/passbook/`, `style.css` | complex |
 | 2 | Settings sub-menu + sections, Devices inside Settings | `features/settings/*`, `features/mobile/DevicesView.tsx` (header only) | simple |
 | 3 | Corporate actions inbox/detail/mapping split; Manual entry page | `features/corporateActions/*`, `features/trades/TradeImportView.tsx` | complex |
 | 4 | Uniformity: bank import → Daybook hand-off, implicit-date exemption, page headers/autofocus/empty states on bank + push pages | `features/import/ImportView.tsx`, `features/bank/*`, `features/vouchers/*` | simple |
