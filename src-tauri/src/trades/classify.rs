@@ -153,7 +153,7 @@ pub fn slots(g: &TradeGroupRow) -> Vec<SlotSpec> {
             roles: Vec::new(),
             label: "Company".into(),
             required: true,
-            query: Query { features: bag.build(), keywords: kw, required: vec![], exact: vec![] },
+            query: Query { features: bag.build(), keywords: kw, required: vec![], exact: vec![], facets: vec![] },
             // Stored by GUID; the command layer resolves the display name.
             current_id: g.company.clone(),
             current_name: g.company.clone(),
@@ -179,6 +179,7 @@ pub fn slots(g: &TradeGroupRow) -> Vec<SlotSpec> {
                 keywords,
                 required: req.iter().map(|r| r.to_string()).collect(),
                 exact: vec![],
+                facets: vec![],
             },
             current_id: cur.0.clone(),
             current_name: cur.1.clone(),
@@ -350,7 +351,7 @@ pub fn slots(g: &TradeGroupRow) -> Vec<SlotSpec> {
             roles: Vec::new(),
             label: format!("Expense ledger · {}", c.name),
             required: true,
-            query: Query { features: bag.build(), keywords: kw, required, exact: vec![] },
+            query: Query { features: bag.build(), keywords: kw, required, exact: vec![], facets: vec![] },
             current_id: c.ledger_guid.clone(),
             current_name: c.ledger_name.clone(),
         });
@@ -368,7 +369,7 @@ pub fn slots(g: &TradeGroupRow) -> Vec<SlotSpec> {
             roles: Vec::new(),
             label: "Godown (broker / demat)".into(),
             required: true,
-            query: Query { features: bag.build(), required: kw.clone(), keywords: kw, exact: vec![] },
+            query: Query { features: bag.build(), required: kw.clone(), keywords: kw, exact: vec![], facets: vec![] },
             current_id: g.godown_guid.clone(),
             current_name: g.godown_guid.as_ref().and(g.godown.clone()),
         });
@@ -393,7 +394,7 @@ pub fn slots(g: &TradeGroupRow) -> Vec<SlotSpec> {
             roles: Vec::new(),
             label: format!("Stock item · {}", t.symbol),
             required: true,
-            query: Query { features: bag.build(), keywords: kw, required: vec![], exact },
+            query: Query { features: bag.build(), keywords: kw, required: vec![], exact, facets: vec![] },
             // Assigned only once it has a GUID (the name alone defaults to the
             // symbol and is just a label).
             current_id: t.stock_item_guid.clone(),

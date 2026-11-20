@@ -233,7 +233,7 @@ pub(crate) struct Verdict {
 }
 
 pub(crate) fn scored(c: &Candidate, score: f32) -> Scored {
-    Scored { id: c.id.clone(), name: c.name.clone(), score, history: 0.0, name_match: 0.0, neighbours: 0 }
+    Scored { id: c.id.clone(), name: c.name.clone(), score, history: 0.0, name_match: 0.0, neighbours: 0, facet: 0.0, facet_basis: None }
 }
 
 pub(crate) fn learned_field(field: &str) -> &'static str {
@@ -316,6 +316,22 @@ pub(crate) fn decide(conn: &Connection, cache: &mut Cache, l: &Loaded, def: &Slo
                 let feasible = dc::feasible_types(&l.facts.kind, &feas);
                 let linked: Vec<String> =
                     dbd::links_for(conn, &l.facts.company, None)?.into_iter().map(|k| k.other_company).collect();
+                // Phone said "for my own company": a history-based
+                // cross-posting proposal is overruled (kept as a chip).
+                if l.ctx.on_behalf_of_self() && d.assigned.as_ref().is_some_and(|a| a.id == "crossPosting") {
+                    d.assigned = None;
+                    d.reason = "the phone says this was for this company — not proposing cross-posting".into();
+                }
+                if dc::direct_cash_contra(&l.ctx, &l.facts.kind, &feasible) {
+                    if let Some(c) = opts.iter().find(|o| o.id == "cashContra").cloned() {
+                        let top = scored(&c, 1.0);
+                        d.suggestions.retain(|s| s.id != c.id);
+                        d.suggestions.insert(0, top.clone());
+                        d.assigned = Some(top);
+                        d.confidence = 0.9;
+                        d.reason = "marked as a cash withdrawal on the phone".into();
+                    }
+                }
                 if let Some(target) = dc::direct_cross_post(&l.ctx, &l.facts.kind, &feasible, &linked) {
                     let name = cache.company_name(conn, &target)?;
                     let pick = opts.iter().find(|o| o.id == "crossPosting").cloned();
