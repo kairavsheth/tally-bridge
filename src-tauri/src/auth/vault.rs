@@ -83,9 +83,13 @@ pub struct EnrolledKey {
 
 impl Vault {
     pub fn load(path: &Path) -> Result<Self> {
-        let raw = std::fs::read_to_string(path)?;
+        Self::from_json(&std::fs::read_to_string(path)?)
+    }
+
+    /// Parse a vault from its JSON text (the file, or a backup's copy).
+    pub fn from_json(raw: &str) -> Result<Self> {
         let mut v: Vault =
-            serde_json::from_str(&raw).map_err(|e| Error::Auth(format!("corrupt vault: {e}")))?;
+            serde_json::from_str(raw).map_err(|e| Error::Auth(format!("corrupt vault: {e}")))?;
         if v.version > CURRENT_VERSION {
             return Err(Error::Auth(format!(
                 "vault version {} was written by a newer app version",
