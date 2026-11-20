@@ -20,6 +20,36 @@ pub struct TallyCompany {
     pub name: String,
 }
 
+/// Is Tally up, and are all of Tally Bridge's companies open in it?
+/// (`tally_status`; drives the "open these companies in Tally" alert.)
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TallyStatus {
+    /// `ready` (Tally answers), `launched` (we started it and it came up) or
+    /// `unreachable` (see `message`).
+    pub state: String,
+    /// Why Tally can't be used and what to do — set when `unreachable`.
+    pub message: Option<String>,
+    /// The configured endpoint, for messages.
+    pub endpoint: String,
+    /// Companies currently open (loaded) in Tally — empty when unreachable.
+    pub open_companies: Vec<TallyCompany>,
+    /// Tally Bridge companies that are **not** open in Tally (only meaningful
+    /// when Tally answered).
+    pub missing: Vec<TallyCompany>,
+}
+
+/// The company picker (initial setup, Settings → Companies): what Tally has
+/// open right now and which companies already belong to Tally Bridge.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyChoices {
+    pub open: Vec<TallyCompany>,
+    pub bridge: Vec<TallyCompany>,
+    /// Set when Tally couldn't be reached (then `open` is empty).
+    pub warning: Option<String>,
+}
+
 /// The configurable Tally connection (host + port). Blank values fall back to
 /// `localhost:9000` when the endpoint is built.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -377,6 +407,33 @@ pub struct ParsedStatement {
     pub warnings: Vec<String>,
 }
 
+/// One passbook line typed on Bank › Passbook entry (paise; exactly one of
+/// `withdrawal` / `deposit`). `balance` is the printed balance in the app's
+/// sign convention: positive in credit, negative when overdrawn.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PassbookRow {
+    pub date: NaiveDate,
+    pub particulars: String,
+    #[serde(default)]
+    pub reference: Option<String>,
+    #[serde(default)]
+    pub withdrawal: Option<i64>,
+    #[serde(default)]
+    pub deposit: Option<i64>,
+    #[serde(default)]
+    pub balance: Option<i64>,
+}
+
+/// The balance a passbook entry should open at (`passbook_opening`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PassbookOpening {
+    /// Statement sign (positive = credit balance); `None` when unknown.
+    pub expected_opening: Option<i64>,
+    pub warning: Option<String>,
+}
+
 // --- Import preview (enriched) ---------------------------------------------
 
 /// Outcome of confirming the statement's account against the chosen ledger.
@@ -710,6 +767,38 @@ pub struct LedgerEntryRow {
     /// `metadata.cardHolder`).
     #[serde(default)]
     pub card_holder: Option<String>,
+    /// The payee / payer read from the statement narration
+    /// (`daybook::narration::parse`), for the Daybook grid's first column.
+    #[serde(default)]
+    pub counterparty: Option<String>,
+}
+
+/// One imported statement, for the Bank › Statements list (coverage,
+/// what's left to do, and the place to void a wrong import).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatementSummary {
+    pub id: i64,
+    pub file_name: String,
+    /// The file hash as stored (a voided statement's is renamed); the
+    /// Daybook's `statement.fileHash` filter takes it as is.
+    pub file_hash: String,
+    /// Company GUID.
+    pub company: String,
+    pub bank_ledger_guid: String,
+    pub bank_ledger_name: Option<String>,
+    pub from_date: Option<NaiveDate>,
+    pub to_date: Option<NaiveDate>,
+    pub imported_at: String,
+    /// Active (not deleted) entries.
+    pub entries: i64,
+    /// Active entries already pushed to Tally.
+    pub pushed: i64,
+    /// Soft-deleted entries (skipped duplicates included).
+    pub deleted: i64,
+    pub overridden: bool,
+    pub voided: bool,
+    pub voided_comment: Option<String>,
 }
 
 /// The full original statement / expense detail behind a single entry, fetched
@@ -2613,6 +2702,39 @@ pub struct MobileUnboundAccount {
     pub proposed_ledger_name: Option<String>,
     /// Transactions waiting for the binding.
     pub txn_count: i64,
+}
+
+/// One phone transaction for Bank › Phone transactions (every state, newest
+/// first): what the phone sent, where it stands and what it is linked to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileTxnRow {
+    pub uuid: String,
+    pub device_name: String,
+    pub company: String,
+    pub entry_date: String,
+    /// Epoch milliseconds of the SMS / transaction.
+    pub txn_at: i64,
+    /// Absolute paise.
+    pub amount: i64,
+    pub deposit: bool,
+    pub counterparty: Option<String>,
+    pub given_name: Option<String>,
+    pub notes: Option<String>,
+    pub reference: Option<String>,
+    pub currency: String,
+    pub institution: Option<String>,
+    pub account_tail: Option<String>,
+    pub ledger_name: Option<String>,
+    /// unbound | pending | ambiguous | matched | unmatched | duplicate | ignored
+    pub status: String,
+    pub reason: Option<String>,
+    pub matched_entry: Option<EntryRef>,
+    pub matched_on: Option<String>,
+    pub dismissed_comment: Option<String>,
+    /// The SMS text, when the phone sent it.
+    pub sms: Option<String>,
+    pub sms_sender: Option<String>,
 }
 
 /// A phone transaction the desktop user has to resolve: a tied match or an

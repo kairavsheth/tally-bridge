@@ -20,11 +20,14 @@ CREATE TABLE settings (
 
 -- --- Tally masters cache -----------------------------------------------------
 
--- Companies by GUID. Upserted, never wiped: a company not currently loaded in
--- Tally keeps its last known name for display.
+-- Companies by GUID — only those the user chose to bring into Tally Bridge
+-- (setup / Settings → Companies), never every company open in Tally. A company
+-- removed from Bridge keeps its row with in_bridge = 0, so data booked under it
+-- still has a name to show; it is hidden from every picker and never fetched.
 CREATE TABLE tally_companies (
     guid TEXT PRIMARY KEY,
     name TEXT NOT NULL,
+    in_bridge INTEGER NOT NULL DEFAULT 1,
     fetched_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 

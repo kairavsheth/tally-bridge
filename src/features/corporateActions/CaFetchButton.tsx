@@ -61,7 +61,12 @@ export function CaFetchButton({
   return (
     <div class={compact ? "ca-fetch ca-fetch-compact" : "ca-fetch"}>
       <div class="ca-fetch-row">
-        <button type="button" onClick={run} disabled={busy}>
+        <button
+          type="button"
+          onClick={run}
+          disabled={busy}
+          title={noKeys ? "NSE securities need nothing. BSE-only securities need a free BharatStock API key (Settings › Corporate actions API)." : undefined}
+        >
           {busy ? "Fetching…" : "⟳ Fetch corporate actions"}
         </button>
         {busy && progress && (
@@ -72,8 +77,12 @@ export function CaFetchButton({
         {!busy && overview && (
           <span class="muted">
             {overview.lastRun ? `holdings since ${fmtDate(overview.lastRun)}` : `first fetch from ${fmtDate(overview.initialFrom)}`}
-            {" · "}
-            {overview.remainingRequests} request{overview.remainingRequests === 1 ? "" : "s"} left today
+            {overview.keys.length > 0 && (
+              <span title="BharatStock API requests (BSE-only securities)">
+                {" · "}
+                {overview.remainingRequests} BSE lookups left today
+              </span>
+            )}
             {overview.needsInput > 0 && (
               <>
                 {" · "}
@@ -89,9 +98,6 @@ export function CaFetchButton({
           </button>
         )}
       </div>
-      {noKeys && !error && (
-        <p class="warning">No BharatStock API key yet — add one in Settings → Corporate actions.</p>
-      )}
       {error && <p class="error">Corporate actions: {error}</p>}
       {result && (
         <div class={result.error ? "error" : result.complete ? "ca-fetch-ok" : "warning"}>

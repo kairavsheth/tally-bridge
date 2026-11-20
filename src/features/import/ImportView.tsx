@@ -1,3 +1,4 @@
+import { formatDate } from "../../lib/format";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Combobox } from "../../components/Combobox";
@@ -72,7 +73,26 @@ interface Recon {
   messages: string[];
 }
 
-export function ImportView() {
+/** `onSaved` receives the saved statement's file hash (the app then opens
+ *  Daybook filtered to it, as Import trades does for Classify trades);
+ *  `embedded` hides the title (the Bank › Import statement page shows it). */
+export function ImportView({
+  onSaved,
+  embedded,
+  path,
+  onPickMany,
+  preset,
+}: {
+  onSaved?: (fileHash: string) => void;
+  embedded?: boolean;
+  /** Start on this file (the Bank › Import statement queue hands each one in). */
+  path?: string | null;
+  /** Several files picked at once: the page queues them (else the first is used). */
+  onPickMany?: (paths: string[]) => void;
+  /** Review an already-built preview instead of a file (Bank › Passbook
+   *  entry): no file / account pickers, the same grid, checks and save. */
+  preset?: { preview: ImportPreview; onBack: () => void };
+} = {}) {
   const dialogs = useDialogs();
   const [companies, setCompanies] = useState<TallyCompany[]>([]);
   const [company, setCompany] = useState("");
@@ -163,15 +183,35 @@ export function ImportView() {
   }, [company]);
 
   const pickFile = async () => {
-    const selected = await open({
-      multiple: false,
-      title: "Select bank statement",
+    const picked = await open({
+      multiple: true,
+      title: "Select bank statements",
       filters: [
         { name: "Statement exports", extensions: ["csv", "txt", "tsv", "xls", "xlsx"] },
         { name: "All files", extensions: ["*"] },
       ],
     });
-    if (typeof selected !== "string") return;
+    const paths = Array.isArray(picked) ? picked : typeof picked === "string" ? [picked] : [];
+    if (!paths.length) return;
+    if (paths.length > 1 && onPickMany) return onPickMany(paths);
+    loadPath(paths[0]);
+  };
+
+  useEffect(() => {
+    if (path) loadPath(path);
+  }, [path]);
+
+  useEffect(() => {
+    if (!preset) return;
+    setPreview(preset.preview);
+    setDecisions(preset.preview.rows.map((r) => ({ skip: r.skip, comment: "", clearTransfer: false })));
+    setSaved(null);
+    setActiveRow(0);
+    // Land on the grid, ready for ↑/↓ / Space.
+    setTimeout(() => document.getElementById("prow-0")?.focus(), 0);
+  }, [preset?.preview]);
+
+  const loadPath = async (selected: string) => {
     setFilePath(selected);
     setPreview(null);
     setSaved(null);
@@ -506,6 +546,7 @@ export function ImportView() {
         rows,
       });
       setSaved(result);
+      onSaved?.(preview.fileHash);
     } catch (err) {
       setError(String(err));
     } finally {
@@ -558,9 +599,10 @@ export function ImportView() {
 
   return (
     <section class="import-screen">
-      <h2 class="screen-title">Import Bank Statement</h2>
+      {!embedded && <h2 class="screen-title">Import Bank Statement</h2>}
 
       {/* Inputs row — company, ledger, file side by side (wraps when narrow). */}
+      {!preset && (
       <div class="import-inputs">
         <div class="field">
           <label>Statement file</label>
@@ -609,8 +651,9 @@ export function ImportView() {
         </div>
 
       </div>
+      )}
 
-      {guess && filePath && (
+      {!preset && guess && filePath && (
         <AccountSuggestions guess={guess} company={company} ledger={ledgerGuid} onApply={applySuggestion} />
       )}
 
@@ -663,7 +706,7 @@ export function ImportView() {
                       onFocus={() => setActiveRow(i)}
                       onKeyDown={(e) => onRowKey(e, i)}
                     >
-                      <td>{r.txnDate}</td>
+                      <td>{formatDate(r.txnDate)}</td>
                       <td class="particulars">
                         {r.particulars}
                         {r.cardHolder && (
@@ -760,6 +803,11 @@ export function ImportView() {
             <Legend />
             <span class="hints">↑/↓ move · Space skip · Enter reason · O view link · Tab leaves grid</span>
             <span class="footer-spacer" />
+            {preset && !saved && (
+              <button type="button" disabled={busy} onClick={preset.onBack}>
+                ← Back to entry
+              </button>
+            )}
             {saved ? (
               <span class="success inline">
                 Saved {saved.saved}, skipped {saved.skipped}
@@ -880,7 +928,7 @@ function EntryDetail({ state }: { state: LedgerEntryRow | "loading" | "missing" 
       <dt>Entry</dt>
       <dd>#{e.id} {e.deleted && <span class="pill pill-dup">deleted</span>}</dd>
       <dt>Date</dt>
-      <dd>{e.entryDate}</dd>
+      <dd>{formatDate(e.entryDate)}</dd>
       <dt>Amount</dt>
       <dd class={signed < 0 ? "amount-dr" : "amount-cr"}>{formatAmount(signed)}</dd>
       <dt>Debit</dt>

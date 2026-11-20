@@ -56,6 +56,57 @@ pub struct Query {
     /// Compact strings that identify a candidate outright when its compact
     /// name equals one (e.g. a traded symbol vs. the Tally stock item).
     pub exact: Vec<String>,
+    /// Strong single inputs whose own past mappings vote on their own (see
+    /// [`Facet`]) — e.g. "category Food went to *Food Exps* 4 of 4 times".
+    pub facets: Vec<Facet>,
+}
+
+/// A **facet**: one input (or a few related ones) of the context, given its
+/// own say. The full-context kNN only hears an input through the whole
+/// vector's cosine, so a decisive input (the expense category, the payee's
+/// merchant key, "on behalf of" company) is diluted whenever the rest of the
+/// context differs (another account, amount band, channel …). A facet looks
+/// at the past decisions **through that input alone**:
+///
+/// * The query's and each example's features with a key starting with one of
+///   `keys` form two sub-vectors (re-normalised); their cosine is the facet
+///   similarity. Examples below `min_similarity` are ignored.
+/// * `scope` keys must agree **exactly** (same set of `scope`-prefixed
+///   features) — e.g. the direction, so a refund's category doesn't vote with
+///   the spends of that category. Neither side having them also agrees.
+/// * Each matching example adds `reward × similarity²` to its label (an
+///   other-company label only by name, at `name_transfer`). The facet's score
+///   for a label is its **smoothed share** of the facet's positive mass:
+///   `weight × vote / (positive mass + facet_prior)`, clamped to ±`weight`.
+///   One consistent past decision gives ½·weight, three ¾·weight, a category
+///   split 50/50 between two ledgers gives each about ½ of that — consistency
+///   and evidence both count, and no facet can outvote its weight.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Facet {
+    /// Shown in the reason ("category", "payee", …).
+    pub label: String,
+    /// The input's own text (e.g. the category name), for the reason.
+    pub value: String,
+    pub keys: Vec<String>,
+    pub scope: Vec<String>,
+    pub weight: f32,
+}
+
+impl Facet {
+    pub fn new(label: &str, value: &str, keys: &[&str], weight: f32) -> Self {
+        Facet {
+            label: label.into(),
+            value: value.trim().into(),
+            keys: keys.iter().map(|k| k.to_string()).collect(),
+            scope: Vec::new(),
+            weight,
+        }
+    }
+
+    pub fn scoped(mut self, scope: &[&str]) -> Self {
+        self.scope = scope.iter().map(|k| k.to_string()).collect();
+        self
+    }
 }
 
 /// One remembered human decision.
@@ -91,6 +142,11 @@ pub struct Config {
     pub max_suggestions: usize,
     /// Scores below this are not worth suggesting.
     pub min_suggestion: f32,
+    /// A facet only hears examples at least this similar on its own input.
+    pub facet_min_similarity: f32,
+    /// Smoothing mass of a facet's share (see [`Facet`]): with 1.0, one
+    /// past decision is worth half the facet's weight.
+    pub facet_prior: f32,
 }
 
 impl Default for Config {
@@ -107,6 +163,8 @@ impl Default for Config {
             auto_min_name: 0.75,
             max_suggestions: 5,
             min_suggestion: 0.08,
+            facet_min_similarity: 0.7,
+            facet_prior: 1.0,
         }
     }
 }
@@ -124,6 +182,13 @@ pub struct Scored {
     pub name_match: f32,
     /// Neighbours that voted for it.
     pub neighbours: usize,
+    /// Sum of the facets' shares for it (see [`Facet`]); may be negative.
+    #[serde(default)]
+    pub facet: f32,
+    /// The strongest supporting facet, for the reason ("category “Food” → 3
+    /// of 3 past decisions").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facet_basis: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -151,6 +216,7 @@ pub fn classify(query: &Query, candidates: &[Candidate], examples: &[Example], c
 
     let names = name_scores(query, candidates, cfg);
     let (votes, counts) = knn_votes(query, candidates, examples, cfg);
+    let facets = facet_votes(query, candidates, examples, cfg);
 
     let mut scored: Vec<Scored> = candidates
         .iter()
@@ -158,10 +224,12 @@ pub fn classify(query: &Query, candidates: &[Candidate], examples: &[Example], c
         .map(|(i, c)| Scored {
             id: c.id.clone(),
             name: c.name.clone(),
-            score: votes[i] + cfg.name_weight * names[i],
+            score: votes[i] + facets[i].0 + cfg.name_weight * names[i],
             history: votes[i],
             name_match: names[i],
             neighbours: counts[i],
+            facet: facets[i].0,
+            facet_basis: facets[i].1.clone(),
         })
         .collect();
     scored.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
@@ -175,7 +243,8 @@ pub fn classify(query: &Query, candidates: &[Candidate], examples: &[Example], c
         && top.score - second >= cfg.auto_min_margin
         && confidence >= cfg.auto_min_share
         && top.history >= 0.0
-        && (top.history > 0.0 || top.name_match >= cfg.auto_min_name);
+        && top.facet >= 0.0
+        && (top.history > 0.0 || top.facet > 0.0 || top.name_match >= cfg.auto_min_name);
 
     let reason = if top.score <= 0.0 {
         "no match in names or history".into()
@@ -199,6 +268,9 @@ fn explain(top: &Scored, sure: bool, margin: f32) -> String {
             top.neighbours,
             if top.neighbours == 1 { "" } else { "s" }
         ));
+    }
+    if let Some(b) = top.facet_basis.as_ref().filter(|_| top.facet > 0.0) {
+        parts.push(b.clone());
     }
     if top.name_match > 0.0 {
         parts.push(format!("name match {:.0}%", (top.name_match.min(1.0)) * 100.0));
@@ -279,6 +351,102 @@ pub fn nearest(features: &SparseVec, examples: &[Example], cfg: &Config) -> Vec<
     near
 }
 
+/// The features of `v` whose key starts with one of `keys`, re-normalised.
+fn sub_vector<'a>(v: &'a SparseVec, keys: &[String]) -> Vec<(&'a str, f32)> {
+    let picked: Vec<(&str, f32)> = v
+        .0
+        .iter()
+        .filter(|(k, _)| keys.iter().any(|p| k.starts_with(p.as_str())))
+        .map(|(k, w)| (k.as_str(), *w))
+        .collect();
+    let norm = picked.iter().map(|(_, w)| w * w).sum::<f32>().sqrt();
+    if norm == 0.0 {
+        return Vec::new();
+    }
+    picked.into_iter().map(|(k, w)| (k, w / norm)).collect()
+}
+
+/// Cosine of `q` (a re-normalised sub-vector) with `e`'s features under
+/// `keys` — one merge pass, no allocation (runs per example per facet).
+fn sub_cosine(q: &[(&str, f32)], e: &SparseVec, keys: &[String]) -> f32 {
+    let (mut i, mut dot, mut norm) = (0, 0f32, 0f32);
+    for (k, w) in e.0.iter().filter(|(k, _)| keys.iter().any(|p| k.starts_with(p.as_str()))) {
+        norm += w * w;
+        while i < q.len() && q[i].0 < k.as_str() {
+            i += 1;
+        }
+        if i < q.len() && q[i].0 == k.as_str() {
+            dot += q[i].1 * w;
+        }
+    }
+    if norm == 0.0 {
+        0.0
+    } else {
+        dot / norm.sqrt()
+    }
+}
+
+/// The `scope` feature keys of a vector.
+fn scope_keys<'a>(v: &'a SparseVec, scope: &'a [String]) -> impl Iterator<Item = &'a str> + 'a {
+    v.0.iter().map(|(k, _)| k.as_str()).filter(move |k| scope.iter().any(|p| k.starts_with(p.as_str())))
+}
+
+/// Per candidate: the summed facet score and the strongest facet's reason.
+fn facet_votes(query: &Query, candidates: &[Candidate], examples: &[Example], cfg: &Config) -> Vec<(f32, Option<String>)> {
+    let mut out: Vec<(f32, Option<String>, f32)> = vec![(0.0, None, 0.0); candidates.len()];
+    if query.facets.is_empty() || examples.is_empty() {
+        return out.into_iter().map(|(s, b, _)| (s, b)).collect();
+    }
+    let by_id: HashMap<&str, usize> = candidates.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
+    let by_name: HashMap<String, usize> =
+        candidates.iter().enumerate().map(|(i, c)| (clean::compact(&c.name), i)).collect();
+    for facet in query.facets.iter().filter(|f| f.weight > 0.0 && !f.keys.is_empty()) {
+        let q = sub_vector(&query.features, &facet.keys);
+        if q.is_empty() {
+            continue;
+        }
+        let q_scope: Vec<&str> = scope_keys(&query.features, &facet.scope).collect();
+        let mut vote = vec![0.0f32; candidates.len()];
+        let mut seen = vec![0usize; candidates.len()];
+        for e in examples {
+            if !facet.scope.is_empty() && !scope_keys(&e.features, &facet.scope).eq(q_scope.iter().copied()) {
+                continue;
+            }
+            let sim = sub_cosine(&q, &e.features, &facet.keys);
+            if sim < cfg.facet_min_similarity {
+                continue;
+            }
+            let target = by_id
+                .get(e.label_id.as_str())
+                .map(|i| (*i, 1.0))
+                .or_else(|| by_name.get(&clean::compact(&e.label_name)).map(|i| (*i, cfg.name_transfer)));
+            if let Some((i, factor)) = target {
+                vote[i] += e.weight * sim * sim * factor;
+                seen[i] += 1;
+            }
+        }
+        let mass: f32 = vote.iter().map(|v| v.max(0.0)).sum();
+        let total_seen: usize = seen.iter().sum();
+        for (i, v) in vote.iter().enumerate() {
+            if *v == 0.0 {
+                continue;
+            }
+            let share = (facet.weight * v / (mass + cfg.facet_prior)).clamp(-facet.weight, facet.weight);
+            out[i].0 += share;
+            if share > out[i].2 {
+                out[i].2 = share;
+                let what = if facet.value.is_empty() {
+                    facet.label.clone()
+                } else {
+                    format!("{} “{}”", facet.label, facet.value)
+                };
+                out[i].1 = Some(format!("{what} → this in {} of {} past decisions", seen[i], total_seen));
+            }
+        }
+    }
+    out.into_iter().map(|(s, b, _)| (s, b)).collect()
+}
+
 fn knn_votes(
     query: &Query,
     candidates: &[Candidate],
@@ -324,6 +492,7 @@ mod tests {
             keywords: clean::keywords(kw),
             required: required.iter().map(|s| s.to_string()).collect(),
             exact: vec![],
+            facets: vec![],
         }
     }
 
@@ -437,5 +606,80 @@ mod tests {
         let d = classify(&query("zzz", &[], SparseVec::default()), &c, &[], &Config::default());
         assert!(d.assigned.is_none());
         assert!(d.suggestions.is_empty());
+    }
+
+    /// A context sharing only its category with past decisions (another
+    /// account, channel, amount band …): the full-context kNN barely hears
+    /// it; the category facet does.
+    fn facet_ctx(cat: &str, dir: &str, others: &[&str]) -> SparseVec {
+        let mut b = FeatureBag::new();
+        b.text("cat", cat, 1.0).cat("dir", dir, 0.5);
+        for o in others {
+            b.cat(o, "x", 1.0);
+        }
+        b.build()
+    }
+
+    fn cat_query(dir: &str) -> Query {
+        Query {
+            features: facet_ctx("Food", dir, &["q1", "q2", "q3", "q4"]),
+            keywords: vec![],
+            required: vec![],
+            exact: vec![],
+            facets: vec![Facet::new("category", "Food", &["cat~"], 1.2).scoped(&["dir="])],
+        }
+    }
+
+    fn ex_for(label: &str, dir: &str, others: &[&str], weight: f32) -> Example {
+        Example {
+            features: facet_ctx("Food", dir, others),
+            label_id: format!("g-{label}"),
+            label_name: label.into(),
+            weight,
+        }
+    }
+
+    #[test]
+    fn category_facet_carries_its_past_mapping_through_a_different_context() {
+        let c = cands(&["Staff Welfare", "Rent", "Repairs"]);
+        let ex: Vec<Example> =
+            (0..3).map(|i| ex_for("Staff Welfare", "dr", &[["a", "b", "c"][i], "e1", "e2", "e3"], 1.0)).collect();
+        // Without the facet: the contexts are too far apart to vote.
+        let mut plain = cat_query("dr");
+        plain.facets.clear();
+        assert!(classify(&plain, &c, &ex, &Config::default()).assigned.is_none());
+        // With it: 3 consistent decisions → 1.2 × 3 / 4 = 0.9.
+        let d = classify(&cat_query("dr"), &c, &ex, &Config::default());
+        let a = d.assigned.expect("assigned by the category facet");
+        assert_eq!(a.name, "Staff Welfare");
+        assert!((a.facet - 0.9).abs() < 1e-4, "{a:?}");
+        assert!(d.reason.contains("category “Food” → this in 3 of 3"), "{}", d.reason);
+    }
+
+    #[test]
+    fn facet_scope_keeps_refunds_apart_and_splits_abstain() {
+        let c = cands(&["Staff Welfare", "Rent"]);
+        // Spends (dr) never vote for a refund (cr).
+        let ex: Vec<Example> = (0..3).map(|_| ex_for("Staff Welfare", "dr", &["e1"], 1.0)).collect();
+        let d = classify(&cat_query("cr"), &c, &ex, &Config::default());
+        assert!(d.suggestions.iter().all(|s| s.facet == 0.0));
+        // A category split evenly between two ledgers: each 1.2 × 2 / 5, no assignment.
+        let mut split = ex[..2].to_vec();
+        split.extend((0..2).map(|_| ex_for("Rent", "dr", &["e1"], 1.0)));
+        let d = classify(&cat_query("dr"), &c, &split, &Config::default());
+        assert!(d.assigned.is_none(), "{d:?}");
+        assert!((d.suggestions[0].facet - 0.48).abs() < 1e-4);
+        assert_eq!(d.suggestions.len(), 2);
+    }
+
+    #[test]
+    fn a_rejection_through_the_facet_blocks_auto_assignment() {
+        let c = cands(&["Staff Welfare", "Rent"]);
+        let mut ex = vec![ex_for("Staff Welfare", "dr", &["e1"], 1.0), ex_for("Staff Welfare", "dr", &["e2"], 1.0)];
+        ex.push(ex_for("Staff Welfare", "dr", &["e3"], -3.0));
+        let d = classify(&cat_query("dr"), &c, &ex, &Config::default());
+        assert!(d.assigned.is_none());
+        // Bounded: never beyond the facet's weight.
+        assert!(d.suggestions.iter().all(|s| s.facet >= -1.2));
     }
 }

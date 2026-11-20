@@ -1,3 +1,4 @@
+import { HelpToggle } from "../../components/Menu";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { Combobox, type ComboOption } from "../../components/Combobox";
 import { useDialogs } from "../../components/dialogs";
@@ -229,12 +230,14 @@ export function IpoTab({ onBooked }: { onBooked: (msg: string) => void }) {
   return (
     <div class="ca-ipo">
       <p class="placeholder small">
-        Pick the security from NSE's and BSE's lists (a newly listed company appears
-        once it's in NSE's list or has traded on BSE), then enter each company's allotment (an FPO or OFS is entered the same way). Each company books to
-        one stock item: the one Tally already has for the share (by ticker, else name) is pre-selected — e.g. a
-        pre-IPO off-market holding — else “create new” (created in Tally with its NSE / BSE tickers); either can
-        be changed. Each allotment books Shares / ETF Dr into a “date IPO” batch against the ledger
-        it was paid from — pushed from Push Trades to Tally.
+        Pick the share, then enter each company's allotment (FPOs and OFSs too).{" "}
+        <HelpToggle>
+          The share comes from NSE's and BSE's lists (a newly listed company appears once it's in NSE's list or has
+          traded on BSE). Each company books to one stock item: the one Tally already has for the share (by ticker,
+          else name) is pre-selected — e.g. a pre-IPO off-market holding — else a new one is created in Tally with its
+          NSE / BSE tickers; either can be changed. Each allotment books Shares / ETF Dr into a dated IPO batch
+          against the ledger it was paid from, and is pushed from Trades › Push to Tally.
+        </HelpToggle>
       </p>
       {error && <p class="error">{error}</p>}
 

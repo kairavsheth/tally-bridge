@@ -50,7 +50,6 @@ export function GroupRolesSection() {
 
   return (
     <>
-      <h3>Tally groups</h3>
       <p class="placeholder small">
         Tell the app which Tally groups hold which kind of account or stock — a group includes all of its
         subgroups. Dropdowns then offer only the relevant ledgers / stock items (e.g. only broker ledgers for

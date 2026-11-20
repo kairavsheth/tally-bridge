@@ -628,7 +628,7 @@ fn fresh_status(facts: &Facts, input: &Input, bound: bool) -> (&'static str, Opt
 }
 
 fn company_exists(conn: &Connection, guid: &str) -> Result<bool> {
-    Ok(conn.query_row("SELECT 1 FROM tally_companies WHERE guid = ?1", [guid], |_| Ok(())).optional()?.is_some())
+    Ok(conn.query_row("SELECT 1 FROM tally_companies WHERE guid = ?1 AND in_bridge = 1", [guid], |_| Ok(())).optional()?.is_some())
 }
 
 fn bound_ledger(conn: &Connection, device: &Device, f: &Facts) -> Result<Option<String>> {
@@ -1007,7 +1007,7 @@ pub fn reference_since(conn: &Connection, device: &Device, since: i64, limit: us
     drop(stmt);
 
     let companies: Vec<(String, String)> = tx
-        .prepare("SELECT guid, name FROM tally_companies ORDER BY guid")?
+        .prepare("SELECT guid, name FROM tally_companies WHERE in_bridge = 1 ORDER BY guid")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;
     let cseq = companies_seq(&tx, &companies)?;
@@ -1090,6 +1090,71 @@ pub struct UnboundAccount {
 
 /// The work list: stored phone proposals that failed auto-accept, plus tails
 /// with `unbound` transactions and no binding yet.
+/// Every (non-deleted) phone transaction, newest first, at most `limit` —
+/// the rows behind Bank › Phone transactions. The matched entry is resolved
+/// by the command layer.
+pub struct TxnListRow {
+    pub uuid: String,
+    pub device_name: String,
+    pub company: String,
+    pub entry_date: String,
+    pub txn_at: i64,
+    pub amount: i64,
+    pub deposit: bool,
+    pub counterparty: Option<String>,
+    pub reference: Option<String>,
+    pub currency: String,
+    pub institution: Option<String>,
+    pub account_tail: Option<String>,
+    pub match_ledger_guid: Option<String>,
+    pub status: String,
+    pub reason: Option<String>,
+    pub matched_entry_id: Option<i64>,
+    pub matched_on: Option<String>,
+    pub dismissed_comment: Option<String>,
+    pub input: String,
+    pub sms: Option<String>,
+}
+
+pub fn txn_list(conn: &Connection, limit: i64) -> Result<Vec<TxnListRow>> {
+    let rows = conn
+        .prepare(
+            "SELECT t.uuid, d.name, t.company, t.entry_date, t.txn_at, t.amount, t.deposit, t.counterparty,
+                    t.reference, t.currency, t.institution, t.account_tail, t.match_ledger_guid, t.status,
+                    t.status_reason, t.matched_entry_id, t.matched_on, t.dismissed_comment, t.input, t.sms
+               FROM mobile_txns t JOIN devices d ON d.id = t.device_id
+              WHERE t.deleted = 0 AND t.status <> 'rejected'
+              ORDER BY t.entry_date DESC, t.txn_at DESC, t.rowid DESC
+              LIMIT ?1",
+        )?
+        .query_map([limit], |r| {
+            Ok(TxnListRow {
+                uuid: r.get(0)?,
+                device_name: r.get(1)?,
+                company: r.get(2)?,
+                entry_date: r.get(3)?,
+                txn_at: r.get(4)?,
+                amount: r.get(5)?,
+                deposit: r.get::<_, i64>(6)? != 0,
+                counterparty: r.get(7)?,
+                reference: r.get(8)?,
+                currency: r.get(9)?,
+                institution: r.get(10)?,
+                account_tail: r.get(11)?,
+                match_ledger_guid: r.get(12)?,
+                status: r.get(13)?,
+                reason: r.get(14)?,
+                matched_entry_id: r.get(15)?,
+                matched_on: r.get(16)?,
+                dismissed_comment: r.get(17)?,
+                input: r.get(18)?,
+                sms: r.get(19)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 pub fn unbound_accounts(conn: &Connection) -> Result<Vec<UnboundAccount>> {
     let mut out: Vec<UnboundAccount> = Vec::new();
     {

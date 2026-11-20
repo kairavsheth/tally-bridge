@@ -37,7 +37,10 @@ import type {
   CaStockMapping,
   BalanceReeval,
   SetupResult,
+  CompanyChoices,
   CompanyList,
+  TallyStatus,
+  TallyCompany,
   ConfirmExpenseArgs,
   ConfirmImportArgs,
   EntryDetail,
@@ -47,6 +50,8 @@ import type {
   ExpenseImportOverrides,
   ExpenseImportPreview,
   ImportPreview,
+  PassbookOpening,
+  PassbookRow,
   ImportSaveResult,
   ConfirmTradeImportArgs,
   TallyMasterList,
@@ -67,6 +72,8 @@ import type {
   IntercompanyLinkInput,
   IntercompanyScan,
   LedgerEntryRow,
+  StatementSummary,
+  MobileTxnRow,
   LedgerList,
   PushSummary,
   TallyConnection,
@@ -132,6 +139,27 @@ export function removeEnrolledKey(id: string): Promise<AuthStatus> {
 /** Companies (GUID + current name). Every `company` argument below is a GUID. */
 export async function fetchCompanies(refresh = false): Promise<CompanyList> {
   const list = await invoke<CompanyList>("fetch_companies", { refresh });
+  rememberCompanies(list.companies);
+  return list;
+}
+
+/** Check Tally is running (`launch` starts it if not; may take ~60s). */
+export async function tallyStatus(launch: boolean): Promise<TallyStatus> {
+  const st = await invoke<TallyStatus>("tally_status", { launch });
+  rememberCompanies([...st.openCompanies, ...st.missing]);
+  return st;
+}
+
+/** Companies open in Tally now + the current Bridge set (may launch Tally). */
+export async function companyChoices(): Promise<CompanyChoices> {
+  const c = await invoke<CompanyChoices>("company_choices", {});
+  rememberCompanies([...c.open, ...c.bridge]);
+  return c;
+}
+
+/** REPLACE the whole Bridge company set. */
+export async function setBridgeCompanies(companies: TallyCompany[]): Promise<CompanyList> {
+  const list = await invoke<CompanyList>("set_bridge_companies", { companies });
   rememberCompanies(list.companies);
   return list;
 }
@@ -204,6 +232,27 @@ export function confirmImport(args: ConfirmImportArgs): Promise<ImportSaveResult
  * first transaction date; `leadingDuplicateNet` = net of its leading rows that
  * are already imported (paise, statement sign).
  */
+/** Bank › Passbook entry: the balance a passbook starting on `firstDate` should open at. */
+export function passbookOpening(
+  company: string,
+  bankLedgerGuid: string,
+  firstDate: string | null
+): Promise<PassbookOpening> {
+  return invoke("passbook_opening", { company, bankLedgerGuid, firstDate });
+}
+
+/** Bank › Passbook entry: preview typed rows exactly like a statement file
+ *  (save with `confirmImport`). */
+export function previewPassbook(
+  company: string,
+  bankLedgerGuid: string,
+  label: string | null,
+  opening: number | null,
+  rows: PassbookRow[]
+): Promise<ImportPreview> {
+  return invoke("preview_passbook", { company, bankLedgerGuid, label, opening, rows });
+}
+
 export function reevaluateBalance(
   company: string,
   bankLedgerGuid: string,
@@ -311,6 +360,11 @@ export function deleteEntry(entryId: number, comment: string): Promise<void> {
 }
 
 /** Void a whole imported statement; returns how many entries were voided. */
+/** Every imported statement, newest period first (Bank › Statements). */
+export function listStatements(): Promise<StatementSummary[]> {
+  return invoke("list_statements");
+}
+
 export function voidStatement(statementId: number, comment: string): Promise<number> {
   return invoke("void_statement", { statementId, comment });
 }
@@ -819,6 +873,11 @@ export function mobileBindAccount(
 /** Tied matches and unmatched / foreign-currency phone transactions. */
 export function mobileMatchWorkList(): Promise<MobileMatchItem[]> {
   return invoke("mobile_match_work_list");
+}
+
+/** Every phone transaction, newest first (at most 2,000). */
+export function mobileTxnList(): Promise<MobileTxnRow[]> {
+  return invoke("mobile_txn_list");
 }
 
 /** Free statement entries a transaction can be linked to by hand (its account, ±7 days). */

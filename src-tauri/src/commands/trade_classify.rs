@@ -843,7 +843,7 @@ mod tests {
 
     fn setup() -> Connection {
         let mut conn = crate::db::open_in_memory().unwrap();
-        db::cache::upsert_companies(
+        db::cache::set_bridge_companies(
             &conn,
             &[crate::models::TallyCompany { name: "Navin Hasmukhlal Desai".into(), guid: "co1".into() }],
         )

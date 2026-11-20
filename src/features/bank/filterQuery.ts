@@ -353,8 +353,21 @@ export function serializeClause(c: Clause): string {
 }
 
 /** A short, human label for a clause chip. */
+/** `statement.fileHash:<hash>` — "this one statement" (the import hand-off). */
+export function statementClause(fileHash: string): Clause {
+  return { field: "statement", op: "contains", key: "fileHash", value: fileHash, negate: false };
+}
+
+function isStatementFileClause(c: Clause): boolean {
+  return c.field === "statement" && c.key === "fileHash" && !c.negate && c.value.length >= 16;
+}
+
 export function clauseChipLabel(c: Clause): string {
   const not = c.negate ? "not " : "";
+  if (c.field === "statement" && c.key === "fileHash")
+    return c.value.startsWith("passbook:")
+      ? `${not}passbook entry ${c.value.slice(9, 17)}…`
+      : `${not}imported statement ${c.value.slice(0, 8)}…`;
   // Friendly concepts (direction/period/type/status) read as their label.
   const term = smartTerm(c.field, c.value, c.key);
   if (term) return `${not}${term.label}`;
@@ -390,6 +403,9 @@ export function implicitDateDefault(items: QueryItem[]): Clause | null {
   const hasText = items.some((i) => !isClause(i));
   const hasDateOrPeriod = clauses.some((c) => c.field === "date" || c.field === "period");
   if (hasDateOrPeriod) return null;
+  // One statement is already a bounded set (its own period) — a date window
+  // would hide an import of an older period.
+  if (clauses.some(isStatementFileClause)) return null;
   const empty = clauses.length === 0 && !hasText;
   return clause("period", empty ? "lastMonth" : "thisFY");
 }

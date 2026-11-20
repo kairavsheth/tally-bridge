@@ -1,4 +1,4 @@
-// Classify Bank (Alt+B) — the bank-entry auto-classification review screen
+// Daybook (Alt+D) — the bank-entry auto-classification review screen
 // (design: docs/daybook-classifier.md). It replaced the Day Book grid: every
 // imported entry is reviewed, edited, converted, deleted / restored (one by
 // one or in bulk) and its statement voided here.
@@ -15,6 +15,13 @@
 // rows (pre-decided) and one Convert applies it. Otherwise the type is
 // confirmed together with the entry's last row. Same keys as Classify Trades.
 //
+// Two views: the **grid** (default) — one compact row per entry with the
+// cleaned payee, an inline ledger picker (prefilled with the suggestion) and
+// narration, ✓ to accept; the easy 90 % never leave it. Enter opens the entry
+// in a drawer (over the grid, or pinned beside it) with every row, the type
+// change and the statement / similar decisions. The **detail** view is the
+// three-column list · entry · source layout.
+//
 // Bulk: tick entries in the list (Space on a list item, or "select all N
 // matching") → Accept all / Set ledger… / Set narration… over all of them;
 // every applied value is a decision the classifier learns from. The source
@@ -25,6 +32,8 @@ import { Btn } from "../../components/Button";
 import { Combobox, type ComboOption } from "../../components/Combobox";
 import { useDialogs } from "../../components/dialogs";
 import { Modal } from "../../components/Modal";
+import { MenuButton } from "../../components/Menu";
+import { formatDate, formatDateTime, signedRupee } from "../../lib/format";
 import { ReviewLayout } from "../../components/ReviewLayout";
 import { SlotRow, slotAcceptable, slotPending } from "../../components/SlotReview";
 import { SuggestionChips } from "../../components/SuggestionChips";
@@ -47,7 +56,6 @@ import {
   recordBankDecisions,
   restoreEntry,
   unreviewBankSlots,
-  voidStatement,
 } from "../../lib/ipc";
 import type {
   BankBulkAction,
@@ -83,6 +91,23 @@ import { savedQueryStore, type SavedQuery } from "./savedQueries";
 import { companyHue, typeRowClass } from "./transactionType";
 
 type Mode = "view" | "edit";
+type View = "grid" | "detail";
+
+/** Per-viewer conveniences (browser storage; may be unavailable). */
+function readPref(key: string, fallback: string): string {
+  try {
+    return localStorage.getItem(key) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+function writePref(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    /* ignore */
+  }
+}
 
 const saved = savedQueryStore("classifyBank");
 
@@ -108,32 +133,91 @@ const TYPE_LABEL: Record<BankEntryType, string> = {
   crossPosting: "Cross-posting",
 };
 
-const STATUS_PILL: Record<BankReviewStatus, string> = {
-  unclassified: "pill pill-new",
-  potential: "pill pill-fund",
-  toAssign: "pill pill-conflict",
-  toReview: "pill pill-dup",
-  reviewed: "pill pill-contra",
-  pushed: "pill pill-new",
-  deleted: "pill pill-dup",
+
+/** The four words a user sees (plus pushed / deleted / new). */
+const STATUS_LABEL: Record<BankReviewStatus, string> = {
+  unclassified: "New",
+  potential: "Waiting",
+  toAssign: "Needs ledger",
+  toReview: "Check",
+  reviewed: "Done",
+  pushed: "Pushed",
+  deleted: "Deleted",
 };
 
-const STATUS_LABEL: Record<BankReviewStatus, string> = {
-  unclassified: "new",
-  potential: "waiting for opposite",
-  toAssign: "to assign",
-  toReview: "to review",
-  reviewed: "reviewed",
-  pushed: "pushed",
-  deleted: "deleted",
+const STATUS_TITLE: Record<BankReviewStatus, string> = {
+  unclassified: "Not classified yet",
+  potential: "A transfer waiting for its other side (another account's statement)",
+  toAssign: "Something has no value yet — choose it",
+  toReview: "Filled in by the classifier — check and accept",
+  reviewed: "Accepted — ready to push",
+  pushed: "In Tally (read-only)",
+  deleted: "Deleted",
 };
+
+/** The one status word of an entry ("Needs ledger" only when the ledger is
+ *  what's missing; "Check type" when the classifier proposes a type change). */
+function statusWord(it: BankReviewItem | undefined): string {
+  if (!it) return "…";
+  if (it.status === "toAssign") {
+    const missing = it.slots.filter((s) => !s.hidden && s.required && !s.currentId && s.state !== "reviewed");
+    return missing.some((s) => s.field === "counterLedger" || s.field === "cashLedger") || !missing.length ? "Needs ledger" : "Needs input";
+  }
+  if (it.status === "toReview" && it.slots.some((s) => s.field === "type" && s.state === "conflict")) return "Check type";
+  return STATUS_LABEL[it.status];
+}
+
+const STATUS_CLASS: Record<BankReviewStatus, string> = {
+  unclassified: "st st-new",
+  potential: "st st-wait",
+  toAssign: "st st-need",
+  toReview: "st st-check",
+  reviewed: "st st-done",
+  pushed: "st st-pushed",
+  deleted: "st st-deleted",
+};
+
+/** Status tabs over the grid / list (counts are before the status filter). */
+const TABS: { id: string; label: string; statuses: string[] }[] = [
+  { id: "needs", label: "Needs you", statuses: ["toAssign", "toReview", "potential", "unclassified"] },
+  { id: "toAssign", label: "Needs ledger", statuses: ["toAssign"] },
+  { id: "toReview", label: "Check", statuses: ["toReview"] },
+  { id: "potential", label: "Waiting", statuses: ["potential"] },
+  { id: "reviewed", label: "Done", statuses: ["reviewed"] },
+  { id: "pushed", label: "Pushed", statuses: ["pushed"] },
+  { id: "all", label: "All", statuses: [] },
+];
+
+/** The slot a grid row edits inline: a normal entry's counterpart, a cash
+ *  contra's cash ledger. */
+const LEDGER_FIELDS = ["counterLedger", "cashLedger"];
+
+/** The decisions "accept" takes for an entry (what Shift+Enter takes). */
+function acceptDecisions(it: BankReviewItem): SlotDecision[] {
+  return it.slots
+    .filter((s) => !s.hidden)
+    .filter((s) => (s.field === "type" ? s.state !== "conflict" && slotPending(s) : slotAcceptable(s)))
+    .map((s) => ({ slot: s.slot, labelId: s.currentId, labelName: s.currentName, viaChip: false }));
+}
+
+/** Needs the drawer: a disagreement, a proposed type change, or a transfer
+ *  waiting for its other side. */
+function needsOpen(it: BankReviewItem | undefined): boolean {
+  if (!it) return true;
+  if (it.status === "potential" || it.slots.some((s) => !s.hidden && s.state === "conflict")) return true;
+  // Something other than the inline ledger has no value (a pair, a company…).
+  return it.slots.some((s) => !s.hidden && s.required && !s.currentId && s.state !== "reviewed" && !LEDGER_FIELDS.includes(s.field) && s.field !== "narration");
+}
+
+/** ✓ can take the row as it stands: nothing required is left empty. */
+function rowAcceptable(it: BankReviewItem): boolean {
+  const empty = it.slots.some((s) => !s.hidden && s.required && !s.currentId && s.state !== "reviewed" && s.field !== "narration");
+  return !empty && acceptDecisions(it).length > 0;
+}
 
 /** The query the screen opens with: just what still needs a human. */
 const review = (value: string) => ({ field: "review", op: "eq", key: null, value, negate: false });
-const DEFAULT_ITEMS: QueryItem[] = [review("toAssign"), review("toReview"), review("potential")];
-
-const rupees = (p: number) =>
-  (p / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const DEFAULT_ITEMS: QueryItem[] = [review("toAssign"), review("toReview"), review("potential"), review("unclassified")];
 
 /** Deposit (bank debited) = Cr on the statement. */
 const isDeposit = (e: LedgerEntryRow) => e.debitLocked && !e.creditLocked;
@@ -176,9 +260,11 @@ interface TypeChange {
   chips: Record<string, boolean>;
 }
 
-export function ClassifyBankView() {
+/** `initialItems` overrides the opening query (Import statement opens this
+ *  filtered to the just-saved statement). */
+export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] } = {}) {
   const dialogs = useDialogs();
-  const [items, setItems] = useState<QueryItem[]>(DEFAULT_ITEMS);
+  const [items, setItems] = useState<QueryItem[]>(initialItems ?? DEFAULT_ITEMS);
   const [rows, setRows] = useState<LedgerEntryRow[]>([]);
   const [reviewMap, setReviewMap] = useState<Record<number, BankReviewItem>>({});
   const [total, setTotal] = useState(0);
@@ -211,6 +297,24 @@ export function ClassifyBankView() {
   const listRef = useRef<HTMLDivElement>(null);
   const pendingDomFocus = useRef<"slot" | "list" | null>(null);
   const loadSeq = useRef(0);
+  // Grid (default) or the three-column detail view; the grid's drawer.
+  const [view, setViewState] = useState<View>(() => (readPref("classifyBank.view", "grid") === "detail" ? "detail" : "grid"));
+  const setView = (v: View) => {
+    setViewState(v);
+    writePref("classifyBank.view", v);
+  };
+  const [drawer, setDrawer] = useState(false);
+  const [pinned, setPinnedState] = useState(() => readPref("classifyBank.drawerPinned", "0") === "1");
+  const setPinned = (p: boolean) => {
+    setPinnedState(p);
+    writePref("classifyBank.drawerPinned", p ? "1" : "0");
+  };
+  const [sourceOpen, setSourceOpen] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  /** Ledger options per company for the grid's inline pickers. */
+  const [ledgerOpts, setLedgerOpts] = useState<Record<string, { ext: ComboOption[]; cash: ComboOption[] }>>({});
+  const ledgerAsked = useRef(new Set<string>());
+  const [rowBusy, setRowBusy] = useState<number | null>(null);
 
   /** Load (or append) a page; never-classified entries are classified first. */
   /** The list's query (the Day Book part) and its review-status filter. */
@@ -282,6 +386,12 @@ export function ClassifyBankView() {
     if (mode !== "view" || change) return;
     if (selected == null || !rows.some((r) => r.id === selected)) setSelected(rows[0]?.id ?? null);
   }, [rows]);
+
+  // On opening, the keyboard starts on the first row (not on the page itself).
+  useEffect(() => {
+    const at = document.activeElement;
+    if (selected != null && (at === rootRef.current || at === document.body)) domFocusEntry(selected);
+  }, [selected]);
 
   // Load the selected entry's review.
   useEffect(() => {
@@ -528,6 +638,7 @@ export function ClassifyBankView() {
 
   const startEdit = () => {
     if (!item || locked) return;
+    clearChecked();
     setDraft(
       Object.fromEntries(
         rowSlots.map((s) => [s.slot, s.field === "narration" ? (s.currentId === "stmt" ? "" : s.currentName ?? "") : s.currentId ?? ""])
@@ -583,7 +694,7 @@ export function ClassifyBankView() {
     if (!e) return;
     const reason = await dialogs.prompt({
       title: "Delete entry",
-      message: `Delete the ${rupees(e.amount)} entry of ${e.entryDate}?`,
+      message: `Delete the ${signedRupee(e.amount, isDeposit(e))} entry of ${formatDate(e.entryDate)}?`,
       placeholder: "Why is it being deleted…",
       required: true,
       danger: true,
@@ -614,6 +725,8 @@ export function ClassifyBankView() {
   // --- Bulk ---------------------------------------------------------------
 
   const toggleChecked = (id: number) => {
+    // A selection and an open edit never compete: ticking leaves edit mode.
+    if (mode === "edit") setMode("view");
     setMatchAll(false);
     setChecked((c) => {
       const n = new Set(c);
@@ -691,36 +804,110 @@ export function ClassifyBankView() {
     runBulk({ kind: "delete", reason }, "Delete", true);
   };
 
-  /** Void the open entry's whole statement (wrong account / wrong file). */
-  const voidOpenStatement = async () => {
-    if (!e) return;
-    const reason = await dialogs.prompt({
-      title: "Void whole statement",
-      message:
-        "Every entry of this entry's statement is deleted with the reason (links undone) and the file can be imported again. Refused if anything of it is pushed.",
-      placeholder: "Why is the statement being voided…",
-      required: true,
-      danger: true,
-      confirmLabel: "Continue",
-    });
-    if (reason === null) return;
-    const ok = await dialogs.confirm({
-      title: "Void whole statement",
-      message: "This deletes every entry of the statement. Continue?",
-      confirmLabel: "Void statement",
-      danger: true,
-    });
-    if (!ok) return;
-    setBusy(true);
+  // --- Grid -------------------------------------------------------------
+
+  // Ledger options for the inline pickers, per company of the loaded rows.
+  useEffect(() => {
+    for (const c of new Set(rows.map((r) => r.company))) {
+      if (ledgerAsked.current.has(c)) continue;
+      ledgerAsked.current.add(c);
+      fetchLedgers(c, false, false)
+        .then((r) => {
+          const ext = r.ledgers.filter((l) => !l.isBank && !l.isCash && l.linkGroup == null);
+          const cash = r.ledgers.filter((l) => l.isCash);
+          const opt = (l: { guid: string; name: string; parent: string | null }) => ({ value: l.guid, label: l.name, hint: l.parent });
+          setLedgerOpts((m) => ({ ...m, [c]: { ext: ext.map(opt), cash: cash.map(opt) } }));
+        })
+        .catch(() => ledgerAsked.current.delete(c));
+    }
+  }, [rows]);
+
+  /** Apply a fresh review to a row (and the open entry when it's the one). */
+  const applyRow = (d: BankEntryReview) => {
+    setReviewMap((m) => ({ ...m, [d.entry.id]: d.item }));
+    setRows((rs) => rs.map((r) => (r.id === d.entry.id ? d.entry : r)));
+    if (d.entry.id === selected) setDetail(d);
+    setLearnVersion((v) => v + 1);
+  };
+
+  /** Decisions on one grid row (not necessarily the open one). */
+  const rowDecide = async (id: number, decisions: SlotDecision[], msg: string): Promise<BankEntryReview | null> => {
+    if (!decisions.length) return null;
+    setRowBusy(id);
+    setError(null);
     try {
-      const n = await voidStatement(e.statementId, reason);
-      await load(0);
-      setNotice(`Statement voided — ${n} entr${n === 1 ? "y" : "ies"} deleted; the file can be imported again.`);
+      const d = await recordBankDecisions(id, decisions);
+      applyRow(d);
+      setNotice(msg);
+      return d;
     } catch (err) {
       setError(String(err));
+      return null;
     } finally {
-      setBusy(false);
+      setRowBusy(null);
     }
+  };
+
+  /** ✓ on a row: accept what it shows, then move to the next row needing work.
+   *  A row with a disagreement or a waiting transfer opens instead. */
+  const rowAccept = async (r: LedgerEntryRow) => {
+    const it = reviewMap[r.id];
+    if (!it || r.deleted || r.tallyVoucherId) return;
+    if (needsOpen(it)) return openDrawer(r.id);
+    const decisions = acceptDecisions(it);
+    if (!rowAcceptable(it)) {
+      setNotice(it.status === "toAssign" ? "Choose a ledger first (L), or open the entry (Enter)." : "Nothing to accept.");
+      return;
+    }
+    const d = await rowDecide(r.id, decisions, "Accepted.");
+    if (d && d.item.status === "reviewed") {
+      const n = nextPending(r.id);
+      if (n != null) {
+        pendingDomFocus.current = "list";
+        setSelected(n);
+        domFocusEntry(n);
+      }
+    } else if (d) {
+      domFocusEntry(r.id);
+    }
+  };
+
+  /** The inline ledger picked: a decision on that slot (reviewed + learned). */
+  const rowLedger = async (r: LedgerEntryRow, slot: ReviewSlot, value: string, label: string) => {
+    if (!value || value === slot.currentId) return;
+    const viaChip = slot.suggestions.some((c) => c.id === value);
+    await rowDecide(r.id, [{ slot: slot.slot, labelId: value, labelName: label, viaChip }], `Ledger set to ${label} — the classifier learns from it.`);
+    domFocusEntry(r.id);
+  };
+
+  /** The inline narration committed (blank = keep the statement narration). */
+  const rowNarration = async (r: LedgerEntryRow, slot: ReviewSlot, text: string) => {
+    const t = text.trim();
+    const id = t ? `n:${t}` : "stmt";
+    if (id === slot.currentId) return;
+    await rowDecide(r.id, [{ slot: slot.slot, labelId: id, labelName: t, viaChip: false }], "Narration saved.");
+  };
+
+  const openDrawer = (id: number) => {
+    if (selected !== id) {
+      pendingDomFocus.current = "slot";
+      select(id);
+    } else {
+      const first = navSlots.find(slotPending) ?? navSlots[0];
+      if (first) focusSlot(first.slot, true);
+    }
+    setDrawer(true);
+  };
+  const closeDrawer = () => {
+    if (mode !== "view" || change) cancel();
+    setDrawer(false);
+    if (selected != null) domFocusEntry(selected);
+  };
+
+  /** Switch the status tab: replaces the review chips, keeps the rest. */
+  const setTab = (statuses: string[]) => {
+    const { rest } = splitReview(items);
+    setItems([...rest, ...statuses.map(review)]);
   };
 
   // --- Keyboard -----------------------------------------------------------
@@ -733,13 +920,19 @@ export function ClassifyBankView() {
       cancel();
       return;
     }
+    if (ev.key === "Escape" && view === "grid" && drawer && !typing) {
+      ev.preventDefault();
+      closeDrawer();
+      return;
+    }
     if (change && ev.key === "Enter" && !typing && !t.closest("button")) {
       ev.preventDefault();
       applyChange();
       return;
     }
     if (typing || mode !== "view" || change || ev.altKey || ev.metaKey || busy) return;
-    const inList = t.closest<HTMLElement>(".review-item");
+    const inList = t.closest<HTMLElement>(".review-item, .dg-row");
+    const inGrid = !!t.closest(".dg-row");
     const rowEl = t.closest<HTMLElement>("[data-slot]");
     const focused = rowEl ? navSlots.find((x) => x.slot === rowEl.dataset.slot) : undefined;
     const moveSlot = (d: number) => {
@@ -762,6 +955,17 @@ export function ClassifyBankView() {
     } else if (inList && ev.key === " ") {
       ev.preventDefault();
       if (selected != null) toggleChecked(selected);
+    } else if (inGrid && ev.key === "Enter") {
+      ev.preventDefault();
+      if (selected != null) openDrawer(selected);
+    } else if (inGrid && (ev.key === "a" || ev.key === "A")) {
+      ev.preventDefault();
+      const r = rows.find((x) => x.id === selected);
+      if (r) rowAccept(r);
+    } else if (inGrid && /^[lLnN]$/.test(ev.key)) {
+      ev.preventDefault();
+      const cell = ev.key.toLowerCase() === "l" ? ".dg-ledger input" : ".dg-narr input";
+      listRef.current?.querySelector<HTMLInputElement>(`[data-entry="${selected}"] ${cell}`)?.focus();
     } else if (inList && ev.key === "Enter") {
       ev.preventDefault();
       const first = navSlots.find(slotPending) ?? navSlots[0];
@@ -807,39 +1011,42 @@ export function ClassifyBankView() {
   const count = (s: BankReviewStatus) => counts.find((c) => c.status === s)?.count ?? 0;
   const dateHint = implicitDateDefaultLabel(items);
 
-  // Infinite scroll: the list column (`.review-list`) is the scroller.
+  // Infinite scroll: the grid's scroller, or the list column (`.review-list`).
   useEffect(() => {
-    const el = listRef.current?.parentElement;
+    const el = view === "grid" ? scrollRef.current : listRef.current?.parentElement;
     if (!el) return;
     const onScroll = () => {
       if (!loading && rows.length < total && el.scrollTop + el.clientHeight > el.scrollHeight - 400) load(rows.length);
     };
     el.addEventListener("scroll", onScroll);
     return () => el.removeEventListener("scroll", onScroll);
-  }, [loading, rows.length, total]);
+  }, [loading, rows.length, total, view]);
+
+  const bulkBar =
+    rows.length > 0 ? (
+      <BulkBar
+        count={bulkCount}
+        total={total}
+        loaded={rows.length}
+        allLoaded={allLoadedChecked}
+        matchAll={matchAll}
+        busy={busy}
+        onToggleLoaded={() => (allLoadedChecked || matchAll ? clearChecked() : setChecked(new Set(rows.map((r) => r.id))))}
+        onMatchAll={() => setMatchAll(true)}
+        onClear={clearChecked}
+        onAccept={() => runBulk({ kind: "acceptAll" }, "Accept all")}
+        onLedger={() => setBulkModal("ledger")}
+        onNarration={() => setBulkModal("narration")}
+        onCrossPost={() => setBulkModal("crossPost")}
+        onRegular={() => runBulk({ kind: "convertRegular" }, "Convert to regular")}
+        onDelete={bulkDelete}
+        onRestore={() => runBulk({ kind: "restore" }, "Restore")}
+      />
+    ) : null;
 
   const list = (
-    <div ref={listRef} class="bank-review-list">
-      {rows.length > 0 && (
-        <BulkBar
-          count={bulkCount}
-          total={total}
-          loaded={rows.length}
-          allLoaded={allLoadedChecked}
-          matchAll={matchAll}
-          busy={busy}
-          onToggleLoaded={() => (allLoadedChecked || matchAll ? clearChecked() : setChecked(new Set(rows.map((r) => r.id))))}
-          onMatchAll={() => setMatchAll(true)}
-          onClear={clearChecked}
-          onAccept={() => runBulk({ kind: "acceptAll" }, "Accept all")}
-          onLedger={() => setBulkModal("ledger")}
-          onNarration={() => setBulkModal("narration")}
-          onCrossPost={() => setBulkModal("crossPost")}
-          onRegular={() => runBulk({ kind: "convertRegular" }, "Convert to regular")}
-          onDelete={bulkDelete}
-          onRestore={() => runBulk({ kind: "restore" }, "Restore")}
-        />
-      )}
+    <div ref={view === "detail" ? listRef : undefined} class="bank-review-list">
+      {bulkBar}
       {rows.length === 0 && (
         <p class="placeholder review-empty">{loading ? "Classifying…" : "Nothing matches the filter — all caught up?"}</p>
       )}
@@ -869,11 +1076,13 @@ export function ClassifyBankView() {
                     toggleChecked(r.id);
                   }}
                 />
-                {r.entryDate} · <span class={cr ? "amt-cr" : "amt-dr"}>₹{rupees(r.amount)} {cr ? "Cr" : "Dr"}</span>
+                {formatDate(r.entryDate)} · <span class={cr ? "amt-cr" : "amt-dr"}>{signedRupee(r.amount, cr)}</span>
               </span>
               <ReviewTags item={it} />
             </div>
-            <div class="ri-main">{r.narration || r.statementNarration || "—"}</div>
+            <div class="ri-main" title={r.statementNarration ?? undefined}>
+              {r.counterparty || r.narration || r.statementNarration || "—"}
+            </div>
             <div class="ri-sub">
               <span class="company-chip" style={`--hue:${companyHue(r.company)}`}>
                 {companyName(r.company)}
@@ -940,9 +1149,10 @@ export function ClassifyBankView() {
       <div class="review-entry-head">
         <div>
           <div class="ri-title">
-            {e.entryDate} ·{" "}
+            {e.counterparty && <span class="ri-payee">{e.counterparty} · </span>}
+            {formatDate(e.entryDate)} ·{" "}
             <span class={isDeposit(e) ? "amt-cr" : "amt-dr"}>
-              ₹{rupees(e.amount)} {isDeposit(e) ? "Cr (deposit)" : "Dr (withdrawal)"}
+              {signedRupee(e.amount, isDeposit(e))} {isDeposit(e) ? "received" : "paid"}
             </span>
           </div>
           <div class="hints">
@@ -958,7 +1168,9 @@ export function ClassifyBankView() {
         </div>
         <span class="footer-spacer" />
         <span class="pill pill-soft">{TYPE_LABEL[item.entryType]}</span>
-        <span class={STATUS_PILL[item.status]}>{STATUS_LABEL[item.status]}</span>
+        <span class={STATUS_CLASS[item.status]} title={STATUS_TITLE[item.status]}>
+          {statusWord(item)}
+        </span>
       </div>
 
       {detail?.partner && <PartnerLine partner={detail.partner} kind={item.entryType} />}
@@ -1011,27 +1223,23 @@ export function ClassifyBankView() {
           ) : change ? null : mode === "view" ? (
             <>
               <div class="btn-group">
-                <Btn icon="trash" variant="danger" collapse disabled={busy} onClick={remove} title="Delete this entry (reason required)">
-                  Delete
-                </Btn>
-                <Btn icon="refresh" collapse disabled={busy} onClick={rerun} title="Re-classify the rows not yet reviewed">
-                  Re-classify
-                </Btn>
-                <Btn
-                  icon="trash"
-                  variant="danger"
-                  collapse
-                  disabled={busy || e.isMirror}
-                  onClick={voidOpenStatement}
-                  title="Void this entry's whole statement (wrong account / wrong file) — reason required"
-                >
-                  Void statement…
-                </Btn>
-                {item.slots.some((s) => s.state === "reviewed") && (
-                  <Btn icon="undo" collapse disabled={busy} onClick={() => unreview(null)} title="Remove every reviewed mark on this entry">
-                    Un-review all
-                  </Btn>
-                )}
+                <MenuButton
+                  label="⋯ More"
+                  up
+                  align="left"
+                  disabled={busy}
+                  title="More actions on this entry"
+                  items={[
+                    { label: "Re-classify", onSelect: rerun, title: "Re-classify the rows not yet reviewed" },
+                    {
+                      label: "Un-review all",
+                      onSelect: () => unreview(null),
+                      disabled: !item.slots.some((s) => s.state === "reviewed"),
+                      title: "Remove every reviewed mark on this entry",
+                    },
+                    { label: "Delete entry…", onSelect: remove, danger: true, separator: true, title: "Delete this entry (reason required)" },
+                  ]}
+                />
                 <ChangeTypeMenu
                   current={item.entryType}
                   feasible={detail?.feasibleTypes ?? []}
@@ -1063,9 +1271,274 @@ export function ClassifyBankView() {
     </div>
   );
 
+  const { statuses: curStatuses } = splitReview(items);
+  const curKey = [...curStatuses].sort().join(",");
+  const activeTab = TABS.find((t) => [...t.statuses].sort().join(",") === curKey)?.id ?? null;
+  const tabCount = (t: (typeof TABS)[number]) =>
+    t.statuses.length ? t.statuses.reduce((n, st) => n + count(st as BankReviewStatus), 0) : counts.reduce((n, c) => n + c.count, 0);
+
+  const tabs = (
+    <div class="tabs daybook-tabs" role="tablist">
+      {TABS.map((t) => (
+        <button
+          key={t.id}
+          role="tab"
+          aria-selected={activeTab === t.id}
+          class={activeTab === t.id ? "tab active" : "tab"}
+          onClick={() => setTab(t.statuses)}
+        >
+          {t.label} <span class="tab-count">{tabCount(t)}</span>
+        </button>
+      ))}
+      <span class="footer-spacer" />
+      <span class="hints" title={`The classifier has learned from ${learned} decision${learned === 1 ? "" : "s"}`}>
+        {rows.length < total ? `${rows.length} of ${total}` : total} shown{dateHint && ` · ${dateHint}`}
+      </span>
+      <div class="segmented view-toggle" role="group" aria-label="View">
+        <button class={view === "grid" ? "segmented-item active" : "segmented-item"} onClick={() => setView("grid")} title="One row per entry — accept the easy ones in place">
+          Grid
+        </button>
+        <button class={view === "detail" ? "segmented-item active" : "segmented-item"} onClick={() => setView("detail")} title="List · entry · statement in three columns">
+          Detail
+        </button>
+      </div>
+    </div>
+  );
+
+  const ledgerCell = (r: LedgerEntryRow, it: BankReviewItem | undefined) => {
+    const slot = it?.slots.find((x) => !x.hidden && LEDGER_FIELDS.includes(x.field));
+    const ro = r.deleted || !!r.tallyVoucherId;
+    if (!slot || !it) {
+      const other = (r.debitLocked ? r.creditLedgerName : r.debitLedgerName) ?? null;
+      const t = TYPE_LABEL[(it?.entryType ?? r.entryType) as BankEntryType] ?? r.entryType;
+      return (
+        <span class="dg-ro" title={other ?? undefined}>
+          {it?.status === "potential" ? "Waiting for the other side" : other ? `${t} · ${other}` : t}
+        </span>
+      );
+    }
+    const base = slot.field === "cashLedger" ? ledgerOpts[r.company]?.cash : ledgerOpts[r.company]?.ext;
+    const sugg = new Map(slot.suggestions.map((c) => [c.id, c]));
+    const opts: ComboOption[] = [
+      ...slot.suggestions.map((c) => ({ value: c.id, label: c.name, hint: `${Math.round(c.score * 100)}%` })),
+      ...(base ?? []).filter((o) => !sugg.has(o.value)),
+    ];
+    if (slot.currentId && !opts.some((o) => o.value === slot.currentId)) {
+      opts.unshift({ value: slot.currentId, label: slot.currentName ?? slot.currentId, hint: null });
+    }
+    const auto = slot.state === "auto" && slot.currentId;
+    return (
+      <div class="dg-ledger">
+        <Combobox
+          options={opts}
+          value={slot.currentId ?? ""}
+          disabled={ro || rowBusy === r.id}
+          placeholder={slot.suggestions.length ? `Suggested: ${slot.suggestions[0].name}` : "Choose ledger…"}
+          emptyText="No ledgers cached — refresh"
+          onRefresh={() => {
+            ledgerAsked.current.delete(r.company);
+            fetchLedgers(r.company, false, true).then(() => setRows((x) => [...x]));
+          }}
+          onChange={(v) => rowLedger(r, slot, v, opts.find((o) => o.value === v)?.label ?? v)}
+        />
+        {auto && <span class="dg-conf" title={slot.reason ?? "Filled in by the classifier"}>auto · {Math.round(slot.confidence * 100)}%</span>}
+        {slot.state === "conflict" && <span class="dg-conf warn" title={slot.reason ?? ""}>disagrees</span>}
+      </div>
+    );
+  };
+
+  const narrCell = (r: LedgerEntryRow, it: BankReviewItem | undefined) => {
+    const slot = it?.slots.find((x) => !x.hidden && x.field === "narration");
+    const ro = !slot || r.deleted || !!r.tallyVoucherId;
+    const text = slot ? (slot.currentId === "stmt" || !slot.currentId ? "" : slot.currentName ?? "") : r.narration;
+    return (
+      <div class="dg-narr">
+        <input
+          key={`${r.id}:${slot?.currentId ?? ""}`}
+          type="text"
+          class="slot-text"
+          defaultValue={text}
+          disabled={ro || rowBusy === r.id}
+          placeholder={r.statementNarration ? "(statement narration)" : "Narration…"}
+          title={r.statementNarration ? `Blank keeps the statement narration: ${r.statementNarration}` : undefined}
+          onKeyDown={(ev) => {
+            if (ev.key === "Enter") {
+              ev.preventDefault();
+              (ev.target as HTMLInputElement).blur();
+            } else if (ev.key === "Escape") {
+              (ev.target as HTMLInputElement).value = text;
+              (ev.target as HTMLInputElement).blur();
+            }
+          }}
+          onBlur={(ev) => slot && rowNarration(r, slot, (ev.target as HTMLInputElement).value)}
+        />
+      </div>
+    );
+  };
+
+  const grid = (
+    <div class="dg-scroll" ref={scrollRef}>
+      {bulkBar}
+      <table class="dg-table">
+        <colgroup>
+          <col class="c-check" />
+          <col class="c-date" />
+          <col class="c-payee" />
+          <col class="c-co" />
+          <col class="c-amt" />
+          <col class="c-ledger" />
+          <col class="c-narr" />
+          <col class="c-status" />
+          <col class="c-act" />
+        </colgroup>
+        <thead>
+          <tr>
+            <th />
+            <th>Date</th>
+            <th>Payee</th>
+            <th>Co.</th>
+            <th class="num">Amount</th>
+            <th>Ledger</th>
+            <th>Narration</th>
+            <th>Status</th>
+            <th />
+          </tr>
+        </thead>
+        <tbody ref={view === "grid" ? (listRef as unknown as { current: HTMLTableSectionElement | null }) : undefined}>
+          {rows.map((r) => {
+            const it = reviewMap[r.id];
+            const cr = isDeposit(r);
+            const st = it?.status ?? "unclassified";
+            const ro = r.deleted || !!r.tallyVoucherId;
+            return (
+              <tr
+                key={r.id}
+                data-entry={r.id}
+                tabIndex={r.id === selected ? 0 : -1}
+                aria-selected={r.id === selected}
+                class={`dg-row ${typeRowClass(r.entryType)}${r.id === selected ? " active" : ""}${r.deleted ? " row-skip" : ""}${
+                  matchAll || checked.has(r.id) ? " checked" : ""
+                }`}
+                onClick={() => select(r.id)}
+                onDblClick={() => openDrawer(r.id)}
+              >
+                <td>
+                  <input
+                    type="checkbox"
+                    tabIndex={-1}
+                    checked={matchAll || checked.has(r.id)}
+                    title="Select for a bulk action (Space)"
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      toggleChecked(r.id);
+                    }}
+                  />
+                </td>
+                <td class="dg-date">{formatDate(r.entryDate)}</td>
+                <td class="dg-payee" title={r.statementNarration ?? undefined}>
+                  <div class="dg-payee-name">
+                    {r.counterparty || r.expense?.givenName || r.narration || "—"}
+                    {isFromPhone(r) && (
+                      <span class="dg-phone" title="Details from the phone">
+                        📱{r.expense?.givenName && r.expense.givenName !== r.counterparty ? ` ${r.expense.givenName}` : ""}
+                      </span>
+                    )}
+                  </div>
+                  <div class="dg-raw">{r.statementNarration ?? ""}</div>
+                </td>
+                <td>
+                  <span class="company-chip" style={`--hue:${companyHue(r.company)}`} title={companyName(r.company)}>
+                    {companyName(r.company)}
+                  </span>
+                </td>
+                <td class={`num ${cr ? "amt-cr" : "amt-dr"}`}>{signedRupee(r.amount, cr)}</td>
+                <td>{ledgerCell(r, it)}</td>
+                <td>{narrCell(r, it)}</td>
+                <td>
+                  <span class={STATUS_CLASS[st]} title={STATUS_TITLE[st]}>
+                    {statusWord(it)}
+                  </span>
+                </td>
+                <td class="dg-act">
+                  {!ro && it && (it.status === "toReview" || it.status === "toAssign" || it.status === "potential") && (
+                    needsOpen(it) ? (
+                      <button class="link-btn" onClick={(ev) => { ev.stopPropagation(); openDrawer(r.id); }} title="Needs a decision — open (Enter)">
+                        Open
+                      </button>
+                    ) : (
+                      <button
+                        class="dg-accept"
+                        disabled={rowBusy === r.id || !rowAcceptable(it)}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          rowAccept(r);
+                        }}
+                        title={rowAcceptable(it) ? "Accept (A)" : "Choose the ledger first (L)"}
+                      >
+                        ✓
+                      </button>
+                    )
+                  )}
+                  <button
+                    class="icon-btn dg-open"
+                    title="Open the entry (Enter)"
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      openDrawer(r.id);
+                    }}
+                  >
+                    ⋯
+                  </button>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      {rows.length === 0 && (
+        <p class="placeholder review-empty">{loading ? "Classifying…" : "Nothing matches the filter — all caught up?"}</p>
+      )}
+      {rows.length < total && <p class="hints review-more">{loading ? "Loading…" : `${total - rows.length} more — scroll`}</p>}
+    </div>
+  );
+
+  const drawerPane = drawer && e ? (
+    <aside class={pinned ? "dg-drawer pinned" : "dg-drawer"} aria-label="Entry">
+      <div class="dg-drawer-head">
+        <button class="icon-btn" title="Previous entry (PgUp)" disabled={busy || mode !== "view" || !!change} onClick={() => move(-1, "slot")}>
+          ↑
+        </button>
+        <button class="icon-btn" title="Next entry (PgDn)" disabled={busy || mode !== "view" || !!change} onClick={() => move(1, "slot")}>
+          ↓
+        </button>
+        <span class="footer-spacer" />
+        <label class="inline-check" title="Keep the drawer beside the grid instead of over it">
+          <input type="checkbox" checked={pinned} onChange={() => setPinned(!pinned)} /> Pinned beside
+        </label>
+        <button class="icon-btn" title="Close (Esc)" onClick={closeDrawer}>
+          ✕
+        </button>
+      </div>
+      <div class="dg-drawer-body">
+        {detailView}
+        <details class="dg-source" open={sourceOpen} onToggle={(ev) => setSourceOpen((ev.target as HTMLDetailsElement).open)}>
+          <summary>Statement row &amp; similar past decisions</summary>
+          {sourceOpen && (
+            <BankSourcePanel
+              entryId={e.id}
+              partnerId={detail?.partner?.id ?? null}
+              version={learnVersion}
+              onOpen={(id) => rows.some((r) => r.id === id) && select(id)}
+            />
+          )}
+        </details>
+      </div>
+    </aside>
+  ) : null;
+
   return (
     <section class="import-screen classify-trades classify-bank" ref={rootRef} tabIndex={-1} onKeyDown={onKeyDown}>
-      <h2 class="screen-title">Classify Bank</h2>
+      <h2 class="screen-title">Daybook</h2>
       <QueryBar
         items={items}
         onItemsChange={setItems}
@@ -1087,26 +1560,37 @@ export function ClassifyBankView() {
         onInputBlur={onFilterBlur}
         extraTerms={REVIEW_TERMS}
       />
-      <ReviewLayout
-        storageKey="classifyBank.layout"
-        list={list}
-        detail={detailView}
-        source={
-          e
-            ? {
-                title: "Statement row",
-                content: () => (
-                  <BankSourcePanel
-                    entryId={e.id}
-                    partnerId={detail?.partner?.id ?? null}
-                    version={learnVersion}
-                    onOpen={(id) => rows.some((r) => r.id === id) && select(id)}
-                  />
-                ),
-              }
-            : null
-        }
-      />
+      {tabs}
+      {(error || notice) && view === "grid" && !drawer && (
+        <div class="dg-msg">{error ? <span class="error inline">{error}</span> : <span class="success inline">{notice}</span>}</div>
+      )}
+      {view === "grid" ? (
+        <div class={`dg-wrap${drawerPane ? (pinned ? " with-pinned" : " with-drawer") : ""}`}>
+          {grid}
+          {drawerPane}
+        </div>
+      ) : (
+        <ReviewLayout
+          storageKey="classifyBank.layout"
+          list={list}
+          detail={detailView}
+          source={
+            e
+              ? {
+                  title: "Statement row",
+                  content: () => (
+                    <BankSourcePanel
+                      entryId={e.id}
+                      partnerId={detail?.partner?.id ?? null}
+                      version={learnVersion}
+                      onOpen={(id) => rows.some((r) => r.id === id) && select(id)}
+                    />
+                  ),
+                }
+              : null
+          }
+        />
+      )}
       {bulkModal === "ledger" && (
         <BulkLedgerModal
           count={bulkCount}
@@ -1133,35 +1617,18 @@ export function ClassifyBankView() {
           onClose={() => setBulkModal(null)}
         />
       )}
-      <div class="import-footer">
-        <span class="hints">↑/↓ row (in the list: entry · Space select) · PgUp/PgDn entry · Enter ✓ row · Shift+Enter all · 1–9 chip · U un-review · E edit · Esc cancel</span>
-        <span class="footer-spacer" />
-        <span class="muted-dark">
-          {total} shown{dateHint && ` (${dateHint}, by default)`} · {count("toAssign")} to assign · {count("toReview")} to review
-          {count("potential") > 0 && ` · ${count("potential")} waiting for opposite`} · learned from {learned} decision
-          {learned === 1 ? "" : "s"}
-        </span>
-      </div>
     </section>
   );
 }
 
-/** "x to review · y to assign" while pending, else the status. */
+/** One status word per entry (Needs ledger / Check / Waiting / Done …). */
 function ReviewTags({ item }: { item?: BankReviewItem }) {
   if (!item) return null;
-  if (item.status === "toAssign" || item.status === "toReview") {
-    return (
-      <span class="ri-tags">
-        {item.toReview > 0 && <span class="badge badge-auto">{item.toReview} to review</span>}
-        {item.toAssign > 0 && <span class="badge badge-pick">{item.toAssign} to assign</span>}
-        {item.slots.some((s) => s.field === "type" && s.state === "conflict") && (
-          <span class="badge badge-conflict">type?</span>
-        )}
-      </span>
-    );
-  }
-  if (item.status === "reviewed") return <span class="badge badge-ok">✓ reviewed</span>;
-  return <span class="badge">{STATUS_LABEL[item.status]}</span>;
+  return (
+    <span class={STATUS_CLASS[item.status]} title={STATUS_TITLE[item.status]}>
+      {statusWord(item)}
+    </span>
+  );
 }
 
 /** The type row: shown when the classifier proposes a change (Keep / Change
@@ -1247,24 +1714,14 @@ function ChangeTypeMenu({
   const others = feasible.filter((t) => t !== current);
   if (!others.length) return null;
   return (
-    <select
-      class="change-type"
+    <MenuButton
+      label="Change type ▾"
+      up
+      align="left"
       disabled={disabled}
-      value=""
       title="Change the transaction type"
-      onChange={(ev) => {
-        const v = (ev.target as HTMLSelectElement).value as BankEntryType;
-        (ev.target as HTMLSelectElement).value = "";
-        if (v) onChoose(v);
-      }}
-    >
-      <option value="">Change type…</option>
-      {others.map((t) => (
-        <option key={t} value={t}>
-          {TYPE_LABEL[t]}
-        </option>
-      ))}
-    </select>
+      items={others.map((t) => ({ label: TYPE_LABEL[t], onSelect: () => onChoose(t) }))}
+    />
   );
 }
 
@@ -1349,7 +1806,7 @@ function PartnerLine({ partner, kind }: { partner: LedgerEntryRow; kind: BankEnt
       <span class="company-chip" style={`--hue:${companyHue(partner.company)}`}>
         {companyName(partner.company)}
       </span>{" "}
-      {ledgers || "—"} · {partner.entryDate}
+      {ledgers || "—"} · {formatDate(partner.entryDate)}
     </p>
   );
 }
@@ -1396,26 +1853,18 @@ function BulkBar(p: {
           <button type="button" class="ghost" disabled={p.busy} onClick={p.onNarration} title="Set an @mention narration template">
             Set narration…
           </button>
-          <select
-            class="change-type"
+          <MenuButton
+            label="More ▾"
             disabled={p.busy}
-            value=""
-            title="Change the type of the selected entries"
-            onChange={(ev) => {
-              const v = (ev.target as HTMLSelectElement).value;
-              (ev.target as HTMLSelectElement).value = "";
-              if (v === "crossPost") p.onCrossPost();
-              else if (v === "regular") p.onRegular();
-              else if (v === "delete") p.onDelete();
-              else if (v === "restore") p.onRestore();
-            }}
-          >
-            <option value="">More…</option>
-            <option value="crossPost">Cross-post…</option>
-            <option value="regular">Convert to regular</option>
-            <option value="delete">Delete…</option>
-            <option value="restore">Restore</option>
-          </select>
+            title="More bulk actions"
+            className="ghost"
+            items={[
+              { label: "Cross-post…", onSelect: p.onCrossPost },
+              { label: "Convert to regular", onSelect: p.onRegular },
+              { label: "Restore", onSelect: p.onRestore },
+              { label: "Delete…", onSelect: p.onDelete, danger: true, separator: true },
+            ]}
+          />
           <button type="button" class="template-x" onClick={p.onClear} title="Clear the selection">
             ✕
           </button>
@@ -1749,7 +2198,7 @@ function BankSourcePanel({
                 <>
                   <p class="detail-original">{d.mobile.sms.body}</p>
                   <p class="hints">
-                    SMS from {d.mobile.sms.sender} · {new Date(d.mobile.sms.receivedAt).toLocaleString()}
+                    SMS from {d.mobile.sms.sender} · {formatDateTime(d.mobile.sms.receivedAt)}
                   </p>
                 </>
               )}
@@ -1827,7 +2276,7 @@ function SimilarDecisions({ groups, onOpen }: { groups: SlotNeighbours[] | null;
                     <div class="similar-src">this entry</div>
                   ) : (
                     <button type="button" class="similar-src link-btn" onClick={() => onOpen(n.source!.entryId)} title="Open this entry (if it is in the list)">
-                      {n.source.entryDate} · ₹{rupees(n.source.amount)} {n.source.direction === "cr" ? "Cr" : "Dr"} ·{" "}
+                      {formatDate(n.source.entryDate)} · {signedRupee(n.source.amount, n.source.direction === "cr")} ·{" "}
                       {companyName(n.source.company)} · {n.source.particulars ?? ""}
                     </button>
                   ))}

@@ -106,12 +106,12 @@ export function tradeStatus(g: TradeGroupRow, item?: TradeReviewItem): TradeStat
 }
 
 export const STATUS_LABEL: Record<TradeStatus, string> = {
-  unclassified: "new",
-  toAssign: "to assign",
-  toReview: "to review",
-  reviewed: "reviewed",
-  pushed: "pushed",
-  deleted: "deleted",
+  unclassified: "New",
+  toAssign: "Needs input",
+  toReview: "Check",
+  reviewed: "Done",
+  pushed: "Pushed",
+  deleted: "Deleted",
 };
 
 export const STATUS_PILL: Record<TradeStatus, string> = {
