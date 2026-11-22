@@ -9,6 +9,8 @@ import type {
   BankBulkResult,
   SlotNeighbours,
   AuthStatus,
+  BackupResult,
+  RestoreResult,
   BankEntryReview,
   BankEntryType,
   BankReviewPage,
@@ -132,6 +134,31 @@ export function enrollBackupKey(args: {
 
 export function removeEnrolledKey(id: string): Promise<AuthStatus> {
   return invoke("remove_enrolled_key", { id });
+}
+
+// --- Data: backup / restore / delete all ------------------------------------
+
+/** Write a backup (encrypted database + key vault) to `path`. Needs unlocked. */
+export function exportBackup(path: string): Promise<BackupResult> {
+  return invoke("export_backup", { path });
+}
+
+/**
+ * Recover data from a backup file with its recovery code. Works before setup
+ * and while locked; `replaceExisting` is required when this computer already
+ * has data (it is moved aside, not deleted).
+ */
+export function restoreBackup(args: {
+  path: string;
+  recoveryCode: string;
+  replaceExisting: boolean;
+}): Promise<RestoreResult> {
+  return invoke("restore_backup", { args });
+}
+
+/** Permanently delete all data on this computer. `confirmation` must be "DELETE ALL DATA". */
+export function deleteAllData(confirmation: string): Promise<AuthStatus> {
+  return invoke("delete_all_data", { args: { confirmation } });
 }
 
 // --- Tally masters (cached; GUID-keyed) ------------------------------------

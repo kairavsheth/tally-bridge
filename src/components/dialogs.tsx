@@ -9,6 +9,8 @@ export interface ConfirmOptions {
   confirmLabel?: string;
   cancelLabel?: string;
   danger?: boolean;
+  /** Information only: hide the cancel button (resolves true either way). */
+  alert?: boolean;
 }
 
 export interface PromptOptions extends ConfirmOptions {
@@ -92,9 +94,11 @@ export function DialogProvider({ children }: { children: ComponentChildren }) {
 
     const footer = (
       <>
-        <button class="ghost" onClick={onCancel}>
-          {opts.cancelLabel ?? "Cancel"}
-        </button>
+        {!(opts as ConfirmOptions).alert && (
+          <button class="ghost" onClick={onCancel}>
+            {opts.cancelLabel ?? "Cancel"}
+          </button>
+        )}
         <button
           class={opts.danger ? "primary danger" : "primary"}
           disabled={blocked}

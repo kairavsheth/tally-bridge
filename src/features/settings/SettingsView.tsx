@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { CaSettingsSection } from "../corporateActions/CaSettingsSection";
 import { GroupRolesSection } from "./GroupRolesSection";
 import { TallyConnectionSection } from "./TallyConnectionSection";
+import { BackupRecoverSection, DeleteAllDataSection } from "./DataSection";
 import { TradeDefaultsSection } from "../trades/TradeDefaultsSection";
 import { Combobox, type ComboOption } from "../../components/Combobox";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -1033,7 +1034,9 @@ export type SettingsSectionId =
   | "bankSeed"
   | "tradeDefaults"
   | "tradeImport"
-  | "caApi";
+  | "caApi"
+  | "backup"
+  | "deleteData";
 
 export const SETTINGS_SECTIONS: {
   group: string;
@@ -1069,13 +1072,26 @@ export const SETTINGS_SECTIONS: {
       { id: "caApi", title: "Corporate actions API", desc: "API key for fetching corporate actions." },
     ],
   },
+  {
+    group: "Data",
+    items: [
+      { id: "backup", title: "Back up & recover", desc: "Save an encrypted backup, or recover data from one with your recovery code." },
+      { id: "deleteData", title: "Delete all data", desc: "Erase everything Tally Bridge stores on this computer and start over." },
+    ],
+  },
 ];
 
 const ALL_ITEMS = SETTINGS_SECTIONS.flatMap((g) => g.items);
 let lastSection: SettingsSectionId = "tally";
 
-function renderSection(id: SettingsSectionId, onOpenPhoneTxns?: (tab?: string) => void) {
+function renderSection(
+  id: SettingsSectionId,
+  onOpenPhoneTxns?: (tab?: string) => void,
+  openSection?: (id: SettingsSectionId) => void,
+) {
   switch (id) {
+    case "backup": return <BackupRecoverSection />;
+    case "deleteData": return <DeleteAllDataSection onBackup={() => openSection?.("backup")} />;
     case "tally": return <TallyConnectionSection heading={false} />;
     case "companies": return <CompaniesSection />;
     case "security": return <SecuritySection />;
@@ -1201,7 +1217,7 @@ export function SettingsView({
           <h2>{cur.title}</h2>
           <p class="settings-pane-desc">{cur.desc}</p>
         </div>
-        <div key={cur.id}>{renderSection(cur.id, onOpenPhoneTxns)}</div>
+        <div key={cur.id}>{renderSection(cur.id, onOpenPhoneTxns, (id) => open(id, true))}</div>
       </div>
     </div>
   );

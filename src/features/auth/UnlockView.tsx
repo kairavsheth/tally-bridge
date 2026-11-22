@@ -6,6 +6,33 @@ import {
   unlockDatabase,
 } from "../../lib/ipc";
 import type { AuthStatus, SetupResult } from "../../lib/types";
+import { RestoreForm } from "../settings/DataSection";
+
+/** Lock-screen card: recover the data from a backup file + its recovery code. */
+function RestoreCard(props: {
+  hasData: boolean;
+  onAuthChanged: (status: AuthStatus) => void;
+  onBack: () => void;
+}) {
+  return (
+    <div class="lock-screen">
+      <div class="lock-card">
+        <h1>Tally Bridge</h1>
+        <p>Recover data from a backup</p>
+        <p class="small">
+          Choose the <code>.tbbackup</code> file and type the recovery code of the data it holds.
+          {props.hasData
+            ? " The data now on this computer is replaced (kept aside, encrypted)."
+            : ""}
+        </p>
+        <RestoreForm hasData={props.hasData} autoFocus onRestored={(r) => props.onAuthChanged(r.status)} />
+        <button type="button" class="link-btn small" onClick={props.onBack}>
+          Back
+        </button>
+      </div>
+    </div>
+  );
+}
 
 export function UnlockView(props: {
   status: AuthStatus;
@@ -59,6 +86,8 @@ function UnlockScreen(props: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [restoring, setRestoring] = useState(false);
+
   const hasFidoKey = status.keys.some((k) => k.kind === "fido2");
   const hasPasskey = status.keys.some((k) => k.kind === "webauthn");
   const needsPin = status.keys.some((k) => k.kind === "fido2" && k.requiresPin);
@@ -79,6 +108,9 @@ function UnlockScreen(props: {
       setBusy(false);
     }
   };
+
+  if (restoring)
+    return <RestoreCard hasData onAuthChanged={onAuthChanged} onBack={() => setRestoring(false)} />;
 
   return (
     <div class="lock-screen">
@@ -140,6 +172,9 @@ function UnlockScreen(props: {
             {useRecovery ? "Use a security key instead" : "Lost your keys? Use the recovery code"}
           </button>
         )}
+        <button type="button" class="link-btn small" onClick={() => setRestoring(true)}>
+          Recover from a backup file…
+        </button>
         {status.devMode && (
           <p class="warning small">
             Dev mode: this vault may be protected by the insecure device-local secret.
@@ -168,6 +203,7 @@ function SetupWizard(props: {
   const [result, setResult] = useState<SetupResult | null>(null);
   const [codeSaved, setCodeSaved] = useState(false);
   const [backupPin, setBackupPin] = useState("");
+  const [restoring, setRestoring] = useState(false);
 
   const create = async () => {
     setBusy(true);
@@ -199,6 +235,9 @@ function SetupWizard(props: {
   const finish = () => {
     if (result) onAuthChanged(result.status);
   };
+
+  if (restoring)
+    return <RestoreCard hasData={false} onAuthChanged={onAuthChanged} onBack={() => setRestoring(false)} />;
 
   return (
     <div class="lock-screen">
@@ -244,6 +283,11 @@ function SetupWizard(props: {
             >
               {busy ? "Waiting for the passkey…" : "Create passkey & database"}
             </button>
+            {!busy && (
+              <button type="button" class="link-btn small" onClick={() => setRestoring(true)}>
+                Moving from another computer? Recover from a backup…
+              </button>
+            )}
             {busy && !status.devMode && (
               <p class="small">
                 {status.platformPasskeys

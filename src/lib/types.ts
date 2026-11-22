@@ -864,6 +864,23 @@ export interface SetupResult {
   recoveryCode: string;
 }
 
+export interface BackupResult {
+  path: string;
+  sizeBytes: number;
+}
+
+export interface RestoreResult {
+  /** Unlocked, on the restored data. */
+  status: AuthStatus;
+  backupCreatedAt: string;
+  /** Folder holding this install's previous (encrypted) data, if any. */
+  previousData: string | null;
+  /** This computer's device key was re-created (no recovery code needed next time). */
+  deviceKeyRebound: boolean;
+  /** Phones must be paired again on this computer. */
+  phonesNeedPairing: boolean;
+}
+
 export interface VoucherResult {
   entryId: number;
   ok: boolean;

@@ -39,7 +39,7 @@ use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 use source::SecretSource;
-pub use source::{KIND_DEV_SECRET, KIND_FIDO2, KIND_RECOVERY, KIND_WEBAUTHN};
+pub use source::{DEV_SECRET_FILE, KIND_DEV_SECRET, KIND_FIDO2, KIND_RECOVERY, KIND_WEBAUTHN};
 #[cfg(windows)]
 pub use windows_dpapi::KIND as KIND_DPAPI;
 /// DPAPI wrapping of arbitrary bytes (the sync daemon's TLS key).
@@ -149,6 +149,13 @@ fn initialize_with_primary(dir: &Path, primary: &dyn SecretSource) -> Result<Set
     Ok(SetupOutcome { master, recovery_code })
 }
 
+/// Test helper: set up a vault protected by the dev secret (no hardware).
+#[cfg(test)]
+pub fn test_initialize_dev(dir: &Path) -> SetupOutcome {
+    let dev = source::DevSecretSource::ensure(dir).unwrap();
+    initialize_with_primary(dir, &dev).unwrap()
+}
+
 #[derive(Debug, Default)]
 pub struct UnlockOptions {
     /// Security key PIN, required for keys enrolled with one.
@@ -167,15 +174,7 @@ pub fn unlock(
     let v = vault::Vault::load(&dir.join(VAULT_FILE))?;
 
     if let Some(code) = opts.recovery_code.as_deref() {
-        let src = recovery::RecoveryCodeSource::new(code)?;
-        let mut last_err = Error::Auth("no recovery code is enrolled in this vault".into());
-        for key in v.keys.iter().filter(|k| k.kind == KIND_RECOVERY) {
-            match try_unwrap(&src, key) {
-                Ok(master) => return Ok(master),
-                Err(_) => last_err = Error::Auth("wrong recovery code".into()),
-            }
-        }
-        return Err(last_err);
+        return unlock_with_recovery(&v, code);
     }
 
     let mut last_err = Error::Auth("no usable enrolled key found".into());
@@ -356,6 +355,105 @@ pub fn remove_key(dir: &Path, id: &str) -> Result<()> {
     }
     v.keys.retain(|k| k.id != id);
     v.save(&path)
+}
+
+/// Check a recovery code against a vault given as JSON text (e.g. the vault
+/// inside a backup file) and return the unwrapped master key. Nothing is
+/// written: this is how a restore proves the code before touching any file.
+pub fn master_from_vault_json(vault_json: &str, recovery_code: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let v = vault::Vault::from_json(vault_json)?;
+    unlock_with_recovery(&v, recovery_code)
+}
+
+fn unlock_with_recovery(v: &vault::Vault, code: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let src = recovery::RecoveryCodeSource::new(code)?;
+    let mut last_err = Error::Auth("no recovery code is enrolled in this vault".into());
+    for key in v.keys.iter().filter(|k| k.kind == KIND_RECOVERY) {
+        match try_unwrap(&src, key) {
+            Ok(master) => return Ok(master),
+            Err(_) => last_err = Error::Auth("wrong recovery code".into()),
+        }
+    }
+    Err(last_err)
+}
+
+/// Write `vault_json` as this data dir's vault (validated first; atomic).
+pub fn install_vault_json(dir: &Path, vault_json: &str) -> Result<()> {
+    vault::Vault::from_json(vault_json)?.save(&dir.join(VAULT_FILE))
+}
+
+/// The vault file as text, for a backup.
+pub fn vault_json(dir: &Path) -> Result<String> {
+    Ok(std::fs::read_to_string(dir.join(VAULT_FILE))?)
+}
+
+/// After a recovery-code unlock or a restore, make sure *this* machine can
+/// unlock the vault again without the recovery code.
+///
+/// The Windows primary (DPAPI) — and the dev secret — are bound to one
+/// machine / Windows account: a vault restored onto a new PC, or opened
+/// from a new Windows profile, carries device keys that can never release
+/// their secret here. Those dead keys are replaced by a fresh one for this
+/// device. Portable authenticators (FIDO2 keys, passkeys) are left alone.
+/// Returns true when the vault changed.
+pub fn rebind_local_device(dir: &Path, master: &[u8; 32]) -> Result<bool> {
+    let path = dir.join(VAULT_FILE);
+    let mut v = vault::Vault::load(&path)?;
+    let mut changed = false;
+
+    if dev_mode() || v.keys.iter().any(|k| k.kind == KIND_DEV_SECRET) {
+        let works = v.keys.iter().filter(|k| k.kind == KIND_DEV_SECRET).any(|k| {
+            source::DevSecretSource::open(dir).and_then(|src| try_unwrap(&src, k)).is_ok()
+        });
+        if !works && dev_mode() {
+            let role = local_role(&v, KIND_DEV_SECRET);
+            v.keys.retain(|k| k.kind != KIND_DEV_SECRET);
+            let dev = source::DevSecretSource::ensure(dir)?;
+            v.keys.push(enroll_key(&dev, master, role)?);
+            changed = true;
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let dpapi: Vec<&EnrolledKey> = v.keys.iter().filter(|k| k.kind == windows_dpapi::KIND).collect();
+        let works = dpapi.iter().any(|k| {
+            k.credential_id
+                .as_deref()
+                .map(|b| {
+                    vault::unb64(b)
+                        .map(windows_dpapi::DpapiSource::from_blob)
+                        .and_then(|src| try_unwrap(&src, k))
+                        .is_ok()
+                })
+                .unwrap_or(false)
+        });
+        // Only Windows vaults made by `initialize` carry a DPAPI primary; a
+        // vault protected by passkeys alone stays that way.
+        if !dpapi.is_empty() && !works {
+            let role = local_role(&v, windows_dpapi::KIND);
+            v.keys.retain(|k| k.kind != windows_dpapi::KIND);
+            let src = windows_dpapi::DpapiSource::enroll()?;
+            v.keys.push(enroll_key(&src, master, role)?);
+            changed = true;
+        }
+    }
+
+    if changed {
+        v.save(&path)?;
+    }
+    Ok(changed)
+}
+
+/// The role a replaced device key had (primary unless it was a backup).
+fn local_role(v: &vault::Vault, kind: &str) -> KeyRole {
+    if v.keys.iter().any(|k| k.kind == kind && k.role == KeyRole::Primary) {
+        KeyRole::Primary
+    } else if v.keys.iter().any(|k| k.kind == kind) {
+        KeyRole::Backup
+    } else {
+        KeyRole::Primary
+    }
 }
 
 fn enroll_key(
