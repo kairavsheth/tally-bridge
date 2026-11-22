@@ -42,6 +42,9 @@ use source::SecretSource;
 pub use source::{KIND_DEV_SECRET, KIND_FIDO2, KIND_RECOVERY, KIND_WEBAUTHN};
 #[cfg(windows)]
 pub use windows_dpapi::KIND as KIND_DPAPI;
+/// DPAPI wrapping of arbitrary bytes (the sync daemon's TLS key).
+#[cfg(windows)]
+pub use windows_dpapi::{protect_bytes as dpapi_protect_bytes, unprotect_bytes as dpapi_unprotect_bytes};
 pub use vault::{EnrolledKey, KeyRole};
 
 pub const VAULT_FILE: &str = "vault.json";

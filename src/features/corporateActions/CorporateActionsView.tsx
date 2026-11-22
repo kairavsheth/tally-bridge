@@ -30,7 +30,8 @@ import type {
 } from "../../lib/types";
 import { formatRate, formatRupees } from "../trades/format";
 import { CaFetchButton } from "./CaFetchButton";
-import { IpoTab } from "./IpoTab";
+import { PageHeader } from "../../components/PageHeader";
+import { Segmented } from "../../components/Segmented";
 import {
   bpsInput,
   entitlement,
@@ -50,24 +51,27 @@ import {
 } from "./caFormat";
 import { companyName } from "../../lib/companies";
 
-type Filter = "open" | CaStatus | "all";
+/** The inbox's three buckets (+ all); each row's own pill keeps the exact status. */
+type Filter = "todo" | "done" | "skipped" | "all";
 
-const FILTERS: { id: Filter; label: string }[] = [
-  { id: "open", label: "To do" },
-  { id: "needsInput", label: "Needs input" },
-  { id: "ready", label: "Ready" },
-  { id: "created", label: "Vouchers created" },
-  { id: "pushed", label: "Pushed" },
-  { id: "declined", label: "Not taken up" },
-  { id: "notHeld", label: "Not held" },
-  { id: "ignored", label: "Ignored" },
-  { id: "all", label: "All" },
+const FILTERS: { id: Filter; label: string; title: string }[] = [
+  { id: "todo", label: "To do", title: "Needs input · Ready · Vouchers created (1)" },
+  { id: "done", label: "Done", title: "Pushed to Tally (2)" },
+  { id: "skipped", label: "Skipped", title: "Not taken up · Not held · Ignored (3)" },
+  { id: "all", label: "All", title: "Everything fetched (4)" },
 ];
 
-const OPEN: CaStatus[] = ["needsInput", "ready", "created"];
+const BUCKET: Record<CaStatus, Filter> = {
+  needsInput: "todo",
+  ready: "todo",
+  created: "todo",
+  pushed: "done",
+  declined: "skipped",
+  notHeld: "skipped",
+  ignored: "skipped",
+};
 
-const matches = (f: Filter, a: CaActionRow) =>
-  f === "all" ? true : f === "open" ? OPEN.includes(a.status) : a.status === f;
+const matches = (f: Filter, a: CaActionRow) => f === "all" || BUCKET[a.status] === f;
 
 /** The group roles each kind's holding-ledger picker draws from (Settings →
  *  Tally groups; an unset role offers every ledger). */
@@ -121,9 +125,10 @@ function useMasters() {
  */
 export function CorporateActionsView({ onOpenPush }: { onOpenPush?: () => void }) {
   const dialogs = useDialogs();
-  const [tab, setTab] = useState<"actions" | "mapping" | "ipo">("actions");
+  // The inbox, or the Stock mapping list as a secondary view of the page.
+  const [tab, setTab] = useState<"actions" | "mapping">("actions");
   const [actions, setActions] = useState<CaActionRow[] | null>(null);
-  const [filter, setFilter] = useState<Filter>("open");
+  const [filter, setFilter] = useState<Filter>("todo");
   const [selected, setSelected] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
@@ -182,6 +187,19 @@ export function CorporateActionsView({ onOpenPush }: { onOpenPush?: () => void }
   };
 
   const onListKey = (e: KeyboardEvent) => {
+    if (!e.ctrlKey && !e.altKey && !e.metaKey) {
+      const f = FILTERS[Number(e.key) - 1];
+      if (f) {
+        e.preventDefault();
+        setFilter(f.id);
+        return;
+      }
+      if (e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        setTab("mapping");
+        return;
+      }
+    }
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
     e.preventDefault();
     const i = shown.findIndex((a) => a.id === selected);
@@ -200,20 +218,27 @@ export function CorporateActionsView({ onOpenPush }: { onOpenPush?: () => void }
 
   return (
     <section class="import-screen ca-screen">
-      <h2 class="screen-title">Corporate Actions</h2>
-      <CaFetchButton compact onFetched={() => reload()} />
-
-      <div class="ca-tabs" role="tablist">
-        <button role="tab" class={tab === "actions" ? "ca-tab active" : "ca-tab"} onClick={() => setTab("actions")}>
-          Actions
-        </button>
-        <button role="tab" class={tab === "mapping" ? "ca-tab active" : "ca-tab"} onClick={() => setTab("mapping")}>
-          Stock mapping
-        </button>
-        <button role="tab" class={tab === "ipo" ? "ca-tab active" : "ca-tab"} onClick={() => setTab("ipo")}>
-          IPO allotments
-        </button>
-      </div>
+      <PageHeader
+        title={tab === "mapping" ? "Stock mapping" : "Corporate actions"}
+        subtitle={
+          tab === "mapping"
+            ? "Which Tally stock item is which NSE / BSE ticker — the key the fetch uses."
+            : "Bonus, split, demerger, merger, rights and buyback announcements for the securities held."
+        }
+      >
+        {tab === "mapping" ? (
+          <button type="button" onClick={() => setTab("actions")}>
+            ← Back to actions
+          </button>
+        ) : (
+          <>
+            <button type="button" class="link-btn" onClick={() => setTab("mapping")} title="M">
+              Stock mapping
+            </button>
+            <CaFetchButton compact onFetched={() => reload()} />
+          </>
+        )}
+      </PageHeader>
 
       {error && <p class="error">{error}</p>}
       {note && (
@@ -221,7 +246,7 @@ export function CorporateActionsView({ onOpenPush }: { onOpenPush?: () => void }
           {note}{" "}
           {onOpenPush && (
             <button type="button" class="link-btn" onClick={onOpenPush}>
-              Open Push Trades to Tally →
+              Open Push to Tally →
             </button>
           )}
         </p>
@@ -229,34 +254,21 @@ export function CorporateActionsView({ onOpenPush }: { onOpenPush?: () => void }
 
       {tab === "mapping" ? (
         <MappingTab />
-      ) : tab === "ipo" ? (
-        <IpoTab
-          onBooked={(msg) => {
-            setError(null);
-            setNote(msg);
-          }}
-        />
       ) : (
         <>
-          <div class="chips ca-filters">
-            {FILTERS.map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                class={filter === f.id ? "chip chip-current" : "chip"}
-                onClick={() => setFilter(f.id)}
-              >
-                {f.label} <span class="muted">{counts[f.id] ?? 0}</span>
-              </button>
-            ))}
-          </div>
+          <Segmented
+            label="Show"
+            value={filter}
+            onChange={setFilter}
+            options={FILTERS.map((f) => ({ id: f.id, label: f.label, title: f.title, badge: counts[f.id] ?? 0 }))}
+          />
 
           {actions === null ? (
             <p class="placeholder">Loading…</p>
           ) : actions.length === 0 ? (
             <p class="placeholder">
-              Nothing fetched yet. Fetch corporate actions (above, or on Import Trades) to check every security
-              held — each Tally stock item is matched by its NSE / BSE ticker (see Stock mapping).
+              Nothing fetched yet. Fetch corporate actions (top right) to check every security held — each
+              Tally stock item is matched by its NSE / BSE ticker (see Stock mapping).
             </p>
           ) : (
             <div class="ca-layout">
@@ -301,7 +313,7 @@ export function CorporateActionsView({ onOpenPush }: { onOpenPush?: () => void }
                     onCreate={() =>
                       run(
                         createCaVouchers(current.id),
-                        "Vouchers created — they're pushed (in date order with the trades) from Push Trades to Tally."
+                        "Vouchers created — they're pushed (in date order with the trades) from Trades › Push to Tally."
                       )
                     }
                     onIgnore={async () => {
@@ -393,7 +405,16 @@ function ActionDetail({
   const canCreate = a.status === "ready" || a.status === "created";
 
   return (
-    <div class="ca-detail-inner">
+    <div
+      class="ca-detail-inner"
+      onKeyDown={(e) => {
+        // Ctrl+Enter: create the vouchers once the action is ready.
+        if (e.key === "Enter" && e.ctrlKey && canCreate && !a.ignored && a.holdings.length > 0) {
+          e.preventDefault();
+          onCreate();
+        }
+      }}
+    >
       <div class="ca-detail-head">
         <h3>
           {a.symbol ?? a.security}
@@ -402,6 +423,11 @@ function ActionDetail({
         <span class={STATUS_PILL[a.status]}>{STATUS_LABEL[a.status]}</span>
       </div>
       <p class="ca-subject">{a.subject}</p>
+      <details class="ca-facts">
+        <summary>
+          Ex-date {fmtDate(a.exDate)}
+          {a.recordDate && ` · record date ${fmtDate(a.recordDate)}`} · details
+        </summary>
       <p class="muted small">
         {a.security}
         {a.isin && ` · ISIN ${a.isin}`} · ex-date {fmtDate(a.exDate)}
@@ -409,8 +435,10 @@ function ActionDetail({
         {(a.ratioFrom != null || a.ratioTo != null) && ` · API ratio ${a.ratioFrom ?? "?"} : ${a.ratioTo ?? "?"}`}
         {a.faceValue != null && ` · face value ₹${a.faceValue}`} · reported as “{a.actionType}”
       </p>
+      </details>
       {a.ignored && <p class="warning">Ignored: {a.ignoreComment}</p>}
 
+      <h4 class="ca-step">Terms</h4>
       <div class="ca-inputs">
         <label class="ca-field">
           <span>Kind</span>
@@ -523,6 +551,7 @@ function ActionDetail({
         )}
       </div>
 
+      <h4 class="ca-step">Holdings</h4>
       {a.holdings.length === 0 ? (
         <p class="placeholder small">
           No company held this security at the close before the ex-date — nothing to book.
@@ -556,22 +585,27 @@ function ActionDetail({
       )}
 
       <div class="import-footer ca-actions">
-        {a.ignored ? (
-          <button type="button" onClick={onUnignore}>
-            Un-ignore
-          </button>
-        ) : (
-          <button type="button" onClick={onIgnore} disabled={a.holdings.some((h) => h.pushed)}>
-            Ignore…
-          </button>
-        )}
-        <button type="button" onClick={onRefetch}>
-          Refetch this security from…
-        </button>
+        <details class="more-menu">
+          <summary>More ▾</summary>
+          <div class="more-menu-list">
+            {a.ignored ? (
+              <button type="button" onClick={onUnignore}>
+                Un-ignore
+              </button>
+            ) : (
+              <button type="button" onClick={onIgnore} disabled={a.holdings.some((h) => h.pushed)}>
+                Ignore…
+              </button>
+            )}
+            <button type="button" onClick={onRefetch}>
+              Refetch this security from…
+            </button>
+          </div>
+        </details>
         <span class="footer-spacer" />
         {!a.ignored && a.holdings.length > 0 && (
           <button class="primary" type="button" disabled={!canCreate} onClick={onCreate}>
-            {a.status === "created" ? "Re-create vouchers" : "Create vouchers"}
+            {a.status === "created" ? "Re-create vouchers" : "Create vouchers"} <kbd class="btn-kbd">Ctrl+Enter</kbd>
           </button>
         )}
       </div>

@@ -31,7 +31,9 @@ mod ingest;
 mod intercompany;
 mod learn;
 mod models;
+mod mobile;
 mod state;
+mod sync;
 mod tally;
 #[cfg(test)]
 mod test_support;
@@ -45,6 +47,15 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(state::AppState::new())
+        .setup(|app| {
+            use tauri::Manager;
+            // Mobile sync listener: only when a sync identity already exists.
+            if let Ok(dir) = app.path().app_data_dir() {
+                let state = app.state::<state::AppState>();
+                sync::start_if_enabled(&state.sync, &dir, &state.db);
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::auth::auth_status,
             commands::auth::list_fido_devices,
@@ -57,17 +68,32 @@ pub fn run() {
             commands::import::suggest_statement_account,
             commands::import::reevaluate_balance,
             commands::import::confirm_import,
+            commands::passbook::passbook_opening,
+            commands::passbook::preview_passbook,
             commands::expense::import_expense_report,
             commands::expense::confirm_expense_import,
             commands::transactions::get_entry,
             commands::transactions::entry_filter_context,
             commands::transactions::delete_entry,
             commands::transactions::void_statement,
+            commands::transactions::list_statements,
             commands::transactions::restore_entry,
             commands::transactions::entry_detail,
             commands::transactions::narration_field_options,
             commands::transactions::get_setting,
             commands::transactions::set_setting,
+            commands::mobile::mobile_devices,
+            commands::mobile::mobile_pair_start,
+            commands::mobile::mobile_pair_status,
+            commands::mobile::mobile_revoke_device,
+            commands::mobile::mobile_sync_status,
+            commands::mobile::mobile_unbound_accounts,
+            commands::mobile::mobile_bind_account,
+            commands::mobile::mobile_match_work_list,
+            commands::mobile::mobile_txn_list,
+            commands::mobile::mobile_txn_candidates,
+            commands::mobile::mobile_link_manual,
+            commands::mobile::mobile_dismiss_txn,
             commands::intercompany::list_intercompany_links,
             commands::intercompany::save_intercompany_link,
             commands::intercompany::set_addon_parent_card,
@@ -111,6 +137,9 @@ pub fn run() {
             commands::tally::get_tally_connection,
             commands::tally::set_tally_connection,
             commands::tally::fetch_companies,
+            commands::tally::tally_status,
+            commands::tally::company_choices,
+            commands::tally::set_bridge_companies,
             commands::tally::fetch_ledgers,
             commands::tally::fetch_stock_items,
             commands::tally::fetch_godowns,
@@ -146,6 +175,10 @@ pub fn run() {
             commands::ipo::ipo_draft,
             commands::ipo::list_ipo_allotments,
             commands::ipo::create_ipo,
+            commands::offmarket::list_offmarket_entries,
+            commands::offmarket::offmarket_suggestions,
+            commands::offmarket::create_offmarket_trade,
+            commands::offmarket::create_gift,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

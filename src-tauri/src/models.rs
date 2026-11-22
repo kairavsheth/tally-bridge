@@ -20,6 +20,36 @@ pub struct TallyCompany {
     pub name: String,
 }
 
+/// Is Tally up, and are all of Tally Bridge's companies open in it?
+/// (`tally_status`; drives the "open these companies in Tally" alert.)
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TallyStatus {
+    /// `ready` (Tally answers), `launched` (we started it and it came up) or
+    /// `unreachable` (see `message`).
+    pub state: String,
+    /// Why Tally can't be used and what to do — set when `unreachable`.
+    pub message: Option<String>,
+    /// The configured endpoint, for messages.
+    pub endpoint: String,
+    /// Companies currently open (loaded) in Tally — empty when unreachable.
+    pub open_companies: Vec<TallyCompany>,
+    /// Tally Bridge companies that are **not** open in Tally (only meaningful
+    /// when Tally answered).
+    pub missing: Vec<TallyCompany>,
+}
+
+/// The company picker (initial setup, Settings → Companies): what Tally has
+/// open right now and which companies already belong to Tally Bridge.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyChoices {
+    pub open: Vec<TallyCompany>,
+    pub bridge: Vec<TallyCompany>,
+    /// Set when Tally couldn't be reached (then `open` is empty).
+    pub warning: Option<String>,
+}
+
 /// The configurable Tally connection (host + port). Blank values fall back to
 /// `localhost:9000` when the endpoint is built.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -377,6 +407,33 @@ pub struct ParsedStatement {
     pub warnings: Vec<String>,
 }
 
+/// One passbook line typed on Bank › Passbook entry (paise; exactly one of
+/// `withdrawal` / `deposit`). `balance` is the printed balance in the app's
+/// sign convention: positive in credit, negative when overdrawn.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PassbookRow {
+    pub date: NaiveDate,
+    pub particulars: String,
+    #[serde(default)]
+    pub reference: Option<String>,
+    #[serde(default)]
+    pub withdrawal: Option<i64>,
+    #[serde(default)]
+    pub deposit: Option<i64>,
+    #[serde(default)]
+    pub balance: Option<i64>,
+}
+
+/// The balance a passbook entry should open at (`passbook_opening`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PassbookOpening {
+    /// Statement sign (positive = credit balance); `None` when unknown.
+    pub expected_opening: Option<i64>,
+    pub warning: Option<String>,
+}
+
 // --- Import preview (enriched) ---------------------------------------------
 
 /// Outcome of confirming the statement's account against the chosen ledger.
@@ -710,6 +767,38 @@ pub struct LedgerEntryRow {
     /// `metadata.cardHolder`).
     #[serde(default)]
     pub card_holder: Option<String>,
+    /// The payee / payer read from the statement narration
+    /// (`daybook::narration::parse`), for the Daybook grid's first column.
+    #[serde(default)]
+    pub counterparty: Option<String>,
+}
+
+/// One imported statement, for the Bank › Statements list (coverage,
+/// what's left to do, and the place to void a wrong import).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatementSummary {
+    pub id: i64,
+    pub file_name: String,
+    /// The file hash as stored (a voided statement's is renamed); the
+    /// Daybook's `statement.fileHash` filter takes it as is.
+    pub file_hash: String,
+    /// Company GUID.
+    pub company: String,
+    pub bank_ledger_guid: String,
+    pub bank_ledger_name: Option<String>,
+    pub from_date: Option<NaiveDate>,
+    pub to_date: Option<NaiveDate>,
+    pub imported_at: String,
+    /// Active (not deleted) entries.
+    pub entries: i64,
+    /// Active entries already pushed to Tally.
+    pub pushed: i64,
+    /// Soft-deleted entries (skipped duplicates included).
+    pub deleted: i64,
+    pub overridden: bool,
+    pub voided: bool,
+    pub voided_comment: Option<String>,
 }
 
 /// The full original statement / expense detail behind a single entry, fetched
@@ -735,6 +824,8 @@ pub struct EntryDetail {
     pub statement_overridden: bool,
     /// The reason for that statement-level balance override.
     pub statement_override_comment: Option<String>,
+    /// What the phone sent (present when the entry is enriched from mobile).
+    pub mobile: Option<MobileDetail>,
 }
 
 /// One piece of an @mention narration template: literal `text`, or a `field`
@@ -756,6 +847,33 @@ pub struct ExpenseEnrichment {
     pub category: Option<String>,
     pub tags: Option<String>,
     pub comment: Option<String>,
+    /// `mobile` when the phone wrote it (`metadata.expense.source`).
+    pub source: Option<String>,
+    /// The phone's given name for the payee (`metadata.mobile.givenName`).
+    pub given_name: Option<String>,
+}
+
+/// What the phone sent about an entry (`metadata.mobile`) plus the SMS it was
+/// parsed from, when the device syncs message bodies (`mobile_txns.sms`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileDetail {
+    pub given_name: Option<String>,
+    /// Company GUID the spend was made on behalf of.
+    pub on_behalf_of: Option<String>,
+    /// Money received: `income` or `settlement` (`metadata.mobile.receiptType`).
+    pub receipt_type: Option<String>,
+    /// With a settlement: `refund`, `split`, ... (free text).
+    pub settlement_reason: Option<String>,
+    pub sms: Option<MobileSms>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileSms {
+    pub sender: String,
+    pub body: String,
+    pub received_at: i64,
 }
 
 // --- Day Book query (flat, GitHub-style filtering) -------------------------
@@ -2386,4 +2504,260 @@ pub struct IpoCreateResult {
     pub groups: usize,
     /// "Company: stock item" for every stock item created in Tally.
     pub created_items: Vec<String>,
+}
+
+// --- Off-market trades & gifts (Corporate Actions → Off-market & gifts) ------
+
+/// One share bought or sold off-market.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OffMarketLineInput {
+    pub stock_item_guid: String,
+    /// `buy` / `sell`.
+    pub action: String,
+    pub qty: i64,
+    /// 1e-4 rupees.
+    pub rate: i64,
+}
+
+/// A charge an off-market trade carried (stamp duty, DP charges …).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OffMarketChargeInput {
+    /// One of `trades::classify::CHARGE_KINDS`.
+    pub kind: String,
+    pub name: String,
+    /// Paise, positive = a cost.
+    pub amount: i64,
+    pub ledger_guid: String,
+}
+
+/// Book an off-market trade: an ordinary trade group without a contract note.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateOffMarketArgs {
+    /// Company GUID.
+    pub company: String,
+    pub godown_guid: String,
+    pub trade_date: NaiveDate,
+    /// Who the shares were bought from / sold to.
+    pub counterparty: String,
+    /// Transfer reference (DIS / instruction slip no.), kept as the contract no.
+    pub reference: Option<String>,
+    /// The ledger it was paid from / received in (the voucher's party side).
+    pub party_ledger_guid: String,
+    pub narration: Option<String>,
+    pub lines: Vec<OffMarketLineInput>,
+    #[serde(default)]
+    pub charges: Vec<OffMarketChargeInput>,
+}
+
+/// One donor lot of a gift received.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GiftLotInput {
+    /// The donor's acquisition date (leads the batch name — the holding
+    /// period carries over).
+    pub acquired: NaiveDate,
+    /// What the donor's batch was ("Pur", "Bonus" …).
+    pub label: String,
+    pub qty: i64,
+    /// The donor's cost of the lot, paise (0 for bonus shares).
+    pub cost: i64,
+}
+
+/// Book a gift of shares given (`direction = "out"`: `qty` drawn FIFO at cost)
+/// or received (`"in"`: the donor's `lots`), against `ledger_guid`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateGiftArgs {
+    pub direction: String,
+    /// Company GUID.
+    pub company: String,
+    pub godown_guid: String,
+    pub gift_date: NaiveDate,
+    pub stock_item_guid: String,
+    /// The donor (gift received) / the donee (gift given).
+    pub counterparty: String,
+    pub reference: Option<String>,
+    pub ledger_guid: String,
+    pub narration: Option<String>,
+    #[serde(default)]
+    pub qty: i64,
+    #[serde(default)]
+    pub lots: Vec<GiftLotInput>,
+}
+
+/// A booked off-market trade or gift (its trade group).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OffMarketRow {
+    pub group_id: i64,
+    /// `offMarket` / `giftIn` / `giftOut`.
+    pub kind: String,
+    pub company: String,
+    pub date: NaiveDate,
+    pub counterparty: Option<String>,
+    pub reference: Option<String>,
+    pub godown: Option<String>,
+    /// "Buy 10 Reliance Industries Ltd.", "Received 75 …".
+    pub summary: String,
+    pub qty: i64,
+    /// Paise: the traded value / the donor's cost; `None` for a gift given
+    /// (its cost comes from the FIFO replay at push).
+    pub amount: Option<i64>,
+    /// Σ charges, paise.
+    pub charges: i64,
+    /// The party ledger (trade) / gift ledger.
+    pub ledger_guid: Option<String>,
+    pub ledger_name: Option<String>,
+    pub tally_voucher_id: Option<String>,
+}
+
+/// Ledger suggestions for the Off-market & gifts form, per company.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OffMarketSuggestions {
+    pub party: Vec<CaSuggestion>,
+    pub gift_in: Vec<CaSuggestion>,
+    pub gift_out: Vec<CaSuggestion>,
+    /// Charge kind → expense ledgers.
+    pub charges: std::collections::HashMap<String, Vec<CaSuggestion>>,
+}
+
+// --- Mobile sync (Devices screen) ---------------------------------------------------------------
+
+/// A paired phone with its transaction counts by match status.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileDevice {
+    pub id: String,
+    pub name: String,
+    /// Company GUID chosen at pairing.
+    pub company: String,
+    /// Epoch milliseconds.
+    pub paired_at: i64,
+    pub last_sync_at: Option<i64>,
+    pub last_addr: Option<String>,
+    pub app_version: Option<String>,
+    pub rules_version: Option<String>,
+    pub revoked: bool,
+    pub revoked_at: Option<i64>,
+    pub pending_count: i64,
+    pub unbound_count: i64,
+    pub unmatched_count: i64,
+    /// Tied matches awaiting a decision (resolved in a later phase).
+    pub ambiguous_count: i64,
+}
+
+/// A started pairing: what the QR dialog shows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobilePairStart {
+    /// Identifies the token for `mobile_pair_status` (its stored hash).
+    pub pairing_id: String,
+    /// PROTOCOL.md section 2.1 JSON string.
+    pub qr_payload: String,
+    pub qr_svg: String,
+    /// Epoch milliseconds.
+    pub expires_at: i64,
+    pub port: u16,
+    pub cert_fingerprint: String,
+    pub addresses: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum MobilePairStatus {
+    Pending,
+    Paired { device: Box<MobileDevice> },
+    Expired,
+}
+
+/// The sync daemon as the Devices screen shows it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileSyncStatus {
+    /// A sync identity exists (a device was set up on this machine).
+    pub set_up: bool,
+    pub listening: bool,
+    pub port: Option<u16>,
+    pub addresses: Vec<String>,
+    pub cert_fingerprint: Option<String>,
+    pub desktop_name: Option<String>,
+    /// The database is unlocked (while locked, pushes go to the spool).
+    pub unlocked: bool,
+}
+
+/// An account the phone reported that has no ledger yet.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileUnboundAccount {
+    pub company: String,
+    pub institution: String,
+    /// `AccountKind` string: bank, creditCard, debitCard, prepaid, wallet, upi, unknown.
+    pub kind: String,
+    pub tail: String,
+    pub proposed_ledger_guid: Option<String>,
+    pub proposed_ledger_name: Option<String>,
+    /// Transactions waiting for the binding.
+    pub txn_count: i64,
+}
+
+/// One phone transaction for Bank › Phone transactions (every state, newest
+/// first): what the phone sent, where it stands and what it is linked to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileTxnRow {
+    pub uuid: String,
+    pub device_name: String,
+    pub company: String,
+    pub entry_date: String,
+    /// Epoch milliseconds of the SMS / transaction.
+    pub txn_at: i64,
+    /// Absolute paise.
+    pub amount: i64,
+    pub deposit: bool,
+    pub counterparty: Option<String>,
+    pub given_name: Option<String>,
+    pub notes: Option<String>,
+    pub reference: Option<String>,
+    pub currency: String,
+    pub institution: Option<String>,
+    pub account_tail: Option<String>,
+    pub ledger_name: Option<String>,
+    /// unbound | pending | ambiguous | matched | unmatched | duplicate | ignored
+    pub status: String,
+    pub reason: Option<String>,
+    pub matched_entry: Option<EntryRef>,
+    pub matched_on: Option<String>,
+    pub dismissed_comment: Option<String>,
+    /// The SMS text, when the phone sent it.
+    pub sms: Option<String>,
+    pub sms_sender: Option<String>,
+}
+
+/// A phone transaction the desktop user has to resolve: a tied match or an
+/// unmatched / foreign-currency row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileMatchItem {
+    pub uuid: String,
+    pub device_name: String,
+    pub company: String,
+    pub entry_date: String,
+    /// Absolute paise.
+    pub amount: i64,
+    pub deposit: bool,
+    pub counterparty: Option<String>,
+    pub reference: Option<String>,
+    pub currency: String,
+    pub account_tail: Option<String>,
+    pub ledger_name: Option<String>,
+    /// `ambiguous` | `unmatched`.
+    pub status: String,
+    /// `tie` | `noCandidate` | `foreignCurrency`.
+    pub reason: Option<String>,
+    /// The tied entries (ambiguous rows only).
+    pub candidates: Vec<EntryRef>,
 }

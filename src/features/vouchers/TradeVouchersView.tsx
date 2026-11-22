@@ -1,3 +1,4 @@
+import { formatDate } from "../../lib/format";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -67,12 +68,6 @@ function qty(n: number): string {
   return n.toLocaleString("en-IN");
 }
 
-function formatDate(iso: string | null): string {
-  if (!iso) return "—";
-  const d = new Date(iso + "T00:00:00");
-  if (isNaN(d.getTime())) return iso;
-  return d.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
-}
 
 const sameKey = (o: HoldingOverride, company: string, godown: string, item: string) =>
   o.company === company && o.godown === godown && o.stockItem.toLowerCase() === item.toLowerCase();
@@ -653,7 +648,7 @@ export function TradeVouchersView() {
   return (
     <section class="push-view">
       <header class="push-head">
-        <h2>Push Trades to Tally</h2>
+        <h2>Push trades to Tally</h2>
         <div class="push-tabs" role="tablist">
           <button
             ref={firstTab}
@@ -684,6 +679,8 @@ export function TradeVouchersView() {
       ))}
 
       {loading && !overview && <p class="placeholder">Loading…</p>}
+
+      {overview && companies.length > 0 && <PushSteps companies={companies} />}
 
       {overview && companies.length > 0 && (
         <HoldingsReportsPanel
@@ -722,7 +719,7 @@ export function TradeVouchersView() {
               )}
               <span class="push-company-spacer" />
               <button
-                class="push-btn"
+                class="primary"
                 disabled={!c.readyToPush || pushingCompany !== null || loading}
                 onClick={() => doPush(c)}
               >
@@ -806,5 +803,33 @@ export function TradeVouchersView() {
         );
       })}
     </section>
+  );
+}
+
+/** The order of the work at a glance: reports → mismatches → push. */
+function PushSteps({ companies }: { companies: TradeCompanyPush[] }) {
+  const missing = companies.reduce((n, c) => n + c.godowns.filter((g) => !c.reports.some((r) => r.godownGuid === g.guid)).length, 0);
+  const unverified = companies.reduce((n, c) => n + c.unverifiedGroups, 0);
+  const ready = companies.reduce((n, c) => n + c.readyGroups + c.rebookGroups, 0);
+  const steps = [
+    {
+      done: missing === 0,
+      text: missing === 0 ? "Holdings reports uploaded" : `Upload holdings reports — ${missing} demat${missing === 1 ? "" : "s"} without one`,
+    },
+    {
+      done: missing === 0 && unverified === 0,
+      text: unverified === 0 ? "Holdings match the reports" : `Resolve mismatches — ${unverified} group${unverified === 1 ? "" : "s"} held back (Stock Summary)`,
+    },
+    { done: false, text: ready ? `Push — ${ready} group${ready === 1 ? "" : "s"} ready` : "Push — nothing ready yet" },
+  ];
+  const current = steps.findIndex((s) => !s.done);
+  return (
+    <ol class="push-steps">
+      {steps.map((s, i) => (
+        <li key={i} class={s.done ? "done" : i === current ? "current" : ""}>
+          <span class="push-step-n">{s.done ? "✓" : i + 1}</span> {s.text}
+        </li>
+      ))}
+    </ol>
   );
 }

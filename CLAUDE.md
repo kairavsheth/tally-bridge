@@ -6,8 +6,8 @@ vouchers, and push them to Tally through its local XML API (default
 `http://localhost:9000`; the host/port are configurable in **Settings → Tally
 connection**, persisted as `tally.host`/`tally.port` and applied to the live
 `TallyClient` on save and on unlock — see `TallyClient::build_endpoint` /
-`commands::tally::apply_tally_endpoint`). Offline except for explicit,
-user-triggered calls: **Fetch corporate actions** (Import Trades) reads NSE's
+`commands::tally::apply_tally_endpoint`). Offline except for the **mobile-sync LAN listener** (paired phones on the
+local network only — see *Mobile sync*) and explicit, user-triggered calls: **Fetch corporate actions** (Import Trades) reads NSE's
 public corporate-actions feed + security lists, BSE's bhavcopy, and the
 BharatStock API for BSE-only stocks; **Create stock item** reads the same
 exchange lists (see *Corporate actions module*). Bank-side classification
@@ -68,6 +68,7 @@ Strict layering in the Rust backend (`src-tauri/src/lib.rs` documents it):
 | `learn/` | **Human-in-the-loop assignment learner** (pure, domain-agnostic, reusable): `clean` (noise stripping + keyword extraction; `name_keywords` keeps short numbers like FY suffixes), `features` (namespaced, weighted, L2-normalised sparse context vectors), `knn` (kNN vote over remembered decisions + idf name match vs the candidate masters; **abstains** on doubt and returns ranked suggestions), `Outcome`/`rewards_for` (review action → signed reward). Masters are labels by **Tally GUID**. Domain adapter for trades: `trades::classify`; persistence: `db::learn`. See *Auto-classify (assignment learner)*. |
 | `vouchers/` | Classified entry → Tally voucher `<TALLYMESSAGE>` (`render_tally_message`): voucher type from **both ledgers' group roles** via `tally::xml::voucher_type(debit_money, credit_money)` (money=Cash/Bank-not-OD, `group_roles::is_money`: money↔money=Contra, money debit=Receipt, money credit=Payment, else Journal); stable `REMOTEID` for idempotent re-push. Driven by `commands/vouchers` (`push_summary` + chronological, resumable `push_vouchers`). `vouchers/trade.rs` renders a trade group as a Journal voucher (verified template shape; consumed once trade push wires in). |
 | `tally/` | HTTP client + XML envelope builders/parsers. **Every `TallyClient` method takes a company GUID** and resolves its current name (writes: always live; reads: a ≤20 s memo); writes take names only from a live `LiveMasters` snapshot (`live_masters(company, MasterSet)` → `ledger(guid)` / `stock_item(guid)` / `godown(guid)`, an error if the GUID is gone from Tally) — see *Tally entity identity*. `xml.rs` builds the company/ledger export envelopes and parses GUID, `<BANKDETAILS>` account no, parent group, opening/closing balances, plus the account-/stock-group trees (`account_groups_request`, `stock_groups_request`, `PARENT` on every master). The parsed bank/cash/link flags are only provisional guesses — the cache re-derives them from the user's **group roles**. All Tally XML quirks stay here. **Verified against a live Tally version.** |
+| `sync/` | **Mobile sync daemon** (phase 3b; wire contract `docs/mobile-protocol/PROTOCOL.md`): HTTPS on the LAN (hyper 1 over tokio-rustls, self-signed desktop cert, client certs requested but authenticated at the route layer by SHA-256 pin) that runs whenever the app is open, locked or unlocked. `identity` (`sync_identity.json` beside `vault.json`: cert + key — DPAPI-wrapped on Windows, 0600 elsewhere —, device allowlist, port, spool **public** key; started at launch only if it exists, created by `ensure_identity`), `routes` (thin handlers over `db::mobile`; db mutex held only inside `spawn_blocking`), `spool` (locked `POST /v1/txns` bodies sealed to the spool public key — X25519 + HKDF + XChaCha20-Poly1305 — appended to `sync_spool.bin`, 64 MiB cap; the private key lives only in the DB, setting `mobile.spoolKey`; `drain_spool` replays on unlock), `mdns` (`_tallybridge._tcp`), `tls`, `server`. `install_connection` publishes the unlocked connection (allowlist rewrite + spool drain under the db mutex). |
 | `intercompany` | **Intercompany linked accounts** (pure): `reciprocal_links` finds Family-Loan / Add-on-Card ledger pairs whose `LINKEDCOMPANY`/`LINKEDLEDGER` UDFs point at each other across **every** company combination; `compare_balances` checks the two closing balances are equal and opposite (Tally sign ⇒ `a + b = 0`), net of the app's unpushed entries (`db::intercompany::pending_net`) → `matched` / `pendingPush` / `mismatch` / `unknown`. See *Intercompany accounts*. |
 | `group_roles` | **Which Tally groups play which role** (pure; replaces the old hard-coded group-name checks). `ROLES`: ledger roles bank / bankOd / cash / familyLoan / addonCard / broker / investment / capital / capitalGains / dividend / tradeExpense, stock roles shares / etf. Config = setting `masters.groupRoles` `{role: [group names]}` (names, not GUIDs — shared across companies). A master plays a role when its parent group **or any ancestor** (`GroupTree.lineage`) is configured; an **unset** role uses its built-in guess (`guess_bank` etc. — banking roles only) or filters nothing. `ledger_flags` → `is_bank`/`is_od`/`is_cash`/`link_group`; `filter_by_roles` (falls back to everything when nothing matches). See *Group roles*. |
 | `auth/` | Key management: master DB key wrapped (XChaCha20-Poly1305) under authenticator-derived KEKs (HKDF-SHA256) in `vault.json`. Authenticators implement `SecretSource` (FIDO2 hmac-secret semantics): `windows_passkey.rs` (native WebAuthn dialog), `fido2.rs` (raw CTAP2/USB-HID, Linux/macOS), `recovery.rs` (one-time recovery code), INSECURE dev secret when `TALLY_BRIDGE_INSECURE_DEV_AUTH=1`. |
@@ -92,21 +93,78 @@ reason prompt.
 
 ### App shell & keyboard (Tally ERP 9-styled)
 
-`src/app.tsx` renders a title bar, a left **Gateway** menu with highlighted
-access keys (grouped under **Bank** / **Trades** / **Config** headings —
-`MENU` is a list of groups; `MENU_ITEMS` is the flat view used for keyboard
-lookup and the current-screen label), the active screen, and a bottom status
-bar showing only the current screen name on the right (the old function-key
-button row was removed). Screens and hotkeys: **Alt+S** Import Statement,
-**Alt+E** Import Expense, **Alt+T** Import Trades (the old *Review Trades*
-screen / Alt+W was **removed** — Classify Trades replaced it),
-**Alt+B** Classify Bank (`ClassifyBankView` — the bank entries' review /
-edit screen; it replaced the Day Book, Alt+D, removed),
-**Alt+C** Classify Trades (the auto-classify review screen, `TradeClassifyView`),
-**Alt+A** Corporate Actions (`CorporateActionsView` — fetched corporate actions + their inputs, and the Stock mapping list),
-**Alt+P** Push to Tally (the home/summary + voucher-push screen, `VouchersView`),
-**Alt+U** Push Trades to Tally (the trade-voucher push screen,
-`TradeVouchersView`), **Alt+G** Settings, **Alt+L** Lock.
+`src/app.tsx` renders a title bar (the current `Section › Page` + a Tally
+status dot — no fixed slogan), a left **Gateway** menu (collapsible to an icon
+rail, `app.gatewayRail` in browser storage) of **Home + four sections** —
+`SECTIONS`: **Home** (Alt+H, the landing screen), **Bank** (Import statement ·
+Statements · Passbook entry · Daybook · Phone transactions · Push to
+Tally), **Trades** (Import trades · Manual entry · Trade review · Corporate
+actions · Push to Tally), **Audit** *(parked)* and **Settings** — where only
+the open section lists its pages, and a bottom status bar (the page's key
+hints). Section buttons carry **count badges** (Bank / Trades: work waiting;
+Settings: intercompany mismatches) from `lib/attention.ts`. Design:
+`docs/ui-rework-spec.md` (2026-11-17) + the UX pass of 2026-11-18
+(`/mnt/project-files/docs/desktop-ux-eval/`). Keys (a `window` keydown
+listener, so they work wherever focus is): **Ctrl+1…4** open a section (its
+last-used page); page access keys **Alt+H** Home (`HomeView`), **Alt+S** Import
+statement (`BankImportPage` over `ImportView`; several files picked or
+**dropped on the window** — `getCurrentWebview().onDragDropEvent` — form a
+per-file queue, each previewed / saved in turn, then the Daybook opens on all
+of them; the **Import Expense screen was removed** 2026-11-18 — expenses arrive
+from the paired Kharcha phones), **Alt+E** Statements (`StatementsView`:
+every imported statement — `list_statements` → `StatementSummary` — with
+per-account coverage + gaps, Open entries → Daybook, and **Void statement…**,
+moved here from the Daybook entry panel), **Alt+K** Passbook entry
+(`PassbookEntryView`, `docs/manual-passbook-entry.md`: for passbook-only
+accounts — company · bank ledger · optional page label · opening prefilled by
+`passbook_opening` (the statement import's opening anchor); a spreadsheet-like
+Date · Particulars · Chq/Ref · Withdrawal · Deposit · Balance grid with a live
+running balance (blank balance shows the computed one as ghost text, a typed
+one that disagrees flags the row), dd/mm with the year inferred from the row
+above; Enter next cell, Ctrl+D copy from above, Ctrl+Ins/Del rows,
+Ctrl+Enter review. **Review** = `preview_passbook` → `ingest::passbook::build`
+turns the rows into a `ParsedStatement` and runs the statement import's own
+preview (`commands::import::preview_parsed`, `PreviewSource::Passbook`: no OD
+sign flip, account "matched"), shown in `ImportView`'s `preset` mode and saved
+by `confirm_import` — so duplicates, transfers, balance overrides and the
+Daybook hand-off are identical. File hash `passbook:<sha256 of the rows>`
+(the account learner skips it); the draft lives in settings
+`passbook.draft.<ledger GUID>` + `passbook.lastLedger`), **Alt+D** (alias Alt+B) Daybook
+(`ClassifyBankView`), **Alt+O** Phone transactions (`PhoneTransactionsView`:
+accounts to bind, then every phone txn by tab — Needs you / Waiting for
+statement / Matched / Dismissed / All, `mobile_txn_list` → `MobileTxnRow` — and
+a drawer with the SMS, link / tied candidates and Dismiss), **Alt+P** Push to
+Tally, **Alt+T** Import trades, **Alt+N** Manual entry (`ManualTradeEntryView`:
+IPO / FPO / OFS and Off-market & gifts), **Alt+R** (alias Alt+C) Trade review
+(`TradeClassifyView`, formerly "Classify trades"), **Alt+A** Corporate actions
+(inbox: To do / Done / Skipped / All, detail in steps, Stock mapping as a
+secondary view), **Alt+U** Trades › Push to Tally, **Alt+G** Settings, **Alt+M**
+Settings › Mobile devices, **Alt+L** Lock. **Home** ("What needs attention")
+is an inbox of counts, each a link into the filtered view (Daybook review
+chips, Statements, Phone transactions, Push, Trade review, Corporate actions;
+Tally status), composed client-side by `lib/attention.ts` from existing
+commands (bank review counts over this FY, `push_summary`, the mobile work
+lists, `trade_review_items`, `ca_overview`), refreshed on every screen switch
+and every 2 min. **Settings** (`SettingsView({section, onSection,
+onOpenPhoneTxns})`) is a sub-menu (General: Tally connection, Companies,
+Security & keys · Tally masters: Group roles, Intercompany accounts · Bank:
+Mobile devices — pairing / revoking only; its counts link to Phone
+transactions —, Classifier starting knowledge · Trades: Default ledgers &
+charges, Contract-note import, Corporate actions API) showing one section at a
+time (selection follows focus); alerts deep-link to a section. **Hand-offs**
+(`App.openDaybook(items)` / `openTradeReview` / `openPhone(tab)`): Import
+trades → Trade review filtered to the new files; **Import statement → Daybook
+filtered to the saved statement(s)** (`statementClause(fileHash)`, which also
+suppresses the implicit date window); every blocker count on Push to Tally /
+Home → the Daybook on that company · account · status.
+Shared widgets: `PageHeader`, `Segmented`, `ParkedScreen`, `Menu` (`MenuButton`
+— a real action menu, never a `<select>` used as one; `HelpToggle` — a "?"
+that reveals long help under a one-line summary), `DateInput` (dd/mm/yyyy text
++ calendar button; the native date input follows the OS locale). Dates and
+money are shown through `lib/format.ts` only (`formatDate` "1 Oct 2026",
+`formatDateTime`, `rupee`, `signedRupee` "−₹150.00") — never
+`toLocaleDateString`. Status words are the same four everywhere: **Needs
+ledger / Needs input · Check · Waiting · Done** (+ New / Pushed / Deleted).
 Switching screens remounts the
 view; each screen autofocuses its first control on mount (ImportView focuses
 the Statement file button) — replicate this for new screens.
@@ -285,6 +343,12 @@ mirrors this on the backend).
   the row right after a skipped run (accepted friction).
 
 ## Expense module — end-to-end flow
+
+> **UI removed (2026-11-18).** The Import Expense screen is gone — expenses
+> come from paired phones (*Mobile sync*). The `expense/` module stays: its
+> matching / routing is shared with mobile sync, and the
+> `import_expense_report` / `confirm_expense_import` commands are still
+> registered (no frontend caller) until a backend clean-up removes them.
 
 An expense report (from an expense-tracker app) carries the classification a
 bank statement lacks — which **home account** paid, plus category, tags and a
@@ -993,6 +1057,39 @@ FIFO / Stock Summary / entitlements treat it as a receipt
 Classify Trades filters `kind:ipo` / `source:ipo`. Booked allotments are listed
 on the tab (delete with a reason until pushed).
 
+### Off-market trades & gifts (Corporate Actions → *Off-market & gifts* tab)
+
+Shares that moved without a contract note, entered by hand (`OffMarketTab.tsx`,
+`commands/offmarket.rs`, `db/offmarket.rs`): company · demat · date ·
+counterparty (`trade_groups.counterparty`, migration `0005`) · reference
+(DIS / slip no., kept as `contract_no`) · narration (blank = generated) and a
+ledger the user picks (suggestions = earlier entries). Default Shares / ETF
+(+ STCG / LTCG and the capitalise-deductible ledger on an off-market sale) come
+from Settings → Trade defaults; the learner skips these groups
+(`is_corporate_action_source`: sources `offMarket` / `gift`).
+
+- **Off-market trade** (`source_kind = 'offMarket'`, broker `offmarket`): plain
+  buy / sell lines (stock item from the company's Shares / ETF items; symbol /
+  ISIN from Stock mapping) + optional charges (kind, label, amount, expense
+  ledger), the party ledger = the ledger it was paid from / received in. Books
+  **exactly like a contract note** (FIFO, deductible charges into cost, a CG
+  voucher on a sale).
+- **Gift given** (`source_kind = 'gift'`, one `sell` line labelled `GIFT`,
+  `trades::is_gift_out_line`): FIFO draws the shares out; `build_gift_out`
+  books gift ledger (`suspense_ledger_*`) Dr / Shares Cr at the drawn batches'
+  cost — **no CG voucher** (a gift isn't a transfer).
+- **Gift received** (one `corporateAction` line labelled `GIFT` per donor lot,
+  `is_gift_in_line`; `trade_ref` = the donor's batch `"{YYYYMMDD} {Pur|Bonus…}"`,
+  `amount` = the lot's cost): each lot received at the donor's cost into
+  `"{donor batch} {YYYYMMDD} Gift"` (`trades::gift_batch_name`, MFDON = gift
+  date — the donor's acquisition date leads the name, so FIFO place and holding
+  period carry over); Shares Dr / gift ledger Cr. Zero-cost lots carry no
+  rate / amount; a wholly zero-cost gift gets the ±1-paise pair on the gift
+  ledger. Both shapes mirror the user's own Tally gift vouchers.
+- Classify Trades: kinds `giftIn` / `giftOut`, sources `offMarket` / `gift`; a
+  gift's ledger is the `suspenseLedger` slot. Gifts received count toward
+  corporate-action entitlements.
+
 ### Creating stock items
 
 Stock items can be created in Tally from any stock-item picker — the
@@ -1121,6 +1218,102 @@ wired** to it (planned once it proves itself).
 - **Reused for bank entries** by Classify Bank (`daybook::classify`, see
   *Classify Bank (bank auto-classifier)*): same engine, store, chips, slot rows
   and layout.
+
+## Mobile sync (Settings-adjacent: **Alt+M Devices**)
+
+The txnTracker Android app pushes its transactions to the desktop over the LAN;
+wire contract in `docs/mobile-protocol/PROTOCOL.md`. Pieces: `sync/` (daemon),
+`db/mobile.rs` (devices, pairing tokens, `mobile_txns`, account bindings),
+`mobile/` (pure rules; `mobile::pairing` = LAN address filter + QR payload/SVG),
+`commands/mobile.rs` + `features/mobile/DevicesView.tsx`.
+
+- **Daemon**: an HTTPS listener (self-signed cert pinned by the phone, port
+  47563 + up to 10 fallbacks) started at launch whenever `sync_identity.json`
+  exists, and by the first pairing; it runs locked or unlocked. The identity file
+  (beside `vault.json`) holds the cert + key, the device allowlist and the spool
+  **public** key, so the daemon needs no database key. While locked, pushes are
+  sealed into a **spool** (X25519 to the DB-held private key) and replayed on
+  unlock (`sync::install_connection`). mDNS advertises `_tallybridge._tcp`.
+- **Pairing** (`mobile_pair_start(company GUID, label)`): ensures the
+  identity, creates a one-time 5-minute token (only its SHA-256 stored) and
+  returns the PROTOCOL §2.1 QR payload (every non-loopback, non-link-local IPv4
+  address) + a server-rendered SVG. The modal polls `mobile_pair_status(pairingId
+  = token hash)` every 2 s (pending / paired / expired). A device's person *is* its company: the add-on
+  card holder check uses the company name + the add-on ledger name.
+- **Revoke** (`mobile_revoke_device`, reason required, stored in
+  `devices.revoked_comment`) rewrites the allowlist at once. The device table
+  shows per-device counts by `mobile_txns.status` (pending / unbound / unmatched
+  / tied).
+- **Work list**: unbound accounts (stored phone proposals whose tail didn't match
+  the proposed ledger, plus tails with `unbound` transactions) are bound to one of
+  the company's bank / bank-OD / add-on-card ledgers (`mobile_bind_account`,
+  validated server-side) — which moves its transactions to `pending`.
+- **Matching** (`db/mobile_match.rs`, over the pure `mobile::{matching, dedupe,
+  enrich, binding}` + `expense::routing`): `run_matching(scope)` — scope = uuids |
+  ledger + date range | account — runs inside the page's transaction at the end of
+  every pushed / spooled `/v1/txns` page, after `bind_account`, and at the end of
+  `confirm_import` (statement period ± 3 days; failures are logged, never fail the
+  caller). Per eligible row (unbound / pending / ambiguous / unmatched /
+  duplicate): auto-bind when `rank_ledgers` has exactly one hit (never over a
+  removed binding or a phone proposal), route add-on cards to the parent ledger
+  (holder check = company name + add-on ledger, `expense::routing::holder_check`), dedupe across devices
+  (arrival order = rowid), load **free** candidates in SQL
+  (`store::entries_for_match(.., MatchFor::Mobile)`: not deleted / pushed /
+  mirror, no non-mobile `metadata.expense`, side not already linked; a merged
+  contra offers both sides), `match_txn` → `matched` (+ enrichment of confirmed
+  input onto `metadata.expense`/`metadata.mobile`, `applied_rev`), `ambiguous`
+  (tie), `pending` or `unmatched` (statement coverage ≥ 3 days past), foreign
+  currency `unmatched`. A changed row gets a new `seq`. A later rev: matcher facts
+  changed → release (strip enrichment) then re-match; input only → re-sync
+  enrichment (un-confirmed removes it, link stays); notExpense / deleted → release,
+  `ignored`. Re-classifying after enrichment is implemented
+  (`db::mobile_match::reclassify_after_enrichment`, see *Classify Bank*): inside
+  `run_matching` the enriched entry ids are collected and classified **once** at the
+  end of the outermost run (one `classify_entries` call, one shared `Cache`).
+  The row's `match_ledger_guid` (the parent card for an add-on) survives a newer
+  rev that keeps its link; the push lock and `Change.locked` are partner-aware
+  (`store::entry_push_locked`), and `mark_voucher_pushed` stamps a seq on the
+  linked txns (`db::mobile::touch_linked`) so `locked` reaches the phones.
+- **Lifecycle** (hooks inside `store.rs` transactions): soft delete / void →
+  linked txns back to `pending` (`awaitingStatement` / `voided`, enrichment
+  removed); contra merge → links follow the superseded entry to the survivor
+  (unenriched when the survivor already carries another txn's); unmerge releases
+  the survivor's txns matched through the revived entry's ledger and re-matches
+  them (they re-link to the revived entry); restore / statement import re-match the
+  ledger over the date range padded by `CANDIDATE_DAYS` (7).
+- **Match work list** (Bank › Phone transactions, moved out of Settings
+  2026-11-18): tied matches (pick one of the candidate entries)
+  and unmatched / foreign-currency rows (link by hand from the free entries of that
+  ledger ±7 days, or **Dismiss…** with a required comment → `ignored`, reason
+  `dismissed`, `dismissed_comment`) — `mobile_match_work_list`,
+  `mobile_txn_candidates`, `mobile_link_manual`, `mobile_dismiss_txn`.
+
+## Companies (setup step + Settings → Companies)
+
+Tally Bridge does **not** take every company open in Tally (extra companies are
+often open). After the first unlock with no companies, `App` shows
+`CompanySetupView`: `company_choices` reads the companies open in Tally
+(launching it if needed) and the user ticks which belong to Bridge (the
+Tally address / port can be changed right there — the shared
+`TallyConnectionSection`, also Settings → Tally connection — and saving
+re-reads the list) →
+`set_bridge_companies` (replaces the whole set; at least one). From then on
+only those are fetched / offered anywhere (`fetch_companies` returns just them —
+empty means "not set up"; corporate actions, intercompany scans, group roles,
+mobile pairing and reference data all read `read_companies`). **Settings →
+Companies** (`CompaniesSection`) adds more (open companies not yet in Bridge)
+or removes one (danger confirm; its data stays, hidden; the last one can't be
+removed).
+
+**Tally status** (`tally_status(launch)` → `TallyStatus { state ready |
+launched | unreachable, message, openCompanies, missing }`, never an error for a
+Tally problem): `lib/tallyStatusMonitor.ts` runs it with `launch: true` once
+after unlock (starts Tally if it isn't running — see *Tally client retries*),
+then with `launch: false` every 2 min and on window focus (a background check
+never reopens a Tally the user closed). Alert strips under the title bar:
+Tally unavailable (message + Start Tally / Retry), **"Open X and Y in Tally"**
+for Bridge companies not loaded in Tally (Re-check / Dismiss until the set
+changes, plus a title-bar badge), and an info strip when we started Tally.
 
 ## Intercompany accounts (Settings → Intercompany Accounts)
 
@@ -1361,17 +1554,25 @@ own parent groups are offered too, so the picker works regardless).
   voucher response counts as success only with `CREATED + ALTERED ≥ 1`, no
   `EXCEPTIONS` and recognisable import counters (`parse_voucher_response`) —
   `IGNORED 1` or a non-Tally reply is a failure, never stamped pushed.
-- **Tally client retries**: only a failed *connection* to a **local** endpoint
-  (the request never left) launches an installed Tally (TallyPrime, else ERP 9,
-  if found) and retries once; a timeout after sending is reported, never
-  re-sent (re-pushing is the safe recovery — the stable REMOTEID ALTERs).
+- **Tally client retries**: only a failed *connection* (the request never
+  left) goes through `TallyClient::ensure_running`, then retries once; a
+  timeout after sending is reported, never re-sent (re-pushing is the safe
+  recovery — the stable REMOTEID ALTERs). `ensure_running` (serialised by a
+  launch lock, so a burst launches once): `probe()` — a GET that must return
+  Tally's own "Server is Running" reply (another program on the port is
+  `Foreign`, an accepted-but-silent connection `Busy`, nothing `Down`); on a
+  **local** endpoint a `Down` Tally is launched (TallyPrime, else ERP 9, if
+  found) unless its process is already running (`tasklist` on Windows — then
+  it's waited for, never launched twice), polling every second up to 60 s
+  (20 s for an already-starting one). Every failure is a user-facing message
+  (open Tally / check F1 › Settings › Connectivity / fix the port).
 
 ## Data schema
 
 A baseline migration, `db/sql/0001_schema.sql`, plus `0002_learn_origin.sql`
 (seed vs user learner examples) and `0003_addon_parent_card.sql`
 (`tally_ledgers.parent_card_ledger_guid`; `intercompany_links.child_company /
-parent_card_guid / parent_card_name`) (applied by `db/migrations.rs`). The history was flattened on 2026-10-15 (and again on
+parent_card_guid / parent_card_name`), `0004_mobile_sync.sql` (mobile sync: devices, pairing tokens, `mobile_txns`, account bindings) and `0005_trade_counterparty.sql` (`trade_groups.counterparty`) (applied by `db/migrations.rs`). The history was flattened on 2026-10-15 (and again on
 2026-10-17, folding in the trade-push tables, then statement voiding and the
 holdings-report sections) while still building v0 (all data was test data,
 wiped). From the first real release on migrations are **forward-only — never
@@ -1382,8 +1583,12 @@ every `company` column holds the **company GUID**; ledgers / stock items /
 godowns are referenced by `*_guid`; a name column beside a GUID is a display
 label refreshed by `db::cache::refresh_display_names` and never a key.
 
-- **`tally_companies`** `(guid PK, name, fetched_at)` — upserted by GUID,
-  never wiped (a company not open in Tally keeps its last known name).
+- **`tally_companies`** `(guid PK, name, in_bridge, fetched_at)` — **only the
+  companies the user chose for Tally Bridge** (see *Companies*), never every
+  company open in Tally. A Tally refresh only renames existing rows by GUID
+  (`cache::upsert_companies` never inserts); `cache::set_bridge_companies`
+  replaces the set. A removed company keeps its row with `in_bridge = 0` (its
+  data keeps a name) and drops out of `read_companies` / every picker.
 - **`tally_ledgers`** `(guid PK, company, name, parent, is_bank, is_od,
   is_cash, link_group, roles, bank_account_no, opening_balance,
   closing_balance, linked_company_guid, linked_ledger_guid, fetched_at)` —
@@ -1558,8 +1763,8 @@ broker **contract notes** only (`.pdf` via a configured docling converter,
 `.xml`/`.xlsx`/`.xls`/`.csv`/`.md`) → reconciled (Claude Code fallback for
 failures) + duplicate-checked read-only preview → save → Classify Trades
 (filtered to the new imports) → push. Corporate actions, IPO and off-market
-transfers are parked (not imported; groups imported earlier keep their
-rendering). Bank entries are reviewed, edited and corrected on **Classify
+transfers are not imported from files; off-market trades and gifts are entered
+by hand on Corporate Actions → *Off-market & gifts*. Bank entries are reviewed, edited and corrected on **Classify
 Bank** (Alt+B — see *Classify Bank (bank auto-classifier)*), which replaced
 the old **Day Book** grid (`ClassifyView`, removed 2026-10-17 once every one
 of its features had moved): per-entry review and edit, type conversions
@@ -1712,6 +1917,24 @@ status filter; review chips count as a filter for the implicit date window);
 `commands/bank_classify.rs`; **import is untouched** (statement / expense
 import assign nothing — the expense import will become pure matching).
 
+
+**Two views** (`classifyBank.view`, browser storage): the **grid** (default) —
+one compact row per entry: date · payee (the cleaned **counterparty**,
+`LedgerEntryRow.counterparty` from `daybook::narration::parse` on the
+preserved statement narration; the raw narration small underneath) · company ·
+signed amount · an **inline ledger picker** for the counterpart / cash ledger
+(suggestions first with their %, a pick = a learned decision) · inline
+narration · one status word · ✓ (accept what the row shows, then the next
+row needing work) or **Open** (a disagreement, a proposed type change, a
+waiting transfer, or an empty non-ledger slot). Keys ↑/↓ row, Enter open, A
+accept, L ledger, N narration, Space select. **Enter / ⋯ opens the entry in a
+drawer** over the grid (or **pinned beside** it, `classifyBank.drawerPinned`)
+with every row, the type change, ⋯ More (Re-classify, Un-review all, Delete…)
+and the statement row / similar decisions in a collapsible section. The
+**detail** view is the three-column `ReviewLayout` (which slides the source
+column over the entry when the window is too narrow for three columns).
+Status tabs (Needs you · Needs ledger · Check · Waiting · Done · Pushed · All,
+counts before the status filter) replace the review chips.
 - **Entity** = an imported `ledger_entries` row (`is_mirror = 0`), learner
   domain `daybook`. **Slots** by type (`daybook::classify::slots`): `type`
   (always), then normal → `counterLedger`; cash contra → `cashLedger`; contra
@@ -1777,8 +2000,53 @@ import assign nothing — the expense import will become pure matching).
   goes through the entry panel's own paths (`record_decisions`, `convert` —
   reviewed and taught); an entry an action doesn't fit is skipped with the
   reason (`BankBulkResult.skipped`).
-- **Void whole statement…** (action bar, reason + red confirm →
-  `void_statement`), the original statement / expense rows of the entry
+- **Phone inputs** (mobile sync; `metadata.mobile` beside `metadata.expense`
+  with `source: "mobile"`): **every Kharcha field is a classifier input**
+  (`db::daybook::context` → `Context.given_name` / `on_behalf_of` +
+  `Context.mobile: MobileContext`, the rest read from the linked
+  `mobile_txns` row by `metadata.mobile.uuid`): category / tags / notes (as
+  `metadata.expense`), given name, on behalf of, the SMS **merchant key**
+  (`mk=`), SMS counterparty (`smscp~`) and channel (`smsch=`), the user's
+  **kind** (`mkind=`: expense / income / ownTransfer / cashWithdrawal /
+  notMine), **receipt type** + **settlement reason** (`rt=` / `sr=`, money
+  received), and time of day / weekend (`tod=` / `wkend=`, IST). Weights per
+  field are in `classify::query`; the SMS reference (a UTR) is noise and the
+  amount / direction / date duplicate the statement's. On top of the
+  full-context kNN, **facets** (`learn::Facet`, `classify::facets`) give a
+  strong single input its own vote from its past mappings — the smoothed
+  share `weight × vote / (mass + 1)` of decisions that input alone matches
+  (≥ 0.7 cosine on its sub-vector; `scope` keys like the direction must
+  agree): ledger rows weigh the **category** 1.2, merchant 1.0, payee 0.9,
+  UPI handle 0.8, counterparty 0.6, tags 0.4 (all scoped to the direction);
+  the type row **on behalf of** 1.2 and the phone kind 0.8; the cross-posted
+  company **on behalf of** 1.5 (+ holder, tags …); the linked pair on behalf
+  of 0.8. A facet counts as history support for auto-assign and its reason
+  ("category “Food” → this in 3 of 3 past decisions", `Scored.facet_basis`)
+  shows on the slot. `onBehalfOf` (another company) also raises a **direct
+  proposal** (`classify::direct_cross_post`): on a normal entry whose company
+  is linked to that company, the `type` row is a `conflict` "Change to
+  Cross-posting → Company B" at once (and `crossPostCompany` pre-picks it);
+  `onBehalfOf` = the entry's **own** company is a deliberate "not a
+  cross-posting" (`obo=self` feature, and a history-based cross-posting
+  proposal is withdrawn to a chip); kind **cashWithdrawal** proposes **Cash
+  contra** directly (`classify::direct_cash_contra`). Proposals are never
+  applied except through `convert_bank_entry` on accept. The given name is
+  also a name keyword (as are the merchant key and SMS counterparty) and the
+  **`@Payee`** template field; `@Merchant` (SMS counterparty) and
+  `@Received` ("Settlement (refund)") are template fields too. After every
+  enrichment write or removal `db::mobile_match::reclassify_after_enrichment`
+  runs `db::bank_classify::classify_entries(conn, ids, rerun = true)` (the
+  reusable, Tally-free body of `classify_bank_entries`; errors are logged and
+  undone, never fail matching) — reviewed slots are untouched, values land as
+  `auto`. The phone teaches the learner nothing (no `db::learn::record` in the
+  mobile path); only review on Classify Bank does. Location is not on the
+  wire yet (protocol v1), so it is not an input. UI: 📱 badge + given name on
+  list rows / entry header, the SMS (`mobile_txns.sms`, via
+  `EntryDetail.mobile`) in the source column (incl. "Received as: Settlement
+  (refund)"), and a `mobile` smart term (`expense.source:mobile`).
+- **Void statement…** lives on **Bank › Statements** (reason + red confirm →
+  `void_statement`; it was on this screen's action bar until 2026-11-18). The
+  original statement / expense rows of the entry
   **and of its linked entry**, and its override / deletion / statement
   balance-override reasons are in the source column; ↻ (Ctrl+R) in an edit
   picker re-reads the ledgers from Tally.

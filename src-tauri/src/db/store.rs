@@ -13,6 +13,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::error::{Error, Result};
 use crate::expense::matching::Candidate;
 use crate::ingest::contra::KnownAccount;
+use crate::mobile::matching::MatchCandidate;
 use crate::models::{
     ConfirmExpenseArgs, ConfirmImportArgs, DateGap,
     EntryFilterContext, EntryPage, EntryQuery, ExpenseApplyResult, ExpenseValues, FilterClause,
@@ -34,6 +35,45 @@ pub fn find_statement_by_hash(conn: &Connection, file_hash: &str) -> Result<Opti
 /// (renamed `{hash}~voided~{id}`) so the same file can be re-imported, and it
 /// no longer counts toward coverage. Refused when any of its entries — or a
 /// linked partner — is already pushed to Tally.
+/// Every imported statement (newest period first), skipping the synthetic
+/// cross-posting statements. For Bank › Statements.
+pub fn list_statements(conn: &Connection) -> Result<Vec<crate::models::StatementSummary>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.id, s.file_name, s.file_hash, s.company, s.bank_ledger_guid, l.name,
+                s.from_date, s.to_date, s.imported_at,
+                (SELECT COUNT(*) FROM ledger_entries e WHERE e.statement_id = s.id AND e.deleted = 0),
+                (SELECT COUNT(*) FROM ledger_entries e WHERE e.statement_id = s.id AND e.deleted = 0
+                    AND e.tally_voucher_id IS NOT NULL),
+                (SELECT COUNT(*) FROM ledger_entries e WHERE e.statement_id = s.id AND e.deleted = 1),
+                s.overridden, s.voided, s.voided_comment
+         FROM statements s LEFT JOIN tally_ledgers l ON l.guid = s.bank_ledger_guid
+         WHERE s.file_hash NOT LIKE '__generated__:%'
+         ORDER BY COALESCE(s.to_date, s.imported_at) DESC, s.id DESC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(crate::models::StatementSummary {
+                id: r.get(0)?,
+                file_name: r.get(1)?,
+                file_hash: r.get(2)?,
+                company: r.get(3)?,
+                bank_ledger_guid: r.get(4)?,
+                bank_ledger_name: r.get(5)?,
+                from_date: r.get(6)?,
+                to_date: r.get(7)?,
+                imported_at: r.get(8)?,
+                entries: r.get(9)?,
+                pushed: r.get(10)?,
+                deleted: r.get(11)?,
+                overridden: r.get::<_, i64>(12)? != 0,
+                voided: r.get::<_, i64>(13)? != 0,
+                voided_comment: r.get(14)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 pub fn void_statement(conn: &mut Connection, statement_id: i64, comment: &str) -> Result<usize> {
     let comment = comment.trim();
     if comment.is_empty() {
@@ -72,6 +112,7 @@ pub fn void_statement(conn: &mut Connection, statement_id: i64, comment: &str) -
 
     let tx = conn.transaction()?;
     for &id in &ids {
+        crate::db::mobile_match::on_entry_removed(&tx, id, "voided")?;
         let (contra, contra_partner, ft, cp, is_mirror): (String, Option<i64>, String, String, bool) = tx.query_row(
             "SELECT contra_status, contra_partner_id, fund_transfer_status, cross_post_status, is_mirror
              FROM ledger_entries WHERE id = ?1",
@@ -661,6 +702,28 @@ fn ensure_not_pushed(conn: &Connection, entry_id: i64) -> Result<()> {
     }
 }
 
+/// Whether the entry (or its transfer partner) is already a voucher in Tally.
+pub(crate) fn entry_push_locked(conn: &Connection, entry_id: i64) -> Result<bool> {
+    match ensure_not_pushed(conn, entry_id) {
+        Ok(()) => Ok(false),
+        Err(Error::InvalidInput(_)) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// The entry's `metadata` JSON (an empty object when missing or unparsable).
+pub(crate) fn entry_metadata(conn: &Connection, entry_id: i64) -> Result<serde_json::Value> {
+    let s: String = conn.query_row("SELECT metadata FROM ledger_entries WHERE id = ?1", [entry_id], |r| r.get(0))?;
+    Ok(serde_json::from_str(&s).unwrap_or_else(|_| serde_json::json!({})))
+}
+
+/// Replace an entry's `metadata`, refusing a pushed entry like every mutator.
+pub(crate) fn write_entry_metadata(conn: &Connection, entry_id: i64, metadata: &serde_json::Value) -> Result<()> {
+    ensure_not_pushed(conn, entry_id)?;
+    conn.execute("UPDATE ledger_entries SET metadata = ?2 WHERE id = ?1", params![entry_id, metadata.to_string()])?;
+    Ok(())
+}
+
 /// Cross-reference two fund-transfer entries (they live in different companies
 /// and cannot collapse into one voucher, so both remain).
 fn link_fund_transfer_tx(conn: &Connection, a_id: i64, b_id: i64) -> Result<()> {
@@ -1115,6 +1178,8 @@ fn read_raw_entry(r: &rusqlite::Row) -> rusqlite::Result<RawEntry> {
             entry_type,
             transfer_detection: None,
             expense: expense_from_metadata(&metadata),
+            counterparty: statement_narration_from_metadata(&metadata)
+                .and_then(|n| crate::daybook::narration::parse(&n).counterparty),
             statement_narration: statement_narration_from_metadata(&metadata),
             company: r.get(22)?,
             statement_overridden: r.get::<_, i64>(27)? != 0,
@@ -1249,6 +1314,27 @@ pub fn entry_detail(conn: &Connection, entry_id: i64) -> Result<Option<crate::mo
         deleted_comment: deleted_c,
         statement_overridden,
         statement_override_comment: statement_override_c,
+        mobile: mobile_detail(conn, &meta)?,
+    }))
+}
+
+/// `metadata.mobile` plus the SMS of the linked mobile txn, if one was synced.
+fn mobile_detail(conn: &Connection, meta: &serde_json::Value) -> Result<Option<crate::models::MobileDetail>> {
+    let Some(m) = meta.get("mobile").filter(|m| m.is_object()) else { return Ok(None) };
+    let s = |k: &str| m.get(k).and_then(|v| v.as_str()).filter(|v| !v.trim().is_empty()).map(String::from);
+    let sms: Option<String> = match s("uuid") {
+        Some(uuid) => conn
+            .query_row("SELECT sms FROM mobile_txns WHERE uuid = ?1", [uuid], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten(),
+        None => None,
+    };
+    Ok(Some(crate::models::MobileDetail {
+        given_name: s("givenName"),
+        on_behalf_of: s("onBehalfOf"),
+        receipt_type: s("receiptType"),
+        settlement_reason: s("settlementReason"),
+        sms: sms.and_then(|j| serde_json::from_str(&j).ok()),
     }))
 }
 
@@ -1731,7 +1817,18 @@ fn expense_from_metadata(metadata: &str) -> Option<crate::models::ExpenseEnrichm
     let v = serde_json::from_str::<serde_json::Value>(metadata).ok()?;
     let e = v.get("expense")?;
     let s = |k: &str| e.get(k).and_then(|x| x.as_str()).map(String::from);
-    Some(crate::models::ExpenseEnrichment { category: s("category"), tags: s("tags"), comment: s("comment") })
+    let given_name = v
+        .pointer("/mobile/givenName")
+        .and_then(|x| x.as_str())
+        .filter(|x| !x.trim().is_empty())
+        .map(String::from);
+    Some(crate::models::ExpenseEnrichment {
+        category: s("category"),
+        tags: s("tags"),
+        comment: s("comment"),
+        source: s("source"),
+        given_name,
+    })
 }
 
 /// `(cardHolder, cardHolderCard)` of an entry's metadata.
@@ -1826,6 +1923,18 @@ pub fn set_narration(conn: &Connection, entry_id: i64, narration: &str) -> Resul
 
 /// Soft-delete an entry. A comment is mandatory for the audit trail.
 pub fn soft_delete(conn: &Connection, entry_id: i64, comment: &str) -> Result<()> {
+    conn.execute_batch("SAVEPOINT soft_delete")?;
+    let r = soft_delete_inner(conn, entry_id, comment);
+    match &r {
+        Ok(()) => conn.execute_batch("RELEASE soft_delete")?,
+        Err(_) => {
+            let _ = conn.execute_batch("ROLLBACK TO soft_delete; RELEASE soft_delete");
+        }
+    }
+    r
+}
+
+fn soft_delete_inner(conn: &Connection, entry_id: i64, comment: &str) -> Result<()> {
     ensure_not_pushed(conn, entry_id)?;
     if comment.trim().is_empty() {
         return Err(Error::InvalidInput("a comment is required to delete an entry".into()));
@@ -1841,6 +1950,8 @@ pub fn soft_delete(conn: &Connection, entry_id: i64, comment: &str) -> Result<()
     }
     // A deleted entry can no longer be a transfer counterpart.
     delete_signatures_for_entry(conn, entry_id)?;
+    // A mobile txn linked to it goes back to pending.
+    crate::db::mobile_match::on_entry_removed(conn, entry_id, "awaitingStatement")?;
     Ok(())
 }
 
@@ -1875,7 +1986,10 @@ pub fn restore_entry(conn: &Connection, entry_id: i64) -> Result<()> {
         [entry_id],
     );
     match res {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            crate::db::mobile_match::on_entry_restored(conn, entry_id);
+            Ok(())
+        }
         Err(rusqlite::Error::SqliteFailure(e, _))
             if e.code == rusqlite::ErrorCode::ConstraintViolation =>
         {
@@ -1952,6 +2066,8 @@ fn merge_contra_tx(conn: &Connection, survivor_id: i64, other_id: i64, comment: 
          WHERE id = ?1",
         params![other_id, survivor_id, format!("merged into entry {survivor_id}: {comment}"), now()],
     )?;
+    // A mobile txn linked to the superseded side follows to the survivor.
+    crate::db::mobile_match::on_entry_superseded(conn, other_id, survivor_id)?;
     Ok(())
 }
 
@@ -2073,6 +2189,8 @@ fn unmerge_contra_tx(tx: &Connection, survivor_id: i64) -> Result<()> {
          WHERE id = ?1",
         params![partner_id, survivor_id],
     )?;
+    // Mobile txns that followed the merge but belong to the revived side go back.
+    crate::db::mobile_match::on_entry_unmerged(tx, survivor_id)?;
     Ok(())
 }
 
@@ -2351,8 +2469,22 @@ pub fn convert_to_transfer(conn: &mut Connection, entry_id: i64, partner_id: i64
 /// Re-resolve both sides of a linked transfer or cross-posting from a new pair
 /// (the "change the linked-side ledger on one entry, it changes on the other"
 /// rule). `link_id` must touch the relevant companies.
-pub fn set_transfer_pair(conn: &mut Connection, entry_id: i64, link_id: i64) -> Result<()> {
+pub fn set_transfer_pair(conn: &Connection, entry_id: i64, link_id: i64) -> Result<()> {
     ensure_not_pushed(conn, entry_id)?;
+    // A savepoint (not a transaction) so this also works inside the caller's
+    // transaction — the classifier re-runs it from the mobile matching path.
+    conn.execute_batch("SAVEPOINT set_transfer_pair")?;
+    let r = set_transfer_pair_inner(conn, entry_id, link_id);
+    match &r {
+        Ok(()) => conn.execute_batch("RELEASE set_transfer_pair")?,
+        Err(_) => {
+            let _ = conn.execute_batch("ROLLBACK TO set_transfer_pair; RELEASE set_transfer_pair");
+        }
+    }
+    r
+}
+
+fn set_transfer_pair_inner(conn: &Connection, entry_id: i64, link_id: i64) -> Result<()> {
     let f = entry_facts(conn, entry_id)?;
     let partner: Option<i64> = conn.query_row(
         "SELECT COALESCE(fund_transfer_partner_id, cross_post_partner_id)
@@ -2370,16 +2502,11 @@ pub fn set_transfer_pair(conn: &mut Connection, entry_id: i64, link_id: i64) -> 
         let (source_id, mirror_id) = cross_post_pair(conn, entry_id)?;
         let src = entry_facts(conn, source_id)?;
         let (own, other) = link_half_for(conn, link_id, &src.company)?;
-        let tx = conn.transaction()?;
-        set_open_side(&tx, source_id, Some((&own.1, &own.2)))?;
-        set_pair_ledger(&tx, mirror_id, &other.1, &other.2)?;
-        tx.commit()?;
+        set_open_side(conn, source_id, Some((&own.1, &own.2)))?;
+        set_pair_ledger(conn, mirror_id, &other.1, &other.2)?;
         return Ok(());
     }
-    let tx = conn.transaction()?;
-    apply_transfer_pair(&tx, entry_id, partner_id, link_id)?;
-    tx.commit()?;
-    Ok(())
+    apply_transfer_pair(conn, entry_id, partner_id, link_id)
 }
 
 /// The (source_id, mirror_id) of a cross-posting, given either side.
@@ -2585,26 +2712,96 @@ pub(crate) fn narration_fields_for_entry(
 
 // --- Expense report matching & enrichment ----------------------------------
 
+/// Who is asking for candidates: the two matchers have different notions of
+/// "free".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchFor {
+    /// An expense report: skips any entry that already carries
+    /// `metadata.expense` and anything a mobile txn is linked to.
+    ExpenseReport,
+    /// A mobile txn: skips pushed entries (and those whose transfer partner is
+    /// pushed), mirrors, entries owned by an expense report
+    /// (`metadata.expense` not written by mobile) and a side already linked
+    /// from another mobile txn. A merged contra offers **both** of its bank
+    /// sides, so the second SMS of an own-account transfer can link to it.
+    Mobile,
+}
+
 /// Active statement entries whose locked bank side is one of `ledger_guids` —
 /// the candidates an expense row can match (by account + date + amount).
 /// Entries another expense report already enriched are left out, and the
 /// narration offered for the particulars tie-break falls back to the preserved
 /// statement narration (the editable one defaults to blank).
 pub fn active_entries_for_match(conn: &Connection, ledger_guids: &[String]) -> Result<Vec<Candidate>> {
+    Ok(entries_for_match(conn, ledger_guids, None, MatchFor::ExpenseReport)?
+        .into_iter()
+        .map(|c| c.entry)
+        .collect())
+}
+
+/// Free statement entries on the given ledgers, optionally within an inclusive
+/// date range, filtered in SQL for the asker (see [`MatchFor`]).
+pub fn entries_for_match(
+    conn: &Connection,
+    ledger_guids: &[String],
+    range: Option<(chrono::NaiveDate, chrono::NaiveDate)>,
+    for_: MatchFor,
+) -> Result<Vec<MatchCandidate>> {
     if ledger_guids.is_empty() {
         return Ok(Vec::new());
     }
-    let wanted: std::collections::HashSet<&str> = ledger_guids.iter().map(String::as_str).collect();
-    let mut stmt = conn.prepare(
-        "SELECT id, entry_date, amount,
-                COALESCE(NULLIF(narration, ''), json_extract(metadata, '$.statementNarration'), ''),
-                CASE WHEN debit_locked = 1 THEN debit_ledger_guid ELSE credit_ledger_guid END,
-                debit_locked, metadata
-         FROM ledger_entries
-         WHERE deleted = 0 AND (debit_locked = 1 OR credit_locked = 1)
-           AND json_extract(metadata, '$.expense') IS NULL",
-    )?;
-    let rows = stmt.query_map([], |r| {
+    let guids = serde_json::to_string(ledger_guids).unwrap_or_else(|_| "[]".into());
+    let (from, to) = match range {
+        Some((a, b)) => (Some(a.format("%Y-%m-%d").to_string()), Some(b.format("%Y-%m-%d").to_string())),
+        None => (None, None),
+    };
+    const COLS: &str = "e.id, e.entry_date, e.amount,
+                COALESCE(NULLIF(e.narration, ''), json_extract(e.metadata, '$.statementNarration'), ''),
+                {GUID}, {DEP}, e.metadata, e.txn_ref";
+    const COMMON: &str = "e.deleted = 0 AND ({SIDE})
+           AND ({GUID}) IN (SELECT value FROM json_each(?1))
+           AND (?2 IS NULL OR e.entry_date BETWEEN ?2 AND ?3)";
+    let sql = match for_ {
+        MatchFor::ExpenseReport => format!(
+            "SELECT {cols} FROM ledger_entries e
+             WHERE {common}
+               AND json_extract(e.metadata, '$.expense') IS NULL
+               AND NOT EXISTS (SELECT 1 FROM mobile_txns m
+                                WHERE m.matched_entry_id = e.id AND m.status = 'matched')",
+            cols = COLS
+                .replace("{GUID}", "CASE WHEN e.debit_locked = 1 THEN e.debit_ledger_guid ELSE e.credit_ledger_guid END")
+                .replace("{DEP}", "e.debit_locked"),
+            common = COMMON
+                .replace("{SIDE}", "e.debit_locked = 1 OR e.credit_locked = 1")
+                .replace("{GUID}", "CASE WHEN e.debit_locked = 1 THEN e.debit_ledger_guid ELSE e.credit_ledger_guid END"),
+        ),
+        MatchFor::Mobile => {
+            let side = |guid: &str, dep: &str, locked: &str| {
+                format!(
+                    "SELECT {cols} FROM ledger_entries e
+                     WHERE {common}
+                       AND e.is_mirror = 0 AND e.tally_voucher_id IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM ledger_entries p WHERE p.tally_voucher_id IS NOT NULL
+                                        AND p.id IN (e.contra_partner_id, e.fund_transfer_partner_id,
+                                                     e.cross_post_partner_id))
+                       AND (json_extract(e.metadata, '$.expense') IS NULL
+                            OR json_extract(e.metadata, '$.expense.source') = 'mobile')
+                       AND NOT EXISTS (SELECT 1 FROM mobile_txns m
+                                        WHERE m.matched_entry_id = e.id AND m.status = 'matched'
+                                          AND m.match_ledger_guid = {guid})",
+                    cols = COLS.replace("{GUID}", guid).replace("{DEP}", dep),
+                    common = COMMON.replace("{SIDE}", locked).replace("{GUID}", guid),
+                )
+            };
+            format!(
+                "{} UNION ALL {}",
+                side("e.debit_ledger_guid", "1", "e.debit_locked = 1"),
+                side("e.credit_ledger_guid", "0", "e.credit_locked = 1"),
+            )
+        }
+    };
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![guids, from, to], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
@@ -2613,18 +2810,24 @@ pub fn active_entries_for_match(conn: &Connection, ledger_guids: &[String]) -> R
             r.get::<_, Option<String>>(4)?,
             r.get::<_, bool>(5)?,
             r.get::<_, String>(6)?,
+            r.get::<_, Option<String>>(7)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, date_s, amount, narration, guid, deposit, metadata) = row?;
+        let (id, date_s, amount, narration, guid, deposit, metadata, txn_ref) = row?;
         let Some(guid) = guid else { continue };
-        if !wanted.contains(guid.as_str()) {
-            continue;
-        }
         let Ok(date) = chrono::NaiveDate::parse_from_str(&date_s, "%Y-%m-%d") else { continue };
         let (card_holder, card_holder_card) = holder_of_metadata(&metadata);
-        out.push(Candidate { id, ledger_guid: guid, date, amount, deposit, narration, card_holder, card_holder_card });
+        let statement_narration = serde_json::from_str::<serde_json::Value>(&metadata)
+            .ok()
+            .and_then(|v| v.get("statementNarration").and_then(|x| x.as_str()).map(String::from))
+            .filter(|s| !s.trim().is_empty());
+        out.push(MatchCandidate {
+            entry: Candidate { id, ledger_guid: guid, date, amount, deposit, narration, card_holder, card_holder_card },
+            txn_ref: txn_ref.filter(|s| !s.trim().is_empty()),
+            statement_narration,
+        });
     }
     Ok(out)
 }
@@ -3058,6 +3261,8 @@ pub fn mark_voucher_pushed(conn: &Connection, entry_id: i64, voucher_id: &str) -
         "UPDATE ledger_entries SET tally_voucher_id = ?2 WHERE id = ?1",
         params![entry_id, voucher_id],
     )?;
+    // The phones learn the entry (and its partner) is now locked.
+    crate::db::mobile::touch_linked(conn, entry_id)?;
     Ok(())
 }
 
@@ -3190,6 +3395,25 @@ pub(crate) mod tests {
     /// A row carrying a transfer decision.
     fn row_t(amount: i64, particulars: &str, dedupe: &str, t: crate::models::ConfirmTransfer) -> ConfirmRow {
         ConfirmRow { transfer: Some(t), ..row(amount, particulars, dedupe) }
+    }
+
+    #[test]
+    fn list_statements_counts_entries_and_reads_counterparty() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        save_import(
+            &mut conn,
+            &args(vec![row(-45_000, "UPI/DR/412345678/SWIGGY/YESB/swiggy@yesbank/Payment", "k1"), row(100, "X", "k2")]),
+            &[],
+        )
+        .unwrap();
+        conn.execute("UPDATE ledger_entries SET tally_voucher_id = 'V1' WHERE dedupe_key = 'k2'", []).unwrap();
+        let list = list_statements(&conn).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].entries, list[0].pushed, list[0].deleted), (2, 1, 0));
+        assert!(!list[0].voided);
+        let id: i64 = conn.query_row("SELECT id FROM ledger_entries WHERE dedupe_key = 'k1'", [], |r| r.get(0)).unwrap();
+        let e = get_entry(&conn, id).unwrap().unwrap();
+        assert!(e.counterparty.as_deref().unwrap_or("").to_lowercase().contains("swiggy"));
     }
 
     #[test]
@@ -3969,7 +4193,7 @@ pub(crate) mod tests {
         assert_eq!(m2.credit_ledger_guid.as_deref(), Some("fam-b"));
 
         // Re-resolving the pair from the mirror side updates the source too.
-        set_transfer_pair(&mut conn, mid, link).unwrap();
+        set_transfer_pair(&conn, mid, link).unwrap();
         assert_eq!(get_entry(&conn, a).unwrap().unwrap().debit_ledger_guid.as_deref(), Some("fam-a"));
         assert_eq!(get_entry(&conn, mid).unwrap().unwrap().credit_ledger_guid.as_deref(), Some("fam-b"));
 

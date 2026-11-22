@@ -1,3 +1,5 @@
+import { formatDate } from "../../lib/format";
+import { HelpToggle } from "../../components/Menu";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useDialogs } from "../../components/dialogs";
@@ -10,7 +12,7 @@ import type {
   TradeImportProgress,
 } from "../../lib/types";
 import { formatRate, formatRupees } from "./format";
-import { CaFetchButton } from "../corporateActions/CaFetchButton";
+import { PageHeader } from "../../components/PageHeader";
 
 const EXTENSIONS = ["pdf", "xml", "xlsx", "xls", "csv", "md"];
 
@@ -18,7 +20,7 @@ const STAGE_LABEL: Record<TradeImportProgress["stage"], string> = {
   reading: "Reading",
   converting: "Converting the PDF (docling)",
   parsing: "Parsing",
-  aiFix: "Figures didn't reconcile — asking Claude Code to correct them",
+  aiFix: "Figures didn't add up — re-reading the note",
   checking: "Checking for duplicates",
 };
 
@@ -47,9 +49,11 @@ function effectiveDuplicate(f: TradeImportFile, removedNames: Set<string>): Trad
 export function TradeImportView({
   onImported,
   onOpenCorporateActions,
+  onOpenManualEntry,
 }: {
   onImported: (importIds: number[]) => void;
   onOpenCorporateActions?: () => void;
+  onOpenManualEntry?: () => void;
 }) {
   const dialogs = useDialogs();
   const [preview, setPreview] = useState<TradeImportPreview | null>(null);
@@ -185,7 +189,10 @@ export function TradeImportView({
 
   return (
     <section class="import-screen">
-      <h2 class="screen-title">Import Trades</h2>
+      <PageHeader
+        title="Import trades"
+        subtitle="Broker contract notes (pdf, xml, xlsx, xls, csv, md); each is reconciled before it is saved."
+      />
 
       <div class="import-inputs">
         <div class="field">
@@ -197,17 +204,27 @@ export function TradeImportView({
       </div>
 
       {!preview && !error && (
-        <p class="placeholder">
-          Only broker contract notes are imported. Every note is reconciled (trades vs the pay-in/pay-out
-          obligation, charges vs the net amount); one that doesn't reconcile is corrected with Claude Code
-          and checked again. Corporate actions are fetched from the market-data API below (not imported from
-          files); IPO allotments and off-market transfers are not imported.
-        </p>
-      )}
-      {!preview && (
-        <div class="ca-import-box">
-          <h3>Corporate actions</h3>
-          <CaFetchButton onOpen={onOpenCorporateActions} />
+        <div class="empty-state">
+          <p>
+            Import broker contract notes (PDF, XML or spreadsheet); every figure is checked before anything is saved.{" "}
+            <HelpToggle>
+              Each note is reconciled: trades against the pay-in / pay-out obligation, and charges against the net
+              amount. A note that doesn't reconcile is re-read by an assistant and checked again; if it still doesn't
+              add up it can't be imported. After import, Trade review opens on just these files.
+            </HelpToggle>
+          </p>
+          <p class="next-steps">
+            {onOpenCorporateActions && (
+              <button type="button" class="link-btn" onClick={onOpenCorporateActions}>
+                Corporate actions (bonus, split, buyback…) — fetched, not imported →
+              </button>
+            )}
+            {onOpenManualEntry && (
+              <button type="button" class="link-btn" onClick={onOpenManualEntry}>
+                IPO allotments, off-market trades &amp; gifts — Manual entry →
+              </button>
+            )}
+          </p>
         </div>
       )}
       {error && <p class="error">{error}</p>}
@@ -298,8 +315,8 @@ function FileCard({
         </span>
         {status}
         {file.aiCorrected && (
-          <span class="pill pill-fund" title="The parsed figures didn't reconcile; Claude Code's correction did">
-            corrected by Claude Code
+          <span class="pill pill-fund" title="The first reading didn't add up; a second, assisted reading did">
+            corrected on a second reading
           </span>
         )}
         <span class="footer-spacer" />
@@ -318,7 +335,7 @@ function FileCard({
               ))}
             </ul>
           )}
-          {file.aiError && <p class="issue-note">Claude Code fallback: {file.aiError}</p>}
+          {file.aiError && <p class="issue-note">Second reading failed: {file.aiError}</p>}
           {!file.issues.length && file.aiIssues.length > 0 && (
             <ul class="issue-list">
               {file.aiIssues.map((m) => (
@@ -332,7 +349,7 @@ function FileCard({
       {file.aiCorrected && (
         <details class="ai-note">
           <summary>
-            Corrected by Claude Code{file.aiNotes ? `: ${file.aiNotes}` : ""} — now reconciles
+            Corrected on a second reading{file.aiNotes ? `: ${file.aiNotes}` : ""} — now reconciles
           </summary>
           <p class="muted">The automatic parse had these issues:</p>
           <ul class="issue-list">
@@ -412,7 +429,7 @@ function DuplicateNotice({
         <ul class="issue-list">
           {dup.existingGroups.map((g) => (
             <li key={g.groupId}>
-              {g.contractNo ?? "no contract no"} · {g.tradeDate} · {g.investor} · {g.trades.length} trade
+              {g.contractNo ?? "no contract no"} · {formatDate(g.tradeDate)} · {g.investor} · {g.trades.length} trade
               {g.trades.length !== 1 ? "s" : ""} — from {g.fileName}, imported {g.importedAt.slice(0, 10)}
               {g.pushed && <strong> · pushed to Tally</strong>}
             </li>
@@ -457,7 +474,7 @@ function GroupRows({ group: g }: { group: TradeImportGroup }) {
     <>
       <tr class="trade-group-head">
         <td>{g.contractNo ?? "—"}</td>
-        <td>{g.tradeDate}</td>
+        <td>{formatDate(g.tradeDate)}</td>
         <td>
           {g.investor || "—"}
           {g.demat && <span class="muted"> · {g.demat}</span>}

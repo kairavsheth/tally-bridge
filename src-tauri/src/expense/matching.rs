@@ -124,7 +124,7 @@ pub struct RowMatch {
     pub card_holder: Option<String>,
 }
 
-fn particulars_agree(a: &str, b: &str) -> bool {
+pub(crate) fn particulars_agree(a: &str, b: &str) -> bool {
     let (a, b) = (normalize(a), normalize(b));
     if a.is_empty() || b.is_empty() {
         return false;

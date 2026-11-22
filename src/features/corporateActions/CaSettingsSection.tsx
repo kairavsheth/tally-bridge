@@ -44,10 +44,9 @@ export function CaSettingsSection() {
 
   return (
     <>
-      <h3>Corporate actions — BharatStock API</h3>
       <p class="placeholder small">
         Corporate actions (bonus, split, rights, buyback, demerger, merger) of every security held are fetched
-        with the button on Import Trades — from NSE's own public feed for everything listed on NSE (no key
+        with the button on Trades › Corporate actions — from NSE's own public feed for everything listed on NSE (no key
         needed), and from{" "}
         <a href="https://bharatstockapi.com/docs" target="_blank" rel="noreferrer">
           BharatStock

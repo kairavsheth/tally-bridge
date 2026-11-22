@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::daybook::classify::{self, Context, EntryFacts, ExpenseContext, Feasibility, DOMAIN};
+use crate::daybook::classify::{self, Context, EntryFacts, ExpenseContext, Feasibility, MobileContext, DOMAIN};
 use crate::daybook::narration::{self, Fields};
 use crate::error::Result;
 use crate::models::{BankReviewItem, LedgerEntryRow};
@@ -152,6 +152,7 @@ pub fn context(conn: &Connection, e: &LedgerEntryRow) -> Result<Context> {
         columns: detail.expense_columns.iter().map(|f| (f.key.clone(), f.value.clone())).collect(),
     });
     let (recurring, recurring_same_amount) = recurrence(conn, e, &account, parsed.counterparty.as_deref())?;
+    let (given_name, on_behalf_of, mobile) = mobile_inputs(conn, e.id)?;
     Ok(Context {
         company: e.company.clone(),
         account,
@@ -167,7 +168,57 @@ pub fn context(conn: &Connection, e: &LedgerEntryRow) -> Result<Context> {
         detection: e.transfer_detection.as_ref().map(|d| (d.kind.clone(), d.cleared_by_user)),
         recurring,
         recurring_same_amount,
+        given_name,
+        on_behalf_of,
+        mobile,
     })
+}
+
+/// What the phone said about an entry: `metadata.mobile.givenName` and
+/// `.onBehalfOf` (a company GUID), blank ones as `None`, and the rest of the
+/// phone's facts / input ([`MobileContext`]): `receiptType` /
+/// `settlementReason` from `metadata.mobile`, the SMS parser's payee identity,
+/// channel and time and the user's kind from the linked `mobile_txns` row
+/// (found by `metadata.mobile.uuid`, so only confirmed, enriched input counts).
+fn mobile_inputs(
+    conn: &Connection,
+    entry_id: i64,
+) -> Result<(Option<String>, Option<String>, Option<MobileContext>)> {
+    let meta = store::entry_metadata(conn, entry_id)?;
+    let get = |k: &str| {
+        meta.pointer(&format!("/mobile/{k}"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(String::from)
+    };
+    let Some(uuid) = get("uuid") else {
+        return Ok((get("givenName"), get("onBehalfOf"), None));
+    };
+    type Row = (Option<String>, String, Option<String>, i64, String);
+    let row: Option<Row> = conn
+        .query_row(
+            "SELECT counterparty, merchant_key, ref_type, txn_at, input FROM mobile_txns WHERE uuid = ?1",
+            [&uuid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let mut m = MobileContext {
+        counterparty: get("counterparty"),
+        receipt_type: get("receiptType"),
+        settlement_reason: get("settlementReason"),
+        ..Default::default()
+    };
+    if let Some((cp, mk, ref_type, txn_at, input)) = row {
+        m.counterparty = m.counterparty.or(cp);
+        m.merchant_key = Some(mk);
+        m.ref_type = ref_type;
+        m.txn_at = Some(txn_at);
+        m.kind = serde_json::from_str::<serde_json::Value>(&input)
+            .ok()
+            .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(String::from));
+    }
+    Ok((get("givenName"), get("onBehalfOf"), Some(m)))
 }
 
 /// Was the same counterparty seen on this account at least ~3 weeks earlier

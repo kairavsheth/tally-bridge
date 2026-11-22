@@ -1442,7 +1442,7 @@ mod tests {
     fn an_unknown_investor_stays_unassigned_and_the_user_decides() {
         let r = stored(1, &[("INE062A01020", 15)], &[(Some("Rita Navin Desai"), None, 0, 1)], "2026-04-30");
         let mut cs = vec![company_c1(15), company_c2(30)];
-        let (files, _) = resolve_sections(&mut cs, &[r.clone()]);
+        let (files, _) = resolve_sections(&mut cs, std::slice::from_ref(&r));
         let s = &files[0].sections[0];
         assert_eq!(s.status, "unassigned");
         assert!(cs.iter().all(|(d, _)| d.reports.is_empty()));

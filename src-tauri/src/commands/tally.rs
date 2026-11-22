@@ -15,10 +15,11 @@ use crate::db::{
 use crate::error::{Error, Result};
 use crate::group_roles::RoleKind;
 use crate::models::{
-    CompanyList, LedgerList, TallyCompany, TallyConnection, TallyLedger, TallyMasterList,
+    CompanyChoices, CompanyList, LedgerList, TallyStatus, TallyCompany, TallyConnection, TallyLedger, TallyMasterList,
     TallyMasterRef,
 };
 use crate::state::AppState;
+use crate::tally::{Probe, Startup};
 use crate::tally::TallyClient;
 
 #[tauri::command]
@@ -76,19 +77,22 @@ pub fn apply_tally_endpoint(state: &AppState) -> Result<()> {
             .set_endpoint(TallyClient::build_endpoint(&host, &port));
         // Last known company names, for messages about a company not open in
         // Tally (never used to address one — that is always resolved live).
-        state.tally.seed_company_names(&cache::read_companies(conn)?.0);
+        state.tally.seed_company_names(&cache::read_all_company_names(conn)?);
     }
     Ok(())
 }
 
-/// Companies, from cache unless `refresh` (or the cache is stale/empty).
+/// The **Tally Bridge** companies (the ones the user chose at setup / in
+/// Settings → Companies — never every company open in Tally), from cache
+/// unless `refresh` or the cache is stale. A refresh only re-reads their
+/// current names; no company is ever added this way. Empty until set up.
 #[tauri::command]
 pub async fn fetch_companies(state: State<'_, AppState>, refresh: bool) -> Result<CompanyList> {
     let cached = read_cached_companies(&state)?;
     let (cache_vec, fetched_at) = cached.unwrap_or((Vec::new(), None));
     let stale = cache::is_stale(fetched_at, DEFAULT_TTL_SECS);
 
-    if !refresh && !cache_vec.is_empty() && !stale {
+    if cache_vec.is_empty() || (!refresh && !stale) {
         return Ok(CompanyList {
             companies: cache_vec,
             stale: false,
@@ -101,30 +105,114 @@ pub async fn fetch_companies(state: State<'_, AppState>, refresh: bool) -> Resul
     match state.tally.fetch_companies().await {
         Ok(fresh) => {
             write_cached_companies(&state, &fresh)?;
-            Ok(CompanyList {
-                companies: fresh,
-                stale: false,
-                from_cache: false,
-                fetched_at: Some(now()),
-                warning: None,
-            })
+            let (companies, fetched_at) = read_cached_companies(&state)?.unwrap_or_default();
+            Ok(CompanyList { companies, stale: false, from_cache: false, fetched_at, warning: None })
         }
-        Err(e) => {
-            if cache_vec.is_empty() {
-                Err(Error::Tally(format!(
-                    "Tally is unreachable and no cached companies are available: {e}"
-                )))
-            } else {
-                Ok(CompanyList {
-                    companies: cache_vec,
-                    stale: true,
-                    from_cache: true,
-                    fetched_at,
-                    warning: Some(format!("Tally unreachable ({e}); showing cached data")),
-                })
+        Err(e) => Ok(CompanyList {
+            companies: cache_vec,
+            stale: true,
+            from_cache: true,
+            fetched_at,
+            warning: Some(format!("Tally unreachable ({e}); showing cached data")),
+        }),
+    }
+}
+
+/// Is Tally up, and is every Tally Bridge company open in it? With `launch`,
+/// a Tally that isn't running is started (local endpoint) and waited for;
+/// without it (background re-checks) nothing is launched. Never fails for a
+/// Tally problem — that comes back as `state: "unreachable"` + a message.
+#[tauri::command]
+pub async fn tally_status(state: State<'_, AppState>, launch: bool) -> Result<TallyStatus> {
+    let endpoint = state.tally.endpoint();
+    let unreachable = |message: String| TallyStatus {
+        state: "unreachable".into(),
+        message: Some(message),
+        endpoint: endpoint.clone(),
+        ..Default::default()
+    };
+    let started = if launch {
+        match state.tally.ensure_running().await {
+            Ok(s) => s,
+            Err(why) => return Ok(unreachable(why)),
+        }
+    } else {
+        match state.tally.probe().await {
+            Probe::Tally => Startup::Running,
+            Probe::Down => return Ok(unreachable(format!("Tally isn't running (nothing answers at {endpoint})."))),
+            Probe::Busy => {
+                return Ok(unreachable("Tally is running but not responding — it may be showing a message.".into()))
+            }
+            Probe::Foreign => {
+                return Ok(unreachable(format!("Something other than Tally is answering at {endpoint}.")))
             }
         }
+    };
+    let open = match state.tally.fetch_companies_no_launch().await {
+        Ok(open) => open,
+        Err(e) => return Ok(unreachable(format!("Tally answered but its company list couldn't be read: {e}"))),
+    };
+    write_cached_companies(&state, &open)?;
+    let (bridge, _) = read_cached_companies(&state)?.unwrap_or_default();
+    Ok(TallyStatus {
+        state: if started == Startup::Launched { "launched" } else { "ready" }.into(),
+        message: None,
+        endpoint,
+        missing: missing_companies(&bridge, &open),
+        open_companies: open,
+    })
+}
+
+/// Tally Bridge companies not among those open in Tally (by GUID).
+fn missing_companies(bridge: &[TallyCompany], open: &[TallyCompany]) -> Vec<TallyCompany> {
+    bridge.iter().filter(|b| !open.iter().any(|o| o.guid == b.guid)).cloned().collect()
+}
+
+/// For the company picker (setup / Settings → Companies): the companies open
+/// in Tally right now (launching Tally if needed) and the current Bridge set.
+#[tauri::command]
+pub async fn company_choices(state: State<'_, AppState>) -> Result<CompanyChoices> {
+    let (bridge, _) = read_cached_companies(&state)?
+        .ok_or_else(|| Error::Auth("database is locked; unlock first".into()))?;
+    match state.tally.fetch_companies().await {
+        Ok(open) => {
+            write_cached_companies(&state, &open)?;
+            let (bridge, _) = read_cached_companies(&state)?.unwrap_or_default();
+            Ok(CompanyChoices { open, bridge, warning: None })
+        }
+        Err(e) => Ok(CompanyChoices { open: Vec::new(), bridge, warning: Some(e.to_string()) }),
     }
+}
+
+/// Replace the set of Tally Bridge companies (setup / Settings → Companies).
+/// At least one is required. A removed company's data stays (with its name)
+/// but it leaves every picker and is never fetched again until re-added.
+#[tauri::command]
+pub async fn set_bridge_companies(
+    state: State<'_, AppState>,
+    companies: Vec<TallyCompany>,
+) -> Result<CompanyList> {
+    let mut chosen: Vec<TallyCompany> = Vec::new();
+    for c in companies {
+        let (guid, name) = (c.guid.trim().to_string(), c.name.trim().to_string());
+        if guid.is_empty() || name.is_empty() {
+            return Err(Error::InvalidInput("a company needs its Tally GUID and name".into()));
+        }
+        if !chosen.iter().any(|x| x.guid == guid) {
+            chosen.push(TallyCompany { guid, name });
+        }
+    }
+    if chosen.is_empty() {
+        return Err(Error::InvalidInput("choose at least one company for Tally Bridge".into()));
+    }
+    {
+        let guard = state.db.lock().unwrap();
+        let conn = guard.as_ref().ok_or_else(|| Error::Auth("database is locked; unlock first".into()))?;
+        cache::set_bridge_companies(conn, &chosen)?;
+    }
+    state.tally.seed_company_names(&chosen);
+    let (companies, fetched_at) = read_cached_companies(&state)?.unwrap_or_default();
+    Ok(CompanyList { companies, stale: false, from_cache: true, fetched_at, warning: None })
 }
 
 /// Ledgers for a company. `bank_only` filters to the Bank / Bank-OD roles.
@@ -388,4 +476,21 @@ fn write_cached_masters(
 
 fn now() -> NaiveDateTime {
     chrono::Utc::now().naive_utc()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_lists_bridge_companies_not_open_in_tally() {
+        let co = |g: &str, n: &str| TallyCompany { guid: g.into(), name: n.into() };
+        let bridge = [co("a", "Alpha"), co("b", "Beta")];
+        // Renamed in Tally (same GUID) still counts as open; extras ignored.
+        let open = [co("a", "Alpha Renamed"), co("x", "Extra")];
+        let missing = missing_companies(&bridge, &open);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].name, "Beta");
+        assert!(missing_companies(&bridge, &bridge).is_empty());
+    }
 }

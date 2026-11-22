@@ -23,15 +23,16 @@ pub fn is_stale(fetched_at: Option<NaiveDateTime>, ttl_secs: i64) -> bool {
     }
 }
 
-/// Upsert companies by GUID. Never wipes: a company not loaded in Tally right
-/// now keeps its last known name (its data still needs a label), and a renamed
-/// company just updates its name in place.
+/// Refresh the names of the **Bridge** companies from a live Tally list (by
+/// GUID). Never inserts: only companies the user selected (setup / Settings →
+/// Companies, [`set_bridge_companies`]) live in Tally Bridge, however many
+/// others are open in Tally. A removed company's name is refreshed too, so its
+/// old data keeps a current label.
 pub fn upsert_companies(conn: &Connection, companies: &[TallyCompany]) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO tally_companies (guid, name, fetched_at) VALUES (?1, ?2, datetime('now'))
-             ON CONFLICT(guid) DO UPDATE SET name = excluded.name, fetched_at = excluded.fetched_at",
+            "UPDATE tally_companies SET name = ?2, fetched_at = datetime('now') WHERE guid = ?1",
         )?;
         for c in companies {
             stmt.execute(params![c.guid, c.name])?;
@@ -41,10 +42,35 @@ pub fn upsert_companies(conn: &Connection, companies: &[TallyCompany]) -> Result
     Ok(())
 }
 
-/// Cached companies and the oldest `fetched_at` among them.
+/// Replace the set of companies that belong to Tally Bridge. Each chosen
+/// company is inserted (or brought back, its name refreshed); every other
+/// company is marked out of Bridge (`in_bridge = 0`) but kept, so entries
+/// booked under it still show its name (its cached masters stay as labels;
+/// it is never fetched again until it is re-added).
+pub fn set_bridge_companies(conn: &Connection, companies: &[TallyCompany]) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("UPDATE tally_companies SET in_bridge = 0", [])?;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO tally_companies (guid, name, in_bridge, fetched_at)
+             VALUES (?1, ?2, 1, datetime('now'))
+             ON CONFLICT(guid) DO UPDATE SET name = excluded.name, in_bridge = 1,
+                                             fetched_at = excluded.fetched_at",
+        )?;
+        for c in companies {
+            stmt.execute(params![c.guid, c.name])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// The Bridge companies (those the user selected) and the oldest `fetched_at`
+/// among them. Companies removed from Bridge are excluded.
 pub fn read_companies(conn: &Connection) -> Result<(Vec<TallyCompany>, Option<NaiveDateTime>)> {
-    let mut stmt =
-        conn.prepare("SELECT guid, name, fetched_at FROM tally_companies ORDER BY name")?;
+    let mut stmt = conn.prepare(
+        "SELECT guid, name, fetched_at FROM tally_companies WHERE in_bridge = 1 ORDER BY name",
+    )?;
     let rows = stmt.query_map([], |r| {
         Ok((TallyCompany { guid: r.get(0)?, name: r.get(1)? }, r.get::<_, Option<NaiveDateTime>>(2)?))
     })?;
@@ -56,6 +82,14 @@ pub fn read_companies(conn: &Connection) -> Result<(Vec<TallyCompany>, Option<Na
         oldest = min_opt(oldest, ts);
     }
     Ok((companies, oldest))
+}
+
+/// Every company ever known — Bridge or since removed — for display names
+/// only (a removed company's old data still needs a label).
+pub fn read_all_company_names(conn: &Connection) -> Result<Vec<TallyCompany>> {
+    let mut stmt = conn.prepare("SELECT guid, name FROM tally_companies ORDER BY name")?;
+    let rows = stmt.query_map([], |r| Ok(TallyCompany { guid: r.get(0)?, name: r.get(1)? }))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
 /// Last known name of a company (display only — never sent to Tally).
@@ -530,7 +564,7 @@ mod tests {
     #[test]
     fn renames_keep_links_and_refresh_display_names() {
         let conn = crate::db::open_in_memory().unwrap();
-        upsert_companies(&conn, &[TallyCompany { guid: "c1".into(), name: "Acme".into() }]).unwrap();
+        set_bridge_companies(&conn, &[TallyCompany { guid: "c1".into(), name: "Acme".into() }]).unwrap();
         upsert_ledgers(&conn, "c1", &[ledger("c1-1", "HDFC", "Bank Accounts", None)]).unwrap();
         conn.execute(
             "INSERT INTO statements (id, file_name, file_hash, company, bank_ledger_guid) VALUES (1, 'f', 'h', 'c1', 'c1-1')",
@@ -555,6 +589,34 @@ mod tests {
             .query_row("SELECT debit_ledger_name FROM ledger_entries", [], |r| r.get(0))
             .unwrap();
         assert_eq!(shown, "HDFC Bank A/c");
+    }
+
+    /// Only the companies the user chose live in Bridge: a refresh from Tally
+    /// renames them but never adds the other open companies, and a removed
+    /// company keeps its name (for old data) while dropping out of the list.
+    #[test]
+    fn only_selected_companies_belong_to_bridge() {
+        let conn = crate::db::open_in_memory().unwrap();
+        let co = |g: &str, n: &str| TallyCompany { guid: g.into(), name: n.into() };
+        set_bridge_companies(&conn, &[co("a", "Alpha"), co("b", "Beta")]).unwrap();
+
+        // Tally has a third company open; the refresh only renames ours.
+        upsert_companies(&conn, &[co("a", "Alpha Ltd"), co("b", "Beta"), co("x", "Extra")]).unwrap();
+        let names: Vec<String> = read_companies(&conn).unwrap().0.into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["Alpha Ltd", "Beta"]);
+        assert_eq!(company_name(&conn, "x").unwrap(), None);
+
+        // Remove Beta, add Extra.
+        set_bridge_companies(&conn, &[co("a", "Alpha Ltd"), co("x", "Extra")]).unwrap();
+        let guids: Vec<String> = read_companies(&conn).unwrap().0.into_iter().map(|c| c.guid).collect();
+        assert_eq!(guids, ["a", "x"]);
+        assert_eq!(company_name(&conn, "b").unwrap().as_deref(), Some("Beta"));
+        assert_eq!(read_all_company_names(&conn).unwrap().len(), 3);
+
+        // Re-adding Beta brings it back.
+        set_bridge_companies(&conn, &[co("b", "Beta")]).unwrap();
+        let guids: Vec<String> = read_companies(&conn).unwrap().0.into_iter().map(|c| c.guid).collect();
+        assert_eq!(guids, ["b"]);
     }
 
     #[test]

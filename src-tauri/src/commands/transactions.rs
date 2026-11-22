@@ -66,6 +66,12 @@ pub async fn void_statement(
     with_db(&state, |conn| store::void_statement(conn, statement_id, &comment))
 }
 
+/// Every imported statement, for Bank › Statements.
+#[tauri::command]
+pub async fn list_statements(state: State<'_, AppState>) -> Result<Vec<crate::models::StatementSummary>> {
+    with_db(&state, |conn| store::list_statements(conn))
+}
+
 /// Restore a single soft-deleted entry.
 #[tauri::command]
 pub async fn restore_entry(state: State<'_, AppState>, entry_id: i64) -> Result<()> {

@@ -12,7 +12,7 @@ use crate::learn::{clean, FeatureBag, Query};
 use crate::models::{ReviewSlot, TradeGroupRow, TradeReviewItem};
 
 use super::{
-    is_bonus_line, is_buyback_line, is_demerger_line, is_ipo_line, is_merger_line, is_right_issue_line, is_split_line,
+    is_bonus_line, is_buyback_line, is_demerger_line, is_gift_in_line, is_gift_out_line, is_ipo_line, is_merger_line, is_right_issue_line, is_split_line,
     matching,
 };
 
@@ -96,6 +96,10 @@ pub fn group_kind(g: &TradeGroupRow) -> &'static str {
         "merger"
     } else if all(is_buyback_line) {
         "buyback"
+    } else if all(is_gift_in_line) {
+        "giftIn"
+    } else if all(is_gift_out_line) {
+        "giftOut"
     } else if g.trades.iter().any(|t| t.action == "corporateAction") {
         "corporateAction"
     } else {
@@ -113,7 +117,7 @@ pub fn group_kind(g: &TradeGroupRow) -> &'static str {
 /// on it).
 pub fn slots(g: &TradeGroupRow) -> Vec<SlotSpec> {
     let kind = group_kind(g);
-    let ca_only = matches!(kind, "bonus" | "demerger" | "split" | "rightIssue" | "ipo" | "merger");
+    let ca_only = matches!(kind, "bonus" | "demerger" | "split" | "rightIssue" | "ipo" | "merger" | "giftIn" | "giftOut");
     let sells = g.trades.iter().any(|t| t.action == "sell") && !ca_only;
     let buyback = kind == "buyback";
     let etf = |t: &crate::models::TradeLine| {
@@ -149,7 +153,7 @@ pub fn slots(g: &TradeGroupRow) -> Vec<SlotSpec> {
             roles: Vec::new(),
             label: "Company".into(),
             required: true,
-            query: Query { features: bag.build(), keywords: kw, required: vec![], exact: vec![] },
+            query: Query { features: bag.build(), keywords: kw, required: vec![], exact: vec![], facets: vec![] },
             // Stored by GUID; the command layer resolves the display name.
             current_id: g.company.clone(),
             current_name: g.company.clone(),
@@ -175,6 +179,7 @@ pub fn slots(g: &TradeGroupRow) -> Vec<SlotSpec> {
                 keywords,
                 required: req.iter().map(|r| r.to_string()).collect(),
                 exact: vec![],
+                facets: vec![],
             },
             current_id: cur.0.clone(),
             current_name: cur.1.clone(),
@@ -190,7 +195,13 @@ pub fn slots(g: &TradeGroupRow) -> Vec<SlotSpec> {
         let req: Vec<&str> = req.iter().map(String::as_str).collect();
         ledger(
             "brokerLedger",
-            if buyback { "Proceeds received in (ledger)" } else { "Broker / demat ledger" },
+            if buyback {
+                "Proceeds received in (ledger)"
+            } else if g.source_kind == "offMarket" {
+                "Paid from / received in (ledger)"
+            } else {
+                "Broker / demat ledger"
+            },
             true,
             bag,
             kw,
@@ -256,6 +267,22 @@ pub fn slots(g: &TradeGroupRow) -> Vec<SlotSpec> {
             };
             ledger(slot, label, true, bag, vec![word.into(), "share".into()], &[word], cur);
         }
+    }
+
+    // A gift books against the ledger the user chose (stored in the suspense
+    // columns, like an IPO's paid-from ledger).
+    if matches!(kind, "giftIn" | "giftOut") {
+        let mut bag = FeatureBag::new();
+        base(&mut bag, 0.1, 0.1, 0.3);
+        ledger(
+            "suspenseLedger",
+            if kind == "giftIn" { "Gift ledger (gift received)" } else { "Gift ledger (gift given)" },
+            true,
+            bag,
+            vec!["gift".into()],
+            &["gift"],
+            (&g.suspense_ledger_guid, &g.suspense_ledger_name),
+        );
     }
 
     if buyback {
@@ -324,7 +351,7 @@ pub fn slots(g: &TradeGroupRow) -> Vec<SlotSpec> {
             roles: Vec::new(),
             label: format!("Expense ledger · {}", c.name),
             required: true,
-            query: Query { features: bag.build(), keywords: kw, required, exact: vec![] },
+            query: Query { features: bag.build(), keywords: kw, required, exact: vec![], facets: vec![] },
             current_id: c.ledger_guid.clone(),
             current_name: c.ledger_name.clone(),
         });
@@ -342,7 +369,7 @@ pub fn slots(g: &TradeGroupRow) -> Vec<SlotSpec> {
             roles: Vec::new(),
             label: "Godown (broker / demat)".into(),
             required: true,
-            query: Query { features: bag.build(), required: kw.clone(), keywords: kw, exact: vec![] },
+            query: Query { features: bag.build(), required: kw.clone(), keywords: kw, exact: vec![], facets: vec![] },
             current_id: g.godown_guid.clone(),
             current_name: g.godown_guid.as_ref().and(g.godown.clone()),
         });
@@ -367,7 +394,7 @@ pub fn slots(g: &TradeGroupRow) -> Vec<SlotSpec> {
             roles: Vec::new(),
             label: format!("Stock item · {}", t.symbol),
             required: true,
-            query: Query { features: bag.build(), keywords: kw, required: vec![], exact },
+            query: Query { features: bag.build(), keywords: kw, required: vec![], exact, facets: vec![] },
             // Assigned only once it has a GUID (the name alone defaults to the
             // symbol and is just a label).
             current_id: t.stock_item_guid.clone(),
@@ -388,6 +415,8 @@ pub fn slot_roles(g: &TradeGroupRow, s: &SlotSpec) -> Vec<&'static str> {
     use crate::group_roles as gr;
     match s.field {
         "brokerLedger" if group_kind(g) == "buyback" => vec![gr::BROKER, gr::BANK, gr::BANK_OD],
+        // An off-market counterparty is a bank, a relative's loan account …
+        "brokerLedger" if g.source_kind == "offMarket" => Vec::new(),
         "brokerLedger" => vec![gr::BROKER],
         "sharesLedger" | "etfLedger" => vec![gr::INVESTMENT],
         "capitalLedger" => vec![gr::CAPITAL],
@@ -428,11 +457,11 @@ pub fn slot_pending(s: &ReviewSlot) -> bool {
     }
 }
 
-/// Groups created by the corporate-actions module (incl. IPO allotments):
-/// their values are entered on the Corporate Actions screen, not proposed by
-/// the learner — a filled slot counts as decided.
+/// Groups entered on the Corporate Actions screen — corporate actions, IPO
+/// allotments, off-market trades and gifts: their values are entered there,
+/// not proposed by the learner — a filled slot counts as decided.
 pub fn is_corporate_action_source(g: &TradeGroupRow) -> bool {
-    matches!(g.source_kind.as_str(), "corporateAction" | "ipo")
+    matches!(g.source_kind.as_str(), "corporateAction" | "ipo" | "offMarket" | "gift")
 }
 
 /// A group's review status, from its slots. `classified` = it has verdicts.

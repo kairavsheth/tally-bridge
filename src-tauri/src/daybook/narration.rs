@@ -232,7 +232,7 @@ pub type Fields = BTreeMap<String, String>;
 
 /// Derived fields that templates prefer when generalising (in priority
 /// order). Raw columns are tried after these.
-pub const DERIVED_FIELDS: &[&str] = &["counterparty", "comment", "category", "tags", "month", "fy", "channel"];
+pub const DERIVED_FIELDS: &[&str] = &["counterparty", "payee", "comment", "category", "tags", "month", "fy", "channel"];
 
 /// The identity of a narration template (stable across runs).
 pub fn template_id(t: &[NarrationSegment]) -> String {

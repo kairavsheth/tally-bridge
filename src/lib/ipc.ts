@@ -16,6 +16,10 @@ import type {
   SeedImportReport,
   SeedInfo,
   CreateIpoArgs,
+  CreateGiftArgs,
+  CreateOffMarketArgs,
+  OffMarketRow,
+  OffMarketSuggestions,
   IpoAllotmentRow,
   IpoCreateResult,
   IpoDraft,
@@ -33,7 +37,10 @@ import type {
   CaStockMapping,
   BalanceReeval,
   SetupResult,
+  CompanyChoices,
   CompanyList,
+  TallyStatus,
+  TallyCompany,
   ConfirmExpenseArgs,
   ConfirmImportArgs,
   EntryDetail,
@@ -43,6 +50,8 @@ import type {
   ExpenseImportOverrides,
   ExpenseImportPreview,
   ImportPreview,
+  PassbookOpening,
+  PassbookRow,
   ImportSaveResult,
   ConfirmTradeImportArgs,
   TallyMasterList,
@@ -63,6 +72,8 @@ import type {
   IntercompanyLinkInput,
   IntercompanyScan,
   LedgerEntryRow,
+  StatementSummary,
+  MobileTxnRow,
   LedgerList,
   PushSummary,
   TallyConnection,
@@ -72,6 +83,13 @@ import type {
   InstrumentClass,
   TradeVoucherResult,
   VoucherResult,
+  EntryRef,
+  MobileDevice,
+  MobileMatchItem,
+  MobilePairStart,
+  MobilePairStatus,
+  MobileSyncStatus,
+  MobileUnboundAccount,
 } from "./types";
 
 // --- Auth / database lock --------------------------------------------------
@@ -121,6 +139,27 @@ export function removeEnrolledKey(id: string): Promise<AuthStatus> {
 /** Companies (GUID + current name). Every `company` argument below is a GUID. */
 export async function fetchCompanies(refresh = false): Promise<CompanyList> {
   const list = await invoke<CompanyList>("fetch_companies", { refresh });
+  rememberCompanies(list.companies);
+  return list;
+}
+
+/** Check Tally is running (`launch` starts it if not; may take ~60s). */
+export async function tallyStatus(launch: boolean): Promise<TallyStatus> {
+  const st = await invoke<TallyStatus>("tally_status", { launch });
+  rememberCompanies([...st.openCompanies, ...st.missing]);
+  return st;
+}
+
+/** Companies open in Tally now + the current Bridge set (may launch Tally). */
+export async function companyChoices(): Promise<CompanyChoices> {
+  const c = await invoke<CompanyChoices>("company_choices", {});
+  rememberCompanies([...c.open, ...c.bridge]);
+  return c;
+}
+
+/** REPLACE the whole Bridge company set. */
+export async function setBridgeCompanies(companies: TallyCompany[]): Promise<CompanyList> {
+  const list = await invoke<CompanyList>("set_bridge_companies", { companies });
   rememberCompanies(list.companies);
   return list;
 }
@@ -193,6 +232,27 @@ export function confirmImport(args: ConfirmImportArgs): Promise<ImportSaveResult
  * first transaction date; `leadingDuplicateNet` = net of its leading rows that
  * are already imported (paise, statement sign).
  */
+/** Bank › Passbook entry: the balance a passbook starting on `firstDate` should open at. */
+export function passbookOpening(
+  company: string,
+  bankLedgerGuid: string,
+  firstDate: string | null
+): Promise<PassbookOpening> {
+  return invoke("passbook_opening", { company, bankLedgerGuid, firstDate });
+}
+
+/** Bank › Passbook entry: preview typed rows exactly like a statement file
+ *  (save with `confirmImport`). */
+export function previewPassbook(
+  company: string,
+  bankLedgerGuid: string,
+  label: string | null,
+  opening: number | null,
+  rows: PassbookRow[]
+): Promise<ImportPreview> {
+  return invoke("preview_passbook", { company, bankLedgerGuid, label, opening, rows });
+}
+
 export function reevaluateBalance(
   company: string,
   bankLedgerGuid: string,
@@ -300,6 +360,11 @@ export function deleteEntry(entryId: number, comment: string): Promise<void> {
 }
 
 /** Void a whole imported statement; returns how many entries were voided. */
+/** Every imported statement, newest period first (Bank › Statements). */
+export function listStatements(): Promise<StatementSummary[]> {
+  return invoke("list_statements");
+}
+
 export function voidStatement(statementId: number, comment: string): Promise<number> {
   return invoke("void_statement", { statementId, comment });
 }
@@ -644,6 +709,26 @@ export function createIpo(args: CreateIpoArgs): Promise<IpoCreateResult> {
   return invoke("create_ipo", { args });
 }
 
+/** Booked off-market trades and gifts (Corporate Actions → Off-market & gifts), newest first. */
+export function listOffMarketEntries(): Promise<OffMarketRow[]> {
+  return invoke("list_offmarket_entries");
+}
+
+/** Ledger suggestions for the off-market / gift form of a company (GUID). */
+export function offMarketSuggestions(company: string): Promise<OffMarketSuggestions> {
+  return invoke("offmarket_suggestions", { company });
+}
+
+/** Book an off-market trade (a trade group pushed like a contract note); returns its group id. */
+export function createOffMarketTrade(args: CreateOffMarketArgs): Promise<number> {
+  return invoke("create_offmarket_trade", { args });
+}
+
+/** Book a gift of shares given or received; returns its group id. */
+export function createGift(args: CreateGiftArgs): Promise<number> {
+  return invoke("create_gift", { args });
+}
+
 // --- Stock item creation -------------------------------------------------------
 
 /** Prefill a new stock item from what is known about the security. */
@@ -745,4 +830,66 @@ export function daybookSeeds(): Promise<SeedInfo[]> {
 
 export function removeDaybookSeed(origin: string | null): Promise<number> {
   return invoke("remove_daybook_seed", { origin });
+}
+
+// --- Mobile sync (Devices) ---------------------------------------------------
+
+export function mobileDevices(): Promise<MobileDevice[]> {
+  return invoke("mobile_devices");
+}
+
+/** Start pairing a phone: creates a 5-minute token and its QR. `company` is a GUID. */
+export function mobilePairStart(company: string, label: string | null): Promise<MobilePairStart> {
+  return invoke("mobile_pair_start", { company, label });
+}
+
+export function mobilePairStatus(pairingId: string): Promise<MobilePairStatus> {
+  return invoke("mobile_pair_status", { pairingId });
+}
+
+export function mobileRevokeDevice(id: string, comment: string): Promise<void> {
+  return invoke("mobile_revoke_device", { id, comment });
+}
+
+export function mobileSyncStatus(): Promise<MobileSyncStatus> {
+  return invoke("mobile_sync_status");
+}
+
+export function mobileUnboundAccounts(): Promise<MobileUnboundAccount[]> {
+  return invoke("mobile_unbound_accounts");
+}
+
+/** Bind a work-list account (company GUID · institution · kind · tail) to a ledger GUID. */
+export function mobileBindAccount(
+  company: string,
+  institution: string,
+  kind: string,
+  tail: string,
+  ledgerGuid: string
+): Promise<void> {
+  return invoke("mobile_bind_account", { company, institution, kind, tail, ledgerGuid });
+}
+
+/** Tied matches and unmatched / foreign-currency phone transactions. */
+export function mobileMatchWorkList(): Promise<MobileMatchItem[]> {
+  return invoke("mobile_match_work_list");
+}
+
+/** Every phone transaction, newest first (at most 2,000). */
+export function mobileTxnList(): Promise<MobileTxnRow[]> {
+  return invoke("mobile_txn_list");
+}
+
+/** Free statement entries a transaction can be linked to by hand (its account, ±7 days). */
+export function mobileTxnCandidates(uuid: string): Promise<EntryRef[]> {
+  return invoke("mobile_txn_candidates", { uuid });
+}
+
+export function mobileLinkManual(uuid: string, entryId: number): Promise<void> {
+  return invoke("mobile_link_manual", { uuid, entryId });
+}
+
+/** Dismiss from the work list (status ignored, reason dismissed); a comment is required. */
+export function mobileDismissTxn(uuid: string, comment: string): Promise<void> {
+  return invoke("mobile_dismiss_txn", { uuid, comment });
 }

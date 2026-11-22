@@ -56,6 +56,23 @@ export interface CompanyList {
   warning: string | null;
 }
 
+export interface TallyStatus {
+  state: "ready" | "launched" | "unreachable";
+  message: string | null;
+  endpoint: string;
+  openCompanies: TallyCompany[];
+  /** Bridge companies not open in Tally. */
+  missing: TallyCompany[];
+}
+
+export interface CompanyChoices {
+  /** Companies open in Tally right now. */
+  open: TallyCompany[];
+  /** The current Bridge set. */
+  bridge: TallyCompany[];
+  warning: string | null;
+}
+
 export interface LedgerList {
   ledgers: TallyLedger[];
   /** Roles that filter (configured or guessed); see `lib/groupRoles.ts`. */
@@ -170,6 +187,22 @@ export interface PreviewRow {
   /** Contra / fund-transfer detection, at most one kind per row. */
   transfer: TransferCandidate | null;
   skip: boolean;
+}
+
+/** One typed passbook line (paise; exactly one of withdrawal / deposit).
+ *  `balance`: positive in credit, negative when overdrawn. */
+export interface PassbookRow {
+  date: string;
+  particulars: string;
+  reference: string | null;
+  withdrawal: number | null;
+  deposit: number | null;
+  balance: number | null;
+}
+
+export interface PassbookOpening {
+  expectedOpening: number | null;
+  warning: string | null;
 }
 
 export interface ImportPreview {
@@ -317,12 +350,49 @@ export interface LedgerEntryRow {
   statementOverridden: boolean;
   /** Who used the card (card statements' primary / add-on holder). */
   cardHolder?: string | null;
+  /** Cleaned payee parsed from the statement narration ("Swiggy"). */
+  counterparty?: string | null;
+}
+
+/** One imported statement (Bank › Statements). */
+export interface StatementSummary {
+  id: number;
+  fileName: string;
+  fileHash: string;
+  company: string;
+  bankLedgerGuid: string;
+  bankLedgerName: string | null;
+  fromDate: string | null;
+  toDate: string | null;
+  importedAt: string;
+  entries: number;
+  pushed: number;
+  deleted: number;
+  overridden: boolean;
+  voided: boolean;
+  voidedComment: string | null;
 }
 
 export interface ExpenseEnrichment {
   category: string | null;
   tags: string | null;
   comment: string | null;
+  /** "mobile" when the phone wrote it. */
+  source?: string | null;
+  /** The phone's given name for the payee. */
+  givenName?: string | null;
+}
+
+/** What the phone sent about an entry, plus the SMS when the device syncs bodies. */
+export interface MobileDetail {
+  givenName: string | null;
+  /** Company GUID the spend was made on behalf of. */
+  onBehalfOf: string | null;
+  /** Money received: `income` or `settlement` (offsets spending). */
+  receiptType: string | null;
+  /** With a settlement: `refund`, `split`, `reimbursement`, `cashback`, `other` (free text). */
+  settlementReason: string | null;
+  sms: { sender: string; body: string; receivedAt: number } | null;
 }
 
 /**
@@ -348,6 +418,8 @@ export interface EntryDetail {
   statementOverridden: boolean;
   /** The reason for that statement-level balance override. */
   statementOverrideComment: string | null;
+  /** What the phone sent (present when the entry is enriched from mobile). */
+  mobile?: MobileDetail | null;
 }
 
 /**
@@ -1128,6 +1200,12 @@ export interface ScoredCandidate {
   /** Name-match component, 0..1 (+ exact bonus). */
   nameMatch: number;
   neighbours: number;
+  /** Facet votes: a single strong input's own past mappings (category,
+   *  payee, merchant, on-behalf-of company …); may be negative. */
+  facet?: number;
+  /** The strongest supporting facet, e.g. "category “Food” → this in 3 of 3
+   *  past decisions". */
+  facetBasis?: string;
 }
 
 export type SlotState = "auto" | "suggested" | "conflict" | "reviewed" | "routine";
@@ -1681,4 +1759,205 @@ export interface SeedInfo {
   examples: number;
   uses: number;
   updatedAt: string;
+}
+
+// --- Off-market trades & gifts (Corporate Actions → Off-market & gifts) ------
+
+export interface OffMarketLineInput {
+  stockItemGuid: string;
+  action: "buy" | "sell";
+  qty: number;
+  /** 1e-4 rupees. */
+  rate: number;
+}
+
+export interface OffMarketChargeInput {
+  /** A charge kind (brokerage / stampDuty / demat / …). */
+  kind: string;
+  name: string;
+  /** Paise, positive = a cost. */
+  amount: number;
+  ledgerGuid: string;
+}
+
+export interface CreateOffMarketArgs {
+  company: string;
+  godownGuid: string;
+  tradeDate: string;
+  counterparty: string;
+  reference: string | null;
+  partyLedgerGuid: string;
+  narration: string | null;
+  lines: OffMarketLineInput[];
+  charges: OffMarketChargeInput[];
+}
+
+export interface GiftLotInput {
+  /** The donor's acquisition date (ISO). */
+  acquired: string;
+  /** "Pur" / "Bonus" … */
+  label: string;
+  qty: number;
+  /** Paise (0 for bonus shares). */
+  cost: number;
+}
+
+export interface CreateGiftArgs {
+  direction: "in" | "out";
+  company: string;
+  godownGuid: string;
+  giftDate: string;
+  stockItemGuid: string;
+  counterparty: string;
+  reference: string | null;
+  ledgerGuid: string;
+  narration: string | null;
+  /** Gift given: shares drawn FIFO. */
+  qty: number;
+  /** Gift received: the donor's lots. */
+  lots: GiftLotInput[];
+}
+
+export interface OffMarketRow {
+  groupId: number;
+  kind: "offMarket" | "giftIn" | "giftOut";
+  company: string;
+  date: string;
+  counterparty: string | null;
+  reference: string | null;
+  godown: string | null;
+  summary: string;
+  qty: number;
+  /** Paise; null for a gift given (its cost comes from the FIFO replay). */
+  amount: number | null;
+  charges: number;
+  ledgerGuid: string | null;
+  ledgerName: string | null;
+  tallyVoucherId: string | null;
+}
+
+export interface OffMarketSuggestions {
+  party: CaSuggestion[];
+  giftIn: CaSuggestion[];
+  giftOut: CaSuggestion[];
+  /** Charge kind → expense ledgers. */
+  charges: Record<string, CaSuggestion[]>;
+}
+
+// --- Mobile sync (Devices screen) -------------------------------------------
+
+/** A paired phone with its transaction counts by match status. */
+export interface MobileDevice {
+  id: string;
+  name: string;
+  /** Company GUID chosen at pairing. */
+  company: string;
+  /** Epoch milliseconds. */
+  pairedAt: number;
+  lastSyncAt: number | null;
+  lastAddr: string | null;
+  appVersion: string | null;
+  rulesVersion: string | null;
+  revoked: boolean;
+  revokedAt: number | null;
+  pendingCount: number;
+  unboundCount: number;
+  unmatchedCount: number;
+  /** Tied matches awaiting a decision (resolved in a later phase). */
+  ambiguousCount: number;
+}
+
+export interface MobilePairStart {
+  /** Identifies the token for `mobilePairStatus`. */
+  pairingId: string;
+  /** The JSON string the QR encodes (PROTOCOL.md §2.1). */
+  qrPayload: string;
+  /** The QR rendered as a standalone SVG. */
+  qrSvg: string;
+  /** Epoch milliseconds. */
+  expiresAt: number;
+  port: number;
+  certFingerprint: string;
+  addresses: string[];
+}
+
+export type MobilePairStatus =
+  | { status: "pending" }
+  | { status: "paired"; device: MobileDevice }
+  | { status: "expired" };
+
+export interface MobileSyncStatus {
+  /** A sync identity exists on this machine. */
+  setUp: boolean;
+  listening: boolean;
+  port: number | null;
+  addresses: string[];
+  certFingerprint: string | null;
+  desktopName: string | null;
+  /** The database is unlocked (while locked, pushes go to the spool). */
+  unlocked: boolean;
+}
+
+/** An account the phone reported that has no ledger yet. */
+export interface MobileUnboundAccount {
+  company: string;
+  institution: string;
+  /** bank | creditCard | debitCard | prepaid | wallet | upi | unknown */
+  kind: string;
+  tail: string;
+  proposedLedgerGuid: string | null;
+  proposedLedgerName: string | null;
+  /** Transactions waiting for the binding. */
+  txnCount: number;
+}
+
+/** A phone transaction the desktop user has to resolve (tied or unmatched). */
+/** One phone transaction (Bank › Phone transactions), any state. */
+export interface MobileTxnRow {
+  uuid: string;
+  deviceName: string;
+  company: string;
+  entryDate: string;
+  /** Epoch ms. */
+  txnAt: number;
+  amount: number;
+  deposit: boolean;
+  counterparty: string | null;
+  givenName: string | null;
+  notes: string | null;
+  reference: string | null;
+  currency: string;
+  institution: string | null;
+  accountTail: string | null;
+  ledgerName: string | null;
+  /** unbound | pending | ambiguous | matched | unmatched | duplicate | ignored */
+  status: string;
+  reason: string | null;
+  matchedEntry: EntryRef | null;
+  matchedOn: string | null;
+  dismissedComment: string | null;
+  sms: string | null;
+  smsSender: string | null;
+}
+
+export interface MobileMatchItem {
+  uuid: string;
+  deviceName: string;
+  company: string;
+  /** YYYY-MM-DD */
+  entryDate: string;
+  /** Absolute paise. */
+  amount: number;
+  deposit: boolean;
+  counterparty: string | null;
+  reference: string | null;
+  currency: string;
+  accountTail: string | null;
+  ledgerName: string | null;
+  /** ambiguous | unmatched */
+  status: string;
+  /** tie | noCandidate | foreignCurrency */
+  reason: string | null;
+  /** The tied entries (ambiguous rows only). */
+  candidates: EntryRef[];
 }

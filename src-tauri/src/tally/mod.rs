@@ -13,6 +13,6 @@
 mod client;
 pub mod xml;
 
-pub use client::{LiveMasters, MasterSet, TallyClient};
+pub use client::{LiveMasters, MasterSet, Probe, Startup, TallyClient};
 #[cfg(test)]
 pub use client::LiveCompany;

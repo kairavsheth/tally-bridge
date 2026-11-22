@@ -188,7 +188,7 @@ pub async fn fetch_corporate_actions(app: AppHandle, state: State<'_, AppState>)
     let today = chrono::Local::now().date_naive();
     let day = utc_day();
 
-    let (keys_list, usage, mut companies, initial_from, last_run, mut stocks) = with_db(&state, |c| {
+    let (keys_list, usage, companies, initial_from, last_run, mut stocks) = with_db(&state, |c| {
         Ok((
             cadb::api_keys(c)?,
             cadb::usage(c, &day)?,
@@ -200,8 +200,12 @@ pub async fn fetch_corporate_actions(app: AppHandle, state: State<'_, AppState>)
     })?;
     // BharatStock keys are only needed for BSE-only securities.
     let mut ring = KeyRing::new(&keys_list, |id| usage.get(id).copied().unwrap_or((0, false)));
+    // Only the companies chosen for Tally Bridge (Settings → Companies) — never
+    // every company open in Tally.
     if companies.is_empty() {
-        companies = state.tally.fetch_companies().await?;
+        return Err(Error::InvalidInput(
+            "no companies are set up in Tally Bridge yet — add them in Settings → Companies".into(),
+        ));
     }
     let since = last_run.unwrap_or(initial_from).min(today);
     let forced: HashSet<String> =

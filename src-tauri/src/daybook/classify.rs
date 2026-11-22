@@ -19,7 +19,7 @@
 //! plus `narration` on every entry, and `opposite` while a contra / fund
 //! transfer / cash contra is still *potential* (its opposite not linked).
 
-use crate::learn::{clean, Config, FeatureBag, Query};
+use crate::learn::{clean, Config, Facet, FeatureBag, Query};
 use crate::models::{BankReviewItem, ReviewSlot};
 
 use super::narration::{self, Parsed};
@@ -373,6 +373,35 @@ pub fn feasible_types(current: &str, f: &Feasibility) -> Vec<&'static str> {
         .collect()
 }
 
+/// The direct cross-posting proposal: the phone said the spend was made on
+/// behalf of another company (`ctx.on_behalf_of`). When the entry is a plain
+/// one, cross-posting is feasible and the entry's company is linked to that
+/// company, returns it — the `type` slot then proposes "Cross-posting →
+/// company" at once, without two consistent past decisions. Only ever a
+/// proposal (applied through `convert_bank_entry` on accept).
+pub fn direct_cross_post(
+    ctx: &Context,
+    current: &str,
+    feasible: &[&str],
+    linked_companies: &[String],
+) -> Option<String> {
+    let target = ctx.on_behalf_of_other()?;
+    (current == "normal"
+        && feasible.contains(&"crossPosting")
+        && linked_companies.iter().any(|c| c == target))
+    .then(|| target.to_string())
+}
+
+/// The direct cash-contra proposal: the user marked the transaction a **cash
+/// withdrawal** on the phone. When the entry is a plain one and a cash
+/// ledger exists, the `type` slot proposes "Cash contra" at once (only ever a
+/// proposal, like [`direct_cross_post`]).
+pub fn direct_cash_contra(ctx: &Context, current: &str, feasible: &[&str]) -> bool {
+    current == "normal"
+        && feasible.contains(&"cashContra")
+        && ctx.mobile.as_ref().and_then(MobileContext::kind) == Some("cashWithdrawal")
+}
+
 /// The type slot decides from history alone, and only proposes a change when
 /// clearly sure (a wrong type creates mirrors and links): at least two
 /// consistent past decisions in a near-identical context (score ≥ 1.5) and a
@@ -408,6 +437,75 @@ pub struct Context {
     /// earlier month.
     pub recurring: bool,
     pub recurring_same_amount: bool,
+    /// The phone's "given name" for the payee (`metadata.mobile.givenName`).
+    pub given_name: Option<String>,
+    /// The company the phone says the spend was made on behalf of
+    /// (`metadata.mobile.onBehalfOf`, a company GUID) — may be the entry's own.
+    pub on_behalf_of: Option<String>,
+    /// Everything else the phone (Kharcha) knows about the transaction.
+    pub mobile: Option<MobileContext>,
+}
+
+/// The phone's facts and input beyond the given name / on-behalf-of (which
+/// sit on [`Context`]): the SMS parser's payee identity and channel, the
+/// user's transaction kind, how money received was classified, and when it
+/// happened. Category / tags / notes arrive as `metadata.expense` like an
+/// expense report's ([`ExpenseContext`]). Built by `db::daybook::context`
+/// from `metadata.mobile` + the linked `mobile_txns` row.
+#[derive(Debug, Clone, Default)]
+pub struct MobileContext {
+    /// The SMS's raw payee / payer text (`facts.counterpartyRaw`).
+    pub counterparty: Option<String>,
+    /// The phone's normalised merchant identity (`facts.merchantKey`) — the
+    /// same payee across UPI handles, card descriptors and spellings.
+    pub merchant_key: Option<String>,
+    /// The SMS channel (`facts.refType`: upi / imps / neft / card …).
+    pub ref_type: Option<String>,
+    /// The user's kind (`input.kind`): expense / income / ownTransfer /
+    /// cashWithdrawal / notMine.
+    pub kind: Option<String>,
+    /// Money received: `income` / `settlement`.
+    pub receipt_type: Option<String>,
+    /// With a settlement: `refund` / `split` / `reimbursement` / …
+    pub settlement_reason: Option<String>,
+    /// When it happened (`facts.txnAt`, epoch ms), for time-of-day / weekend.
+    pub txn_at: Option<i64>,
+}
+
+fn non_blank(v: &Option<String>) -> Option<&str> {
+    v.as_deref().map(str::trim).filter(|v| !v.is_empty())
+}
+
+impl MobileContext {
+    pub fn counterparty(&self) -> Option<&str> {
+        non_blank(&self.counterparty)
+    }
+    pub fn merchant_key(&self) -> Option<&str> {
+        non_blank(&self.merchant_key)
+    }
+    pub fn kind(&self) -> Option<&str> {
+        non_blank(&self.kind)
+    }
+    pub fn receipt_type(&self) -> Option<&str> {
+        non_blank(&self.receipt_type)
+    }
+    pub fn settlement_reason(&self) -> Option<&str> {
+        non_blank(&self.settlement_reason)
+    }
+
+    /// (time-of-day bucket, weekend) in IST.
+    fn when(&self) -> Option<(&'static str, bool)> {
+        use chrono::{Datelike, Timelike};
+        let ist = chrono::FixedOffset::east_opt(5 * 3600 + 1800)?;
+        let t = chrono::DateTime::from_timestamp_millis(self.txn_at?)?.with_timezone(&ist);
+        let bucket = match t.hour() {
+            5..=10 => "morning",
+            11..=15 => "midday",
+            16..=20 => "evening",
+            _ => "night",
+        };
+        Some((bucket, t.weekday().number_from_monday() >= 6))
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -433,6 +531,31 @@ impl Context {
                 !v.trim().is_empty() && (h.contains("addon") || h.contains("add-on") || h.contains("holder"))
             })
             .map(|(_, v)| v.split(['[', '(']).next().unwrap_or(v).trim())
+    }
+
+    /// The phone's given name, trimmed and non-blank.
+    pub fn given_name(&self) -> Option<&str> {
+        self.given_name.as_deref().map(str::trim).filter(|g| !g.is_empty())
+    }
+
+    /// The company the spend was made on behalf of, when it is *another*
+    /// company than the entry's own (on behalf of oneself says nothing).
+    pub fn on_behalf_of_other(&self) -> Option<&str> {
+        self.on_behalf_of
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty() && *c != self.company)
+    }
+
+    /// The phone explicitly said the spend was for the entry's **own**
+    /// company (Kharcha leaves the field blank unless the user picks one, so
+    /// this is a deliberate statement: "not a cross-posting").
+    pub fn on_behalf_of_self(&self) -> bool {
+        self.on_behalf_of.as_deref().map(str::trim) == Some(self.company.as_str()) && !self.company.is_empty()
+    }
+
+    fn category(&self) -> Option<&str> {
+        self.expense.as_ref().and_then(|e| non_blank(&e.category))
     }
 
     fn amount_bucket(&self) -> String {
@@ -483,9 +606,68 @@ pub fn query(field: &str, ctx: &Context, under: &Under) -> Query {
     };
     let [w_cp, w_handle, w_chan, w_dir, w_acc, w_acck, w_cat, w_tag, w_cmt, w_rest, w_holder, w_small, w_type, w_tco, w_co] =
         w;
+    // The phone's given name weighs like the statement counterparty where
+    // that decides the ledger, and in narration candidates; the "on behalf
+    // of" company is the user's own statement, an exact feature for the type
+    // and the cross-posted company.
+    let w_given = match field {
+        "counterLedger" | "crossPostHead" | "narration" => w_cp,
+        _ => 0.0,
+    };
+    let w_obo = match field {
+        "type" => 0.6,
+        "crossPostCompany" => 0.9,
+        "transferPair" | "crossPostPair" => 0.5,
+        _ => 0.0,
+    };
+    // The phone's other inputs, per field: (merchant key, SMS counterparty,
+    // user kind, receipt type / settlement reason, time of day).
+    let (w_mk, w_smscp, w_kind, w_rt, w_when) = match field {
+        "counterLedger" | "crossPostHead" => (w_handle, w_cp * 0.7, 0.5, 0.8, w_small * 0.5),
+        "cashLedger" => (0.2, 0.2, 0.3, 0.0, 0.0),
+        "type" => (0.5, 0.3, 0.8, 0.4, 0.0),
+        "crossPostCompany" => (0.5, 0.3, 0.2, 0.2, 0.0),
+        "transferPair" | "crossPostPair" => (0.2, 0.2, 0.3, 0.0, 0.0),
+        "narration" => (0.6, w_cp * 0.7, 0.3, 0.5, 0.0),
+        _ => (0.0, 0.0, 0.0, 0.0, 0.0),
+    };
     let p = &ctx.parsed;
     if let Some(cp) = &p.counterparty {
         bag.text("cp", cp, w_cp);
+    }
+    if let Some(g) = ctx.given_name() {
+        bag.text("given", g, w_given);
+    }
+    if let Some(c) = ctx.on_behalf_of_other() {
+        bag.exact("obo", c, w_obo);
+    } else if ctx.on_behalf_of_self() {
+        bag.cat("obo", "self", w_obo * 0.7);
+    }
+    if let Some(m) = &ctx.mobile {
+        if let Some(k) = m.merchant_key() {
+            bag.exact("mk", k, w_mk);
+        }
+        if let Some(c) = m.counterparty() {
+            bag.text("smscp", c, w_smscp);
+        }
+        if let Some(r) = non_blank(&m.ref_type) {
+            bag.cat("smsch", r, w_chan * 0.5);
+        }
+        if let Some(k) = m.kind() {
+            bag.cat("mkind", k, w_kind);
+        }
+        if let Some(r) = m.receipt_type() {
+            bag.cat("rt", r, w_rt);
+            if let Some(sr) = m.settlement_reason() {
+                bag.cat("sr", sr, w_rt * 0.75);
+            }
+        }
+        if let Some((bucket, weekend)) = m.when() {
+            bag.cat("tod", bucket, w_when);
+            if weekend {
+                bag.cat("wkend", "yes", w_when);
+            }
+        }
     }
     if let Some(v) = &p.vpa {
         bag.exact("vpa", v, w_handle);
@@ -568,6 +750,15 @@ pub fn query(field: &str, ctx: &Context, under: &Under) -> Query {
             if let Some(cp) = &p.counterparty {
                 push(cp);
             }
+            if field != "cashLedger" {
+                if let Some(g) = ctx.given_name() {
+                    push(g);
+                }
+                if let Some(m) = &ctx.mobile {
+                    push(m.merchant_key().unwrap_or(""));
+                    push(m.counterparty().unwrap_or(""));
+                }
+            }
             if let Some(e) = &ctx.expense {
                 push(e.category.as_deref().unwrap_or(""));
                 push(e.tags.as_deref().unwrap_or(""));
@@ -589,7 +780,67 @@ pub fn query(field: &str, ctx: &Context, under: &Under) -> Query {
         }
         _ => {}
     }
-    Query { features: bag.build(), keywords, required: Vec::new(), exact: Vec::new() }
+    Query { features: bag.build(), keywords, required: Vec::new(), exact: Vec::new(), facets: facets(field, ctx) }
+}
+
+/// The facets of a slot (see `learn::Facet`): the inputs that, on their own,
+/// map to a value often enough to deserve their own vote — weighed by how
+/// directly the user states them and how stable the mapping is in practice.
+///
+/// * Ledger rows: the **category** is the user's own classification and the
+///   most stable mapping to a ledger (1.2); the **merchant key** and the
+///   phone's **given name** identify the payee (1.0 / 0.9), the UPI handle
+///   too (0.8); the statement / SMS counterparty text is noisier (0.6); tags
+///   are weak (0.4). Scoped to the **direction**, so a refund of a category
+///   never votes with its spends.
+/// * Type: **on behalf of** decides cross-posting (1.2 — the user's explicit
+///   statement); the phone's kind (ownTransfer / cashWithdrawal …) 0.8; the
+///   merchant's habit 0.6.
+/// * Cross-posted company: **on behalf of** dominates (1.5); the card holder
+///   (add-on spends) 0.6, tags / merchant / category weaker.
+/// * Linked pair: on behalf of (0.8) and the holder (0.5).
+/// * Narration: the payee and category templates (0.6 / 0.5).
+pub fn facets(field: &str, ctx: &Context) -> Vec<Facet> {
+    let m = ctx.mobile.as_ref();
+    let cat = ctx.category().unwrap_or("");
+    let given = ctx.given_name().unwrap_or("");
+    let merchant = m.and_then(MobileContext::merchant_key).unwrap_or("");
+    let cp = ctx.parsed.counterparty.as_deref().or(m.and_then(MobileContext::counterparty)).unwrap_or("");
+    let holder = ctx.holder().unwrap_or("");
+    let obo = if ctx.on_behalf_of_other().is_some() { "another company" } else if ctx.on_behalf_of_self() { "own company" } else { "" };
+    let dir = ["dir="];
+    match field {
+        "counterLedger" | "crossPostHead" => vec![
+            Facet::new("category", cat, &["cat~"], 1.2).scoped(&dir),
+            Facet::new("merchant", merchant, &["mk="], 1.0).scoped(&dir),
+            Facet::new("payee", given, &["given~"], 0.9).scoped(&dir),
+            Facet::new("UPI handle", ctx.parsed.vpa.as_deref().unwrap_or(""), &["vpa="], 0.8).scoped(&dir),
+            Facet::new("counterparty", cp, &["cp~", "smscp~"], 0.6).scoped(&dir),
+            Facet::new("tags", "", &["tag~"], 0.4).scoped(&dir),
+        ],
+        "type" => vec![
+            Facet::new("on behalf of", obo, &["obo="], 1.2),
+            Facet::new("phone kind", m.and_then(MobileContext::kind).unwrap_or(""), &["mkind="], 0.8),
+            Facet::new("merchant", merchant, &["mk="], 0.6).scoped(&dir),
+        ],
+        "crossPostCompany" => vec![
+            Facet::new("on behalf of", "", &["obo="], 1.5),
+            Facet::new("card holder", holder, &["holder~"], 0.6),
+            Facet::new("tags", "", &["tag~"], 0.5),
+            Facet::new("merchant", merchant, &["mk="], 0.4),
+            Facet::new("category", cat, &["cat~"], 0.4),
+        ],
+        "transferPair" | "crossPostPair" => vec![
+            Facet::new("on behalf of", "", &["obo="], 0.8),
+            Facet::new("card holder", holder, &["holder~"], 0.5),
+        ],
+        "narration" => vec![
+            Facet::new("payee", given, &["given~"], 0.6),
+            Facet::new("merchant", merchant, &["mk="], 0.6),
+            Facet::new("category", cat, &["cat~"], 0.5).scoped(&dir),
+        ],
+        _ => Vec::new(),
+    }
 }
 
 fn split_tags(tags: &str) -> Vec<String> {
@@ -607,6 +858,21 @@ pub fn derived_fields(ctx: &Context) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     if let Some(cp) = &ctx.parsed.counterparty {
         out.push(("counterparty", cp.clone()));
+    }
+    if let Some(g) = ctx.given_name() {
+        out.push(("payee", g.to_string()));
+    }
+    if let Some(m) = &ctx.mobile {
+        if let Some(c) = m.counterparty() {
+            out.push(("merchant", c.to_string()));
+        }
+        if let Some(r) = m.receipt_type() {
+            let mut t = if r == "settlement" { "Settlement".to_string() } else { "Income".to_string() };
+            if let Some(sr) = m.settlement_reason() {
+                t = format!("{t} ({sr})");
+            }
+            out.push(("received", t));
+        }
     }
     out.push(("month", ctx.date.format("%B %Y").to_string()));
     let fy_start = if ctx.date.month() >= 4 { ctx.date.year() } else { ctx.date.year() - 1 };
@@ -802,5 +1068,206 @@ mod tests {
         assert!(f.contains(&("counterparty", "Mehta Properties".into())));
         assert!(f.contains(&("month", "May 2026".into())));
         assert!(f.contains(&("fy", "2026-27".into())));
+    }
+
+    fn weight_of(q: &Query, prefix: &str) -> f32 {
+        q.features.0.iter().filter(|(k, _)| k.starts_with(prefix)).map(|(_, w)| *w).sum()
+    }
+
+    #[test]
+    fn given_name_is_a_feature_where_it_decides_the_ledger_and_narration() {
+        let plain = ctx("POS 411111XXXX1111 BUNDL TECH", None);
+        let mut named = plain.clone();
+        named.given_name = Some("Swiggy".into());
+        let u = Under { kind: "normal", target_company: None };
+        for f in ["counterLedger", "crossPostHead", "narration"] {
+            let (a, b) = (query(f, &plain, &u), query(f, &named, &u));
+            assert_eq!(weight_of(&a, "given"), 0.0, "{f}");
+            assert!(weight_of(&b, "given") > 0.0, "{f}");
+        }
+        // Same weight as the statement counterparty on the ledger rows.
+        let mut both = named.clone();
+        both.parsed.counterparty = Some("Bundl".into());
+        let q = query("counterLedger", &both, &u);
+        assert!((weight_of(&q, "given") - weight_of(&q, "cp")).abs() < 1e-6);
+        // Name keywords reach the candidate match too.
+        assert!(query("counterLedger", &named, &u).keywords.iter().any(|k| k == "swiggy"));
+        // Not a feature of the type row.
+        assert_eq!(weight_of(&query("type", &named, &Under::default()), "given"), 0.0);
+        // @Payee is a template field.
+        assert!(derived_fields(&named).contains(&("payee", "Swiggy".into())));
+        assert!(!derived_fields(&plain).iter().any(|(k, _)| *k == "payee"));
+    }
+
+    #[test]
+    fn on_behalf_of_is_an_exact_feature_for_type_and_company_only_when_another() {
+        let plain = ctx("UPI/1/SWIGGY/x@ybl/p", None);
+        let mut other = plain.clone();
+        other.on_behalf_of = Some("co-b".into());
+        let mut own = plain.clone();
+        own.on_behalf_of = Some("co-a".into());
+        let u = Under::default();
+        for f in ["type", "crossPostCompany"] {
+            assert!(weight_of(&query(f, &other, &u), "obo") > 0.0, "{f}");
+            assert_eq!(weight_of(&query(f, &plain, &u), "obo"), 0.0, "{f}");
+            // On behalf of oneself never names a target company — only the
+            // explicit "not a cross-posting" statement `obo=self`.
+            let q = query(f, &own, &u);
+            assert!(q.features.0.iter().all(|(k, _)| !k.starts_with("obo=") || k == "obo=self"), "{f}");
+            assert!(weight_of(&q, "obo=self") > 0.0, "{f}");
+        }
+        assert_eq!(weight_of(&query("counterLedger", &other, &u), "obo"), 0.0);
+        assert_ne!(query("type", &other, &u).features, query("type", &plain, &u).features);
+    }
+
+    #[test]
+    fn direct_cross_posting_proposal_needs_another_linked_company_and_feasibility() {
+        let mut c = ctx("UPI/1/SWIGGY/x@ybl/p", None);
+        let all = Feasibility { links: true, ..Default::default() };
+        let feasible = feasible_types("normal", &all);
+        let linked = vec!["co-b".to_string()];
+        // No on-behalf-of: nothing.
+        assert_eq!(direct_cross_post(&c, "normal", &feasible, &linked), None);
+        c.on_behalf_of = Some("co-b".into());
+        assert_eq!(direct_cross_post(&c, "normal", &feasible, &linked).as_deref(), Some("co-b"));
+        // Cross-posting not feasible, or the company isn't linked: nothing.
+        assert_eq!(direct_cross_post(&c, "normal", &feasible_types("normal", &Feasibility::default()), &linked), None);
+        assert_eq!(direct_cross_post(&c, "normal", &feasible, &["co-z".to_string()]), None);
+        // Already cross-posted / not a plain entry: nothing to propose.
+        assert_eq!(direct_cross_post(&c, "crossPosting", &feasible, &linked), None);
+        // The entry's own company: nothing.
+        c.on_behalf_of = Some("co-a".into());
+        assert_eq!(direct_cross_post(&c, "normal", &feasible, &linked), None);
+    }
+
+    fn mobile_ctx() -> Context {
+        let mut c = ctx("UPI/412345678901/BUNDL TECHNOLOGIES/bundl@ybl/Payment", Some("Staff food"));
+        c.given_name = Some("Swiggy".into());
+        c.mobile = Some(MobileContext {
+            counterparty: Some("BUNDL TECHNOLOGIES PVT".into()),
+            merchant_key: Some("swiggy".into()),
+            ref_type: Some("upi".into()),
+            kind: Some("expense".into()),
+            receipt_type: None,
+            settlement_reason: None,
+            // 2026-05-03 13:10 IST, a Sunday.
+            txn_at: Some(1_777_794_000_000),
+        });
+        c
+    }
+
+    #[test]
+    fn every_phone_input_is_a_feature_somewhere() {
+        let c = mobile_ctx();
+        let u = Under { kind: "normal", target_company: None };
+        let q = query("counterLedger", &c, &u);
+        for p in ["mk=", "smscp~", "smsch=", "mkind=", "tod=", "wkend=", "given~", "cat~"] {
+            assert!(weight_of(&q, p) > 0.0, "{p}");
+        }
+        assert!(q.keywords.iter().any(|k| k == "bundl"), "{:?}", q.keywords);
+        // Money received: receipt type + settlement reason.
+        let mut r = c.clone();
+        r.direction = "cr".into();
+        r.mobile.as_mut().unwrap().receipt_type = Some("settlement".into());
+        r.mobile.as_mut().unwrap().settlement_reason = Some("refund".into());
+        let q = query("counterLedger", &r, &u);
+        assert!(weight_of(&q, "rt=") > 0.0 && weight_of(&q, "sr=") > 0.0);
+        assert!(derived_fields(&r).contains(&("received", "Settlement (refund)".into())));
+        assert!(derived_fields(&r).contains(&("merchant", "BUNDL TECHNOLOGIES PVT".into())));
+        // The phone's kind weighs on the type.
+        assert!(weight_of(&query("type", &c, &Under::default()), "mkind=") > 0.0);
+    }
+
+    #[test]
+    fn category_mapping_decides_the_ledger_through_a_changed_context() {
+        // Past: "Staff food" spends from another account / channel went to
+        // Staff Welfare three times.
+        let ledgers: Vec<Candidate> = ["Staff Welfare", "Food & Dining Exps", "Office Expenses"]
+            .iter()
+            .map(|n| Candidate { id: format!("g-{n}"), name: n.to_string() })
+            .collect();
+        let u = Under { kind: "normal", target_company: None };
+        let past = |p: &str| {
+            let mut c = ctx(p, Some("Staff food"));
+            c.account = "card-9".into();
+            c.account_kind = "bank".into();
+            c.amount = 45_000;
+            Example {
+                features: query("counterLedger", &c, &u).features,
+                label_id: "g-Staff Welfare".into(),
+                label_name: "Staff Welfare".into(),
+                weight: 1.0,
+            }
+        };
+        let ex = vec![past("POS 4111XXXX1111 DOMINOS PIZZA"), past("POS 4111XXXX1111 CHAAYOS"), past("ACH/ZOMATO")];
+        let d = classify(&query("counterLedger", &mobile_ctx(), &u), &ledgers, &ex, &Config::default());
+        let a = d.assigned.expect("category mapping assigns");
+        assert_eq!(a.name, "Staff Welfare");
+        assert!(a.facet > 0.0 && d.reason.contains("category"), "{}", d.reason);
+    }
+
+    #[test]
+    fn merchant_key_alone_carries_the_payee() {
+        let ledgers: Vec<Candidate> =
+            ["Rent", "Food & Dining Exps"].iter().map(|n| Candidate { id: format!("g-{n}"), name: n.to_string() }).collect();
+        let u = Under { kind: "normal", target_company: None };
+        let mut past = ctx("POS 4111XXXX1111 BUNDL TECH", None);
+        past.mobile = Some(MobileContext { merchant_key: Some("swiggy".into()), ..Default::default() });
+        let ex: Vec<Example> = (0..2)
+            .map(|_| Example {
+                features: query("counterLedger", &past, &u).features,
+                label_id: "g-Food & Dining Exps".into(),
+                label_name: "Food & Dining Exps".into(),
+                weight: 1.0,
+            })
+            .collect();
+        let mut now = ctx("UPI/1/SWIGGY LIMITED/swiggy.rzp@axis/x", None);
+        now.mobile = Some(MobileContext { merchant_key: Some("swiggy".into()), ..Default::default() });
+        let d = classify(&query("counterLedger", &now, &u), &ledgers, &ex, &Config::default());
+        assert_eq!(d.suggestions[0].name, "Food & Dining Exps");
+        assert!(d.suggestions[0].facet > 0.5);
+    }
+
+    #[test]
+    fn on_behalf_of_drives_the_cross_posted_company_and_self_is_a_statement_too() {
+        let mut c = ctx("UPI/1/SWIGGY/x@ybl/p", None);
+        c.on_behalf_of = Some("co-b".into());
+        let q = query("crossPostCompany", &c, &Under::default());
+        assert!(q.facets.iter().any(|f| f.label == "on behalf of" && f.weight >= 1.5));
+        // Two past cross-posts on behalf of co-b, otherwise unrelated contexts.
+        let companies = vec![
+            Candidate { id: "co-b".into(), name: "Company B".into() },
+            Candidate { id: "co-c".into(), name: "Company C".into() },
+        ];
+        let past = |p: &str| {
+            let mut x = ctx(p, Some("Travel"));
+            x.on_behalf_of = Some("co-b".into());
+            x.account = "other-acc".into();
+            Example {
+                features: query("crossPostCompany", &x, &Under::default()).features,
+                label_id: "co-b".into(),
+                label_name: "Company B".into(),
+                weight: 1.0,
+            }
+        };
+        let ex = vec![past("NEFT/IRCTC"), past("POS MAKEMYTRIP")];
+        let d = classify(&q, &companies, &ex, &Config::default());
+        assert_eq!(d.assigned.unwrap().id, "co-b");
+        // "For my own company" is its own feature for the type row.
+        let mut own = ctx("UPI/1/SWIGGY/x@ybl/p", None);
+        own.on_behalf_of = Some("co-a".into());
+        assert!(own.on_behalf_of_self());
+        assert!(query("type", &own, &Under::default()).features.0.iter().any(|(k, _)| k == "obo=self"));
+    }
+
+    #[test]
+    fn cash_withdrawal_on_the_phone_proposes_cash_contra() {
+        let mut c = mobile_ctx();
+        let feasible = feasible_types("normal", &Feasibility { cash_ledger: true, ..Default::default() });
+        assert!(!direct_cash_contra(&c, "normal", &feasible));
+        c.mobile.as_mut().unwrap().kind = Some("cashWithdrawal".into());
+        assert!(direct_cash_contra(&c, "normal", &feasible));
+        assert!(!direct_cash_contra(&c, "cashContra", &feasible));
+        assert!(!direct_cash_contra(&c, "normal", &feasible_types("normal", &Feasibility::default())));
     }
 }

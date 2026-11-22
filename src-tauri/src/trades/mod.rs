@@ -19,7 +19,8 @@
 //! CSV and Markdown. Transaction *reports* (and with them corporate actions,
 //! IPO allotments and off-market transfers) are **parked**: a file that isn't
 //! a contract note is rejected, and a contract-note line that isn't a plain
-//! buy/sell is a reconciliation issue.
+//! buy/sell is a reconciliation issue. Off-market trades and gifts are
+//! entered by hand instead (`db::offmarket`).
 //!
 //! Every parse is checked by `reconcile` (figures + completeness); a file
 //! with issues is handed to the Claude Code fallback (`ai_fix`) for a
@@ -271,6 +272,34 @@ pub fn is_ipo_line(action: &str, corporate_action: Option<&str>) -> bool {
 /// allotment (FIFO, the Stock Summary and entitlements treat both like a buy).
 pub fn is_priced_receipt_line(action: &str, corporate_action: Option<&str>) -> bool {
     is_right_issue_line(action, corporate_action) || is_ipo_line(action, corporate_action)
+}
+
+/// Whether a line is a **gift received** (Corporate Actions → Off-market &
+/// gifts): one line per donor lot, its `trade_ref` the donor's batch name
+/// (`"{YYYYMMDD} Pur"`, `"… Bonus"`), `amount` the lot's cost. Received at the
+/// donor's cost into a `"{donor batch} {YYYYMMDD} Gift"` batch
+/// ([`gift_batch_name`]) — the donor's acquisition date leads the name, so
+/// the holding period and FIFO place carry over.
+pub fn is_gift_in_line(action: &str, corporate_action: Option<&str>) -> bool {
+    action == "corporateAction" && ca_norm(corporate_action) == "gift"
+}
+
+/// Whether a line is a **gift given** — a `sell` line labelled GIFT (FIFO
+/// draws the shares out at cost); it books against the gift ledger, with no
+/// sale and no capital gain.
+pub fn is_gift_out_line(action: &str, corporate_action: Option<&str>) -> bool {
+    action == "sell" && ca_norm(corporate_action) == "gift"
+}
+
+/// The batch a gifted lot is received into: the donor's batch name, then the
+/// gift date — `"20240904 Pur 20251021 Gift"` (the shape of the user's own
+/// gift vouchers). **Must stay in lockstep with the FIFO replay and the
+/// gift renderer.**
+pub fn gift_batch_name(donor_batch: Option<&str>, date: NaiveDate) -> String {
+    match donor_batch.map(str::trim).filter(|b| !b.is_empty()) {
+        Some(b) => format!("{b} {} Gift", date.format("%Y%m%d")),
+        None => format!("{} Gift", date.format("%Y%m%d")),
+    }
 }
 
 /// Whether a line is a merger / amalgamation (the holding is replaced by the

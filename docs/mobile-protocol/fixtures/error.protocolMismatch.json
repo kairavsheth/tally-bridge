@@ -1,0 +1,1 @@
+{ "error": { "code": "protocolMismatch", "message": "Protocol 2 is not supported; this desktop speaks protocol 1.", "minAppVersion": "0.1.0", "desktopProtocol": 1 } }

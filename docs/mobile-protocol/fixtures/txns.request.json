@@ -1,0 +1,212 @@
+{
+  "accounts": [
+    {
+      "accountKey": "creditCard:4321",
+      "institution": "HDFC Bank",
+      "accountKind": "creditCard",
+      "accountTail": "4321",
+      "proposedLedgerGuid": "7c1e5a90-3b24-4d68-91f7-a0e2c4b86d13-0000004a"
+    },
+    {
+      "accountKey": "bank:8890",
+      "institution": "ICICI Bank",
+      "accountKind": "bank",
+      "accountTail": "8890",
+      "proposedLedgerGuid": "7c1e5a90-3b24-4d68-91f7-a0e2c4b86d13-0000004b"
+    }
+  ],
+  "txns": [
+    {
+      "uuid": "3f2b6c1e-8a4d-4c57-9b1e-2d7a5e0c9f11",
+      "rev": 2,
+      "facts": {
+        "source": "sms",
+        "institution": "HDFC Bank",
+        "accountTail": "4321",
+        "accountKind": "creditCard",
+        "amountPaise": 54900,
+        "direction": "dr",
+        "directionSource": "table",
+        "currency": "INR",
+        "txnDate": "2026-11-10",
+        "txnAt": 1794307260000,
+        "counterpartyRaw": "BUNDL TECHNOLOGIES PVT LTD BANGALORE IN",
+        "merchantKey": "BUNDL TECHNOLOGIES",
+        "reference": null,
+        "refType": null,
+        "balancePaise": null,
+        "patternUid": "122002",
+        "sms": {
+          "sender": "AX-HDFCBK",
+          "body": "Spent Rs.549.00 On HDFC Bank Card 4321 At BUNDL TECHNOLOGIES PVT LTD BANGALORE IN On 2026-11-10:15:01:00. Not You? To Block+Reissue Call 18002586161",
+          "receivedAt": 1794307265000
+        }
+      },
+      "input": {
+        "reviewState": "confirmed",
+        "givenName": "Swiggy dinner",
+        "categoryId": 3,
+        "proposedCategory": null,
+        "onBehalfOf": null,
+        "notes": "team dinner",
+        "tags": ["food", "office"],
+        "kind": "expense",
+        "deleted": false,
+        "deletedReason": null
+      }
+    },
+    {
+      "uuid": "b7d94a02-51c3-4e8f-a6d2-90c1f3e5a7b4",
+      "rev": 1,
+      "facts": {
+        "source": "sms",
+        "institution": "ICICI Bank",
+        "accountTail": "8890",
+        "accountKind": "bank",
+        "amountPaise": 1250000,
+        "direction": "dr",
+        "directionSource": "table",
+        "currency": "INR",
+        "txnDate": "2026-11-11",
+        "txnAt": 1794392400000,
+        "counterpartyRaw": "rohit.sharma@okhdfcbank",
+        "merchantKey": "ROHIT.SHARMA",
+        "reference": "631544829107",
+        "refType": "upi",
+        "balancePaise": 8432150,
+        "patternUid": "118774",
+        "sms": {
+          "sender": "VM-ICICIT",
+          "body": "ICICI Bank Acct XX8890 debited for Rs 12,500.00 on 11-Nov-26; ROHIT SHARMA credited. UPI:631544829107. Call 18002662 for dispute. SMS BLOCK 8890 to 9215676766.",
+          "receivedAt": 1794392405000
+        }
+      },
+      "input": {
+        "reviewState": "confirmed",
+        "givenName": "Rohit - rent share",
+        "categoryId": null,
+        "proposedCategory": "Rent",
+        "onBehalfOf": "7c1e5a90-3b24-4d68-91f7-a0e2c4b86d13-00000022",
+        "notes": null,
+        "tags": [],
+        "kind": "expense",
+        "deleted": false,
+        "deletedReason": null
+      }
+    },
+    {
+      "uuid": "0e5c8d73-2a9b-4f16-8c4e-6b1d7f2a9c35",
+      "rev": 1,
+      "facts": {
+        "source": "manual",
+        "institution": null,
+        "accountTail": null,
+        "accountKind": "unknown",
+        "amountPaise": 18000,
+        "direction": "dr",
+        "currency": "INR",
+        "txnDate": "2026-11-12",
+        "txnAt": 1794460200000,
+        "counterpartyRaw": "Chai tapri",
+        "merchantKey": "CHAI TAPRI",
+        "reference": null,
+        "refType": null,
+        "balancePaise": null,
+        "patternUid": null,
+        "sms": null
+      },
+      "input": {
+        "reviewState": "confirmed",
+        "givenName": "Tea",
+        "categoryId": 5,
+        "proposedCategory": null,
+        "onBehalfOf": null,
+        "notes": "paid cash",
+        "tags": [],
+        "kind": "expense",
+        "deleted": false,
+        "deletedReason": null
+      }
+    },
+    {
+      "uuid": "d41a7e90-6c2b-4b38-a5f1-3e8c9b0d2a67",
+      "rev": 1,
+      "facts": {
+        "source": "sms",
+        "institution": "HDFC Bank",
+        "accountTail": "4321",
+        "accountKind": "creditCard",
+        "amountPaise": 32000,
+        "direction": "dr",
+        "directionSource": "fallback",
+        "currency": "INR",
+        "txnDate": "2026-11-12",
+        "txnAt": 1794465000000,
+        "counterpartyRaw": "XYZ STORE",
+        "merchantKey": "XYZ STORE",
+        "reference": null,
+        "refType": null,
+        "balancePaise": null,
+        "patternUid": "122019",
+        "sms": {
+          "sender": "AX-HDFCBK",
+          "body": "Txn of Rs.320.00 on HDFC Bank Card 4321 at XYZ STORE on 2026-11-12:17:20:00. Avl limit Rs.88,000.",
+          "receivedAt": 1794465005000
+        }
+      },
+      "input": {
+        "reviewState": "needsDetails",
+        "givenName": null,
+        "categoryId": null,
+        "proposedCategory": null,
+        "onBehalfOf": null,
+        "notes": null,
+        "tags": [],
+        "kind": null,
+        "deleted": false,
+        "deletedReason": null
+      }
+    },
+    {
+      "uuid": "5a8e2f14-7b3c-4d90-8e61-c2f4a9b07d58",
+      "rev": 1,
+      "facts": {
+        "source": "sms",
+        "institution": "HDFC Bank",
+        "accountTail": "4321",
+        "accountKind": "creditCard",
+        "amountPaise": 54900,
+        "direction": "cr",
+        "directionSource": "table",
+        "currency": "INR",
+        "txnDate": "2026-11-13",
+        "txnAt": 1794551400000,
+        "counterpartyRaw": "BUNDL TECHNOLOGIES PVT LTD BANGALORE IN",
+        "merchantKey": "BUNDL TECHNOLOGIES",
+        "reference": null,
+        "refType": null,
+        "balancePaise": null,
+        "patternUid": "122045",
+        "sms": {
+          "sender": "AX-HDFCBK",
+          "body": "Refund of Rs.549.00 from BUNDL TECHNOLOGIES PVT LTD BANGALORE IN credited to HDFC Bank Card 4321 on 2026-11-13.",
+          "receivedAt": 1794551405000
+        }
+      },
+      "input": {
+        "reviewState": "confirmed",
+        "givenName": "Swiggy refund",
+        "categoryId": 3,
+        "proposedCategory": null,
+        "onBehalfOf": null,
+        "notes": null,
+        "tags": ["food"],
+        "kind": null,
+        "receiptType": "settlement",
+        "settlementReason": "refund",
+        "deleted": false,
+        "deletedReason": null
+      }
+    }
+  ]
+}

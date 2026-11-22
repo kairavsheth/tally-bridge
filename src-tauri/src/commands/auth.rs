@@ -13,7 +13,7 @@ const DB_FILE: &str = "tally-bridge.db";
 const DEFAULT_PRIMARY_LABEL: &str = "Primary passkey";
 const DEFAULT_BACKUP_LABEL: &str = "Backup USB key";
 
-fn data_dir(app: &AppHandle) -> Result<PathBuf> {
+pub(crate) fn data_dir(app: &AppHandle) -> Result<PathBuf> {
     let dir = app
         .path()
         .app_data_dir()
@@ -117,7 +117,7 @@ pub async fn setup_database(
     };
 
     let conn = db::open_encrypted(&dir.join(DB_FILE), &outcome.master)?;
-    *state.db.lock().unwrap() = Some(conn);
+    crate::sync::install_connection(&state.db, &state.sync, &dir, conn);
     *state.master.lock().unwrap() = Some(outcome.master);
     super::tally::apply_tally_endpoint(state.inner())?;
 
@@ -149,7 +149,8 @@ pub async fn unlock_database(
     };
 
     let conn = db::open_encrypted(&dir.join(DB_FILE), &master)?;
-    *state.db.lock().unwrap() = Some(conn);
+    // Rewrites the sync allowlist and replays anything spooled while locked.
+    crate::sync::install_connection(&state.db, &state.sync, &dir, conn);
     *state.master.lock().unwrap() = Some(master);
     super::tally::apply_tally_endpoint(state.inner())?;
     status_for(&dir, true)

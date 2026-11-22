@@ -91,6 +91,9 @@ fn build_entries(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Vec<Entry>> {
     if group.trades.iter().any(|t| t.action == "corporateAction") {
         return Err(Error::NotImplemented("corporate-action trade vouchers are pending review"));
     }
+    if group.trades.iter().any(|t| crate::trades::is_gift_out_line(&t.action, t.corporate_action.as_deref())) {
+        return Err(Error::InvalidInput("a gift can't share a voucher with trades".into()));
+    }
     if group.trades.is_empty() {
         return Err(Error::InvalidInput("trade group has no trades".into()));
     }
@@ -328,6 +331,9 @@ pub fn render_trade_message(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<St
         let entries = build_buyback(group, fifo)?;
         return Ok(render_journal(group, &entries, group.broker_ledger_name.as_deref()));
     }
+    if is_gift_in_group(group) || is_gift_out_group(group) {
+        return Ok(render_gift(group.id, &build_gift(group, fifo)?));
+    }
     let entries = build_entries(group, fifo)?;
     let broker_ledger = group.broker_ledger_name.as_deref().unwrap_or_default();
     let narration = narration_of(group);
@@ -403,6 +409,12 @@ pub fn preview(group: &TradeGroupRow, fifo: &FifoPlan) -> TradeVoucherPreview {
     if is_right_issue_group(group) || is_ipo_group(group) {
         return match build_right_issue(group, fifo) {
             Ok(entries) => TradeVoucherPreview { lines: entries.iter().map(entry_to_line).collect(), ..base },
+            Err(e) => TradeVoucherPreview { blocked: true, block_reason: Some(e.to_string()), ..base },
+        };
+    }
+    if is_gift_in_group(group) || is_gift_out_group(group) {
+        return match build_gift(group, fifo) {
+            Ok(g) => TradeVoucherPreview { lines: gift_lines(&g), ..base },
             Err(e) => TradeVoucherPreview { blocked: true, block_reason: Some(e.to_string()), ..base },
         };
     }
@@ -777,11 +789,28 @@ fn render_reallocation(group_id: i64, d: &Demerger) -> String {
     xml.push_str("  <ASPAYSLIP>No</ASPAYSLIP>\n");
     xml.push_str("  <ISDELETED>No</ISDELETED>\n");
 
-    // Bucket inventory by (ledger, side), first-seen order — so a single Shares
-    // ledger collapses retained + demerged into one debit line and the consume
-    // into one credit line, while a split (Shares + ETF) keeps them apart.
+    write_inventory_buckets(&mut xml, &d.invs);
+    // A wholly zero-value reallocation (every lot zero-cost, e.g. a bonus-share
+    // demerger) carries no monetary amount anywhere — Tally would discard it.
+    // Add a self-cancelling ±1-paise pair on the inventory ledger (Dr 0.01 /
+    // Cr 0.01) so the voucher persists, with zero net effect on the ledger.
+    if let Some(first) = d.invs.first() {
+        if d.invs.iter().all(|i| i.cost == 0) {
+            write_entry(&mut xml, &Entry { ledger: first.ledger.clone(), amount: -1, is_party: false, inventory: Vec::new() });
+            write_entry(&mut xml, &Entry { ledger: first.ledger.clone(), amount: 1, is_party: false, inventory: Vec::new() });
+        }
+    }
+    xml.push_str(" </VOUCHER>\n</TALLYMESSAGE>\n");
+    xml
+}
+
+/// Inventory movements as ledger lines, bucketed by (ledger, side) in
+/// first-seen order — so a single Shares ledger collapses retained + demerged
+/// into one debit line and the consume into one credit line, while a split
+/// (Shares + ETF) keeps them apart. Each line's AMOUNT is its lots' net cost.
+fn write_inventory_buckets(xml: &mut String, all: &[DemInv]) {
     let mut buckets: Vec<((String, bool), Vec<&DemInv>)> = Vec::new();
-    for inv in &d.invs {
+    for inv in all {
         let key = (inv.ledger.clone(), inv.is_debit);
         match buckets.iter_mut().find(|(k, _)| *k == key) {
             Some((_, v)) => v.push(inv),
@@ -800,22 +829,10 @@ fn render_reallocation(group_id: i64, d: &Demerger) -> String {
         xml.push_str(&format!(" <AMOUNT>{}</AMOUNT>\n", rupees(net)));
         xml.push_str(&format!(" <VATEXPAMOUNT>{}</VATEXPAMOUNT>\n", rupees(net)));
         for inv in invs {
-            write_demerger_inventory(&mut xml, inv);
+            write_demerger_inventory(xml, inv);
         }
         xml.push_str("</ALLLEDGERENTRIES.LIST>\n");
     }
-    // A wholly zero-value reallocation (every lot zero-cost, e.g. a bonus-share
-    // demerger) carries no monetary amount anywhere — Tally would discard it.
-    // Add a self-cancelling ±1-paise pair on the inventory ledger (Dr 0.01 /
-    // Cr 0.01) so the voucher persists, with zero net effect on the ledger.
-    if let Some(first) = d.invs.first() {
-        if d.invs.iter().all(|i| i.cost == 0) {
-            write_entry(&mut xml, &Entry { ledger: first.ledger.clone(), amount: -1, is_party: false, inventory: Vec::new() });
-            write_entry(&mut xml, &Entry { ledger: first.ledger.clone(), amount: 1, is_party: false, inventory: Vec::new() });
-        }
-    }
-    xml.push_str(" </VOUCHER>\n</TALLYMESSAGE>\n");
-    xml
 }
 
 fn write_demerger_inventory(xml: &mut String, inv: &DemInv) {
@@ -851,30 +868,7 @@ fn write_demerger_inventory(xml: &mut String, inv: &DemInv) {
 /// Preview lines mirroring the demerger XML: one per inventory movement, plus
 /// the self-cancelling ±1-paise pair when the whole voucher is zero-value.
 fn demerger_lines(d: &Demerger) -> Vec<VoucherLine> {
-    let mut lines: Vec<VoucherLine> = d
-        .invs
-        .iter()
-        .map(|inv| {
-            let signed = if inv.is_debit { -inv.cost } else { inv.cost };
-            let rate = if inv.qty != 0 { inv.cost * 100 / inv.qty } else { 0 };
-            VoucherLine {
-                ledger: inv.ledger.clone(),
-                amount: signed,
-                is_party: false,
-                inventory: Some(InventoryPreview {
-                    stock_item: inv.stock_item.clone(),
-                    qty: inv.qty,
-                    rate,
-                    batches: vec![BatchAlloc {
-                        batch: inv.batch.clone(),
-                        mfdon: Some(inv.mfdon),
-                        godown: inv.godown.clone(),
-                        qty: inv.qty,
-                    }],
-                }),
-            }
-        })
-        .collect();
+    let mut lines: Vec<VoucherLine> = d.invs.iter().map(dem_inv_line).collect();
     if let Some(first) = d.invs.first() {
         if d.invs.iter().all(|i| i.cost == 0) {
             lines.push(VoucherLine { ledger: first.ledger.clone(), amount: -1, is_party: false, inventory: None });
@@ -882,6 +876,28 @@ fn demerger_lines(d: &Demerger) -> Vec<VoucherLine> {
         }
     }
     lines
+}
+
+/// One inventory movement as a preview line.
+fn dem_inv_line(inv: &DemInv) -> VoucherLine {
+    let signed = if inv.is_debit { -inv.cost } else { inv.cost };
+    let rate = if inv.qty != 0 { inv.cost * 100 / inv.qty } else { 0 };
+    VoucherLine {
+        ledger: inv.ledger.clone(),
+        amount: signed,
+        is_party: false,
+        inventory: Some(InventoryPreview {
+            stock_item: inv.stock_item.clone(),
+            qty: inv.qty,
+            rate,
+            batches: vec![BatchAlloc {
+                batch: inv.batch.clone(),
+                mfdon: Some(inv.mfdon),
+                godown: inv.godown.clone(),
+                qty: inv.qty,
+            }],
+        }),
+    }
 }
 
 // --- Split (corporate-action) voucher ---------------------------------------
@@ -1346,6 +1362,177 @@ fn render_journal(group: &TradeGroupRow, entries: &[Entry], party: Option<&str>)
     xml
 }
 
+// --- Gift vouchers (Corporate Actions → Off-market & gifts) ------------------
+
+/// A group entirely of gift-received lines (one per donor lot).
+fn is_gift_in_group(group: &TradeGroupRow) -> bool {
+    !group.trades.is_empty()
+        && group.trades.iter().all(|t| crate::trades::is_gift_in_line(&t.action, t.corporate_action.as_deref()))
+}
+
+/// A group entirely of gift-given lines (sell lines labelled GIFT).
+fn is_gift_out_group(group: &TradeGroupRow) -> bool {
+    !group.trades.is_empty()
+        && group.trades.iter().all(|t| crate::trades::is_gift_out_line(&t.action, t.corporate_action.as_deref()))
+}
+
+/// A gift ready to render: the shares moving at cost, against the gift ledger
+/// the user chose (`suspense_ledger_*` — "Inc - Gifts Received" /
+/// "Gift (Shares) Given to Family" …).
+struct Gift {
+    date: NaiveDate,
+    narration: String,
+    /// Received (shares Dr, gift ledger Cr) or given (gift ledger Dr, shares Cr).
+    inbound: bool,
+    ledger: String,
+    invs: Vec<DemInv>,
+    /// Σ cost of the lots, paise (≥ 0).
+    total: i64,
+}
+
+fn gift_common(group: &TradeGroupRow, inbound: bool) -> Result<(&str, &str)> {
+    let godown = non_blank(group.godown.as_deref())
+        .ok_or_else(|| Error::InvalidInput("assign the godown (demat) before pushing".into()))?;
+    let ledger = non_blank(group.suspense_ledger_name.as_deref()).ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "assign the ledger the gift {} before pushing",
+            if inbound { "received is credited to" } else { "given is debited to" }
+        ))
+    })?;
+    if group.trades.iter().any(|t| t.stock_item.trim().is_empty() || t.quantity <= 0) {
+        return Err(Error::InvalidInput("assign the stock item and quantity of the gifted shares before pushing".into()));
+    }
+    Ok((godown, ledger))
+}
+
+/// A **gift received** (mirrors the user's own Tally voucher): each donor lot
+/// is received at the donor's cost into `"{donor batch} {YYYYMMDD} Gift"`
+/// (MFDON = the gift date; the donor's acquisition date leads the name, so the
+/// holding period carries over), Shares/ETF Dr; the gift ledger Cr for the
+/// total. A zero-cost lot (bonus) carries no rate / amount.
+fn build_gift_in(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Gift> {
+    let (godown, ledger) = gift_common(group, true)?;
+    let mut invs = Vec::new();
+    for t in &group.trades {
+        let batch = fifo
+            .receipt_batch(group.id, t.id)
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::trades::gift_batch_name(t.trade_ref.as_deref(), group.trade_date));
+        if acquisition_date(t.trade_ref.as_deref().unwrap_or(""), None).is_none() {
+            return Err(Error::InvalidInput(format!(
+                "the gifted lot of {} {} carries no acquisition date — enter the donor's batch",
+                t.quantity, t.stock_item
+            )));
+        }
+        invs.push(DemInv {
+            ledger: inventory_ledger(group, t.isin.as_deref(), &t.symbol, t.security_name.as_deref())?.to_string(),
+            is_debit: true,
+            stock_item: t.stock_item.clone(),
+            qty: t.quantity,
+            cost: t.amount.max(0),
+            batch,
+            mfdon: group.trade_date,
+            godown: godown.to_string(),
+        });
+    }
+    let total = invs.iter().map(|i| i.cost).sum();
+    Ok(Gift { date: group.trade_date, narration: narration_of(group), inbound: true, ledger: ledger.to_string(), invs, total })
+}
+
+/// A **gift given**: the shares leave FIFO at their cost (each drawn batch as
+/// it stands, its own MFDON), Shares/ETF Cr; the gift ledger Dr for the total.
+/// Not a transfer for capital gains — no CG voucher.
+fn build_gift_out(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Gift> {
+    let (_, ledger) = gift_common(group, false)?;
+    if fifo.is_short(group.id) {
+        return Err(Error::InvalidInput(
+            "not enough batch stock in Tally to cover the gifted shares — import the missing earlier purchases first"
+                .into(),
+        ));
+    }
+    let mut invs = Vec::new();
+    for t in &group.trades {
+        let inv_ledger = inventory_ledger(group, t.isin.as_deref(), &t.symbol, t.security_name.as_deref())?;
+        for d in fifo.line_draws(group.id, t.id) {
+            invs.push(DemInv {
+                ledger: inv_ledger.to_string(),
+                is_debit: false,
+                stock_item: t.stock_item.clone(),
+                qty: d.qty,
+                cost: d.cost,
+                batch: d.batch.clone(),
+                mfdon: d.mfdon.or_else(|| acquisition_date(&d.batch, None)).unwrap_or(group.trade_date),
+                godown: d.godown.clone(),
+            });
+        }
+    }
+    if invs.is_empty() {
+        return Err(Error::InvalidInput("no lots to give — the holding isn't known to the replay".into()));
+    }
+    let total = invs.iter().map(|i| i.cost).sum();
+    Ok(Gift { date: group.trade_date, narration: narration_of(group), inbound: false, ledger: ledger.to_string(), invs, total })
+}
+
+fn build_gift(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Gift> {
+    if is_gift_in_group(group) {
+        build_gift_in(group, fifo)
+    } else {
+        build_gift_out(group, fifo)
+    }
+}
+
+/// The gift ledger's line(s): the total on its side, or — a wholly zero-cost
+/// gift (bonus lots only) — a self-cancelling ±1-paise pair so Tally keeps
+/// the otherwise valueless voucher (the bonus voucher's trick).
+fn gift_ledger_entries(g: &Gift) -> Vec<Entry> {
+    let entry = |amount| Entry { ledger: g.ledger.clone(), amount, is_party: false, inventory: Vec::new() };
+    if g.total == 0 {
+        vec![entry(-1), entry(1)]
+    } else {
+        vec![entry(if g.inbound { g.total } else { -g.total })]
+    }
+}
+
+/// Serialize a gift's Journal voucher: given = gift ledger Dr, shares Cr;
+/// received = shares Dr, gift ledger Cr (the order of the user's vouchers).
+fn render_gift(group_id: i64, g: &Gift) -> String {
+    let remote_id = format!("TALLYBRIDGE-TRADE-{group_id}");
+    let mut xml = String::new();
+    xml.push_str("<TALLYMESSAGE xmlns:UDF=\"TallyUDF\">\n");
+    xml.push_str(&format!(
+        " <VOUCHER REMOTEID=\"{}\" VCHTYPE=\"Journal\" ACTION=\"Create\" OBJVIEW=\"Accounting Voucher View\">\n",
+        escape(&remote_id)
+    ));
+    xml.push_str(&format!("  <DATE>{}</DATE>\n", g.date.format("%Y%m%d")));
+    xml.push_str(&format!("  <NARRATION>{}</NARRATION>\n", escape(&g.narration)));
+    xml.push_str("  <VOUCHERTYPENAME>Journal</VOUCHERTYPENAME>\n");
+    xml.push_str("  <PERSISTEDVIEW>Accounting Voucher View</PERSISTEDVIEW>\n");
+    xml.push_str("  <ISINVOICE>No</ISINVOICE>\n");
+    xml.push_str("  <ASPAYSLIP>No</ASPAYSLIP>\n");
+    xml.push_str("  <ISDELETED>No</ISDELETED>\n");
+    let ledger = gift_ledger_entries(g);
+    if !g.inbound {
+        ledger.iter().for_each(|e| write_entry(&mut xml, e));
+    }
+    write_inventory_buckets(&mut xml, &g.invs);
+    if g.inbound {
+        ledger.iter().for_each(|e| write_entry(&mut xml, e));
+    }
+    xml.push_str(" </VOUCHER>\n</TALLYMESSAGE>\n");
+    xml
+}
+
+/// Preview lines mirroring `render_gift`.
+fn gift_lines(g: &Gift) -> Vec<VoucherLine> {
+    let ledger: Vec<VoucherLine> = gift_ledger_entries(g).iter().map(entry_to_line).collect();
+    let invs = g.invs.iter().map(dem_inv_line);
+    if g.inbound {
+        invs.chain(ledger).collect()
+    } else {
+        ledger.into_iter().chain(invs).collect()
+    }
+}
+
 // --- Capital-gains voucher --------------------------------------------------
 
 /// The narration for a group's capital-gains voucher.
@@ -1369,8 +1556,12 @@ fn cg_narration(group: &TradeGroupRow) -> String {
 /// charges, and the STCG/LTCG income ledgers credited for the gains — balancing
 /// by construction.
 fn build_capital_gains(group: &TradeGroupRow, fifo: &FifoPlan) -> Result<Option<Vec<Entry>>> {
-    // A buyback books its capital loss in its own (single) voucher.
-    if group.trades.iter().any(|t| t.action == "corporateAction") || is_buyback_group(group) {
+    // A buyback books its capital loss in its own (single) voucher; a gift
+    // isn't a transfer for capital gains.
+    if group.trades.iter().any(|t| t.action == "corporateAction")
+        || is_buyback_group(group)
+        || group.trades.iter().any(|t| crate::trades::is_gift_out_line(&t.action, t.corporate_action.as_deref()))
+    {
         return Ok(None);
     }
     if !group.trades.iter().any(|t| t.action == "sell") {
@@ -1628,6 +1819,8 @@ fn rate_str(rate: i64) -> String {
 }
 
 #[cfg(test)]
+// Paise literals are written rupees_paise (e.g. 12_000_00 = ₹12,000.00).
+#[allow(clippy::inconsistent_digit_grouping)]
 mod tests {
     use super::*;
     use crate::models::{StockBatchBalance, TradeCharge, TradeGroupRow, TradeLine};
@@ -2176,6 +2369,89 @@ mod tests {
 
         g.dividend_ledger_name = None;
         assert!(preview(&g, &fifo).block_reason.unwrap().contains("dividend income"));
+    }
+
+    #[test]
+    fn gift_given_draws_fifo_at_cost_against_the_gift_ledger() {
+        // The user's own voucher: 75 RIL gifted — 2 + 73 from two demerger-
+        // re-created lots, Gift (Shares) Given to Family Dr 69,899.74.
+        let mut l = line_isin(1, "Reliance Industries Ltd.", "INE002A01018", "sell", 75, 0);
+        l.corporate_action = Some("GIFT".into());
+        let mut g = group(vec![l], vec![]);
+        g.trade_date = NaiveDate::from_ymd_opt(2025, 10, 21).unwrap();
+        g.broker_ledger_name = None;
+        g.suspense_ledger_name = Some("Gift (Shares) Given to Family".into());
+        let tally = vec![
+            bal_val("Reliance Industries Ltd.", "20100122 Pur 20240428 Demerge to Jio", "2010-01-22", 2, 1_993_68),
+            bal_val("Reliance Industries Ltd.", "20100907 Pur 20240428 Demerge to Jio", "2010-09-07", 80, 74_417_60),
+        ];
+        let fifo = crate::trades::holdings::fifo_allocate(&tally, std::slice::from_ref(&g));
+        let xml = render_trade_message(&g, &fifo).unwrap();
+        assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
+        assert!(!xml.contains("PARTYLEDGERNAME"));
+        assert!(xml.contains("<LEDGERNAME>Gift (Shares) Given to Family</LEDGERNAME>"));
+        assert!(xml.contains("<AMOUNT>-69899.74</AMOUNT>"), "{xml}"); // 1993.68 + 73 × 930.22
+        assert!(xml.contains("<AMOUNT>69899.74</AMOUNT>"));
+        assert!(xml.contains("<RATE>996.84/Nos</RATE>"));
+        assert!(xml.contains("<BATCHNAME>20100907 Pur 20240428 Demerge to Jio</BATCHNAME>"));
+        assert!(xml.contains("<MFDON>20100122</MFDON>"));
+        // Not a transfer for capital gains: no CG voucher.
+        assert_eq!(render_messages(&g, &fifo).unwrap().len(), 1);
+        assert!(!preview(&g, &fifo).blocked);
+
+        // More than is held: blocked, never rendered short.
+        g.trades[0].quantity = 100;
+        let fifo = crate::trades::holdings::fifo_allocate(&tally, std::slice::from_ref(&g));
+        assert!(preview(&g, &fifo).block_reason.unwrap().contains("not enough"));
+        g.trades[0].quantity = 75;
+        g.suspense_ledger_name = None;
+        assert!(preview(&g, &fifo).block_reason.unwrap().contains("gift given"));
+    }
+
+    #[test]
+    fn gift_received_keeps_the_donors_lots_and_acquisition_dates() {
+        // The user's own voucher: 10 @ 1198.17 + 65 bonus (zero cost) received
+        // as a gift into "{donor batch} 20251021 Gift" batches.
+        let lot = |id: i64, batch: &str, qty: i64, cost: i64| TradeLine {
+            corporate_action: Some("GIFT".into()),
+            trade_ref: Some(batch.into()),
+            rate: if qty > 0 { cost * 100 / qty } else { 0 },
+            amount: cost,
+            ..line_isin(id, "Reliance Industries Ltd.", "INE002A01018", "corporateAction", qty, 0)
+        };
+        let mut g = group(vec![lot(1, "20240904 Pur", 10, 11_981_70), lot(2, "20241101 Bonus", 65, 0)], vec![]);
+        g.trade_date = NaiveDate::from_ymd_opt(2025, 10, 21).unwrap();
+        g.suspense_ledger_name = Some("Inc - Gifts Received".into());
+        let fifo = crate::trades::holdings::fifo_allocate(&[], std::slice::from_ref(&g));
+        let xml = render_trade_message(&g, &fifo).unwrap();
+        assert_eq!(ledger_amounts(&xml).iter().sum::<i64>(), 0);
+        assert!(xml.contains("<BATCHNAME>20240904 Pur 20251021 Gift</BATCHNAME>"), "{xml}");
+        assert!(xml.contains("<BATCHNAME>20241101 Bonus 20251021 Gift</BATCHNAME>"));
+        assert!(xml.contains("<RATE>1198.17/Nos</RATE>"));
+        assert!(xml.contains("<AMOUNT>-11981.70</AMOUNT>")); // Shares Dr
+        assert!(xml.contains("<LEDGERNAME>Inc - Gifts Received</LEDGERNAME>"));
+        assert!(xml.contains("<AMOUNT>11981.70</AMOUNT>")); // gift ledger Cr
+        assert!(xml.contains("<MFDON>20251021</MFDON>"));
+        assert_eq!(xml.matches("<RATE>").count(), 1, "the bonus lot carries no rate");
+        assert!(!preview(&g, &fifo).blocked);
+
+        // The lots keep the donor's acquisition date: a sale two months later
+        // of the 2024-09 lot is long-term, and it draws the oldest lot first.
+        let mut sale = group(vec![line_isin(9, "Reliance Industries Ltd.", "INE002A01018", "sell", 10, 13_000_000)], vec![]);
+        sale.id = 2;
+        sale.trade_date = NaiveDate::from_ymd_opt(2025, 12, 1).unwrap();
+        let fifo = crate::trades::holdings::fifo_allocate(&[], &[g.clone(), sale.clone()]);
+        let d = fifo.line_draws(2, 9);
+        assert_eq!(d.len(), 1);
+        assert_eq!((d[0].batch.as_str(), d[0].cost), ("20240904 Pur 20251021 Gift", 11_981_70));
+        assert_eq!(acquisition_date(&d[0].batch, d[0].mfdon), NaiveDate::from_ymd_opt(2024, 9, 4));
+
+        // A wholly zero-cost gift keeps the voucher alive with a ±1 paise pair.
+        let mut bonus_only = group(vec![lot(1, "20241101 Bonus", 65, 0)], vec![]);
+        bonus_only.suspense_ledger_name = Some("Inc - Gifts Received".into());
+        let fifo = crate::trades::holdings::fifo_allocate(&[], std::slice::from_ref(&bonus_only));
+        let xml = render_trade_message(&bonus_only, &fifo).unwrap();
+        assert!(xml.contains("<AMOUNT>-0.01</AMOUNT>") && xml.contains("<AMOUNT>0.01</AMOUNT>"));
     }
 
     #[test]

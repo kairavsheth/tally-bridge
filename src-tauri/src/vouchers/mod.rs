@@ -81,6 +81,7 @@ mod tests {
     fn base_entry() -> LedgerEntryRow {
         LedgerEntryRow {
             card_holder: None,
+            counterparty: None,
             id: 7,
             statement_id: 1,
             entry_date: chrono::NaiveDate::from_ymd_opt(2025, 5, 2).unwrap(),

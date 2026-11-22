@@ -1,0 +1,50 @@
+{
+  "changes": [
+    {
+      "uuid": "3f2b6c1e-8a4d-4c57-9b1e-2d7a5e0c9f11",
+      "seq": 1044,
+      "matchStatus": "matched",
+      "matchReason": null,
+      "entryRef": {
+        "entryId": 5821,
+        "date": "2026-11-11",
+        "amountPaise": 54900,
+        "direction": "dr",
+        "accountTail": "4321",
+        "ledgerName": "HDFC Regalia CC 4321"
+      },
+      "locked": false,
+      "appliedRev": 2,
+      "ledgerGuid": "7c1e5a90-3b24-4d68-91f7-a0e2c4b86d13-0000003b",
+      "duplicateOf": null,
+      "receivedRev": 2
+    },
+    {
+      "uuid": "b7d94a02-51c3-4e8f-a6d2-90c1f3e5a7b4",
+      "seq": 1046,
+      "matchStatus": "pending",
+      "matchReason": "awaitingStatement",
+      "entryRef": null,
+      "locked": false,
+      "appliedRev": null,
+      "ledgerGuid": "7c1e5a90-3b24-4d68-91f7-a0e2c4b86d13-0000004a",
+      "duplicateOf": null,
+      "receivedRev": 1
+    },
+    {
+      "uuid": "0e5c8d73-2a9b-4f16-8c4e-6b1d7f2a9c35",
+      "seq": 1047,
+      "matchStatus": "ignored",
+      "matchReason": "noBankSide",
+      "entryRef": null,
+      "locked": false,
+      "appliedRev": null,
+      "ledgerGuid": null,
+      "duplicateOf": null,
+      "receivedRev": 1
+    }
+  ],
+  "nextSince": 1047,
+  "hasMore": false,
+  "serverTime": 1794470415789
+}
