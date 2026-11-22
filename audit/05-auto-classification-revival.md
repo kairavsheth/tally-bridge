@@ -1,5 +1,41 @@
 # 05 — Reviving Auto-Classification (Human-in-the-Loop)
 
+## Status at v1.0.0 (2026-11-22)
+
+Re-checked against `main` @ `9ef6cb9` (tag v1.0.0). Open items map to [DECISIONS.md](DECISIONS.md) (`D-…`) or [TASKS.md](TASKS.md) (`T-…`). The original 2026-09-30 text below is kept for history; its line numbers are stale.
+
+The parked rules engine was **removed**. Classification is now the `learn/`
+kNN assignment learner (shared with trades) behind **Classify Bank**
+(`daybook/`, `commands/bank_classify.rs`; design `docs/daybook-classifier.md`,
+which deliberately has no rule tables). It never applies silently: confident
+values are filled as `auto` but stay *to review*, and push requires every
+entry reviewed.
+
+| Point | v1.0.0 | Next |
+| --- | --- | --- |
+| Flaw 1 company scope | **Superseded** — examples are per company; GUIDs embed the company | — |
+| Flaw 2 narration-only signals | **Done** — counterparty, VPA, IFSC, channel, direction, account, amount band, recurrence, expense + phone inputs (no day-of-month) | — |
+| Flaw 3 resolve by GUID | **Done** | — |
+| Flaw 4 regex case | **Obsolete** | — |
+| Flaw 5 apply to existing | **Done** (`classify_bank_entries` rerun; seed import) | — |
+| Flaw 6 `classified_by` | **Partial** (per-slot state / reason in `learn_assignments`; no badge or filter) | D-DECIDEDBY |
+| Step 1 features / counterparty | **Done** (`daybook/narration.rs`); not persisted, few tests | D-COUNTERPARTY-FILTER, T-18 |
+| Step 2 explicit rules | **Superseded** by design | D-PINRULE |
+| Step 2 history / category | **Done** (kNN with abstain thresholds; category facet) | — |
+| Step 2 structural heuristics | **Partial** (channel tags, cash contra, transfers) | D-STARTER |
+| Step 3 tiers | Suggest tier **done**; no true auto tier | D-TRUST |
+| Step 3 feedback | **Done** (signed rewards, exact un-review) | — |
+| Step 4 review queue | **Mostly done** ("Needs you", Home counts, similar decisions); no anomaly badges | D-ANOMALY |
+| Step 5 rails: amount limit | Moot while nothing auto-accepts | D-ANOMALY / D-TRUST |
+| Step 5 rails: first occurrence, transfers | **Covered** (abstains; type only proposed) | — |
+| Step 5 rails: locked period | Open | D-LOCK |
+| Step 5 push gate | **Done, stricter** (all must be reviewed) | — |
+| Step 5 undo | **Partial** (per-slot un-review; no bulk) | T-17 |
+| Step 5 explainability | **Done** (reasons + similar decisions) | — |
+| Implementation 1–7 | Done or superseded (Rules screen gone) | — |
+
+---
+
 Classification is where most of the clicks go (`02` §3: ~4 interactions per
 entry). This is a design for bringing the parked engine back in a way that
 removes clicks **without** removing accountability.

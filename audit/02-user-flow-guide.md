@@ -1,5 +1,35 @@
 # 02 — User Flow Guide (Operator's View)
 
+## Status at v1.0.0 (2026-11-22)
+
+Re-checked against `main` @ `9ef6cb9` (tag v1.0.0). Open items map to [DECISIONS.md](DECISIONS.md) (`D-…`) or [TASKS.md](TASKS.md) (`T-…`). The original 2026-09-30 text below is kept for history; its line numbers are stale.
+
+| Flow | Friction / risk in 2026-09-30 | v1.0.0 |
+| --- | --- | --- |
+| 0 First run | No idle auto-lock | Open → D-IDLE |
+| 0 | Docling installed separately, no in-app check | Open → T-15 |
+| 0 | ERP 9-only launch path, even for remote hosts | **Fixed** (TallyPrime first, local only) |
+| 1 Import | Wrong ledger; can't re-import | **Fixed**: auto-route by account number + Void statement (Statements screen) |
+| 1 | False severe mismatches (pushed / out of order) | **Fixed** |
+| 1 | Reversal/charge sharing a UTR marked duplicate | **Fixed** (amount in key) |
+| 1 | Company + ledger picked every import | **Fixed** (auto-route, multi-file drop) |
+| 2 Expense report | Exact date, refunds, overwrites pushed | **Superseded**: screen removed; phone sync uses ±3-day, direction-aware matching and never edits pushed entries |
+| 3 Classify | ~4 interactions × N entries | **Largely fixed**: learner suggestions, Enter / Shift+Enter accept, bulk actions, "Needs you" tab |
+| 3 | Blank narration pushed | **Fixed** |
+| 3 / 4 | Potential transfer blocks every company | **Fixed** (per-company gate) |
+| 4 Push | Coverage gaps from transaction dates | **Fixed** (declared period) |
+| 4 | Incomplete mirror silently skipped | **Fixed** |
+| 4 | No app-vs-Tally compare after push | Open → D-READBACK |
+| 5 Trades | Suggestions not remembered | **Fixed** (learner + default ledgers) |
+| 5 | Import order breaks FIFO | **Fixed** (replay + re-book) |
+| 5 | Intraday / grandfathering / 23-Jul-2024 | Holding-period change **fixed**; rest → D-INTRADAY, D-GRANDFATHER, D-REGIME |
+| 5 | Stock Summary checked by eye | **Fixed** (holdings-report gate) |
+| 6 Year-end | BRS, AIS, CG schedule, period lock | Open → D-BRS, D-AIS, D-CG-REPORT, D-LOCK, D-YEAREND |
+
+Flows today also include **Home** (attention inbox), **Passbook entry**, **Statements**, **Phone transactions** and **Mobile devices**, which this guide doesn't yet walk through (T-19 covers an operator quick-start).
+
+---
+
 A practical walk-through of how an accountant uses the app today. Each step
 lists what they do, where friction or error risk sits, and a rough interaction
 count so we can measure progress toward "minimum clicks".

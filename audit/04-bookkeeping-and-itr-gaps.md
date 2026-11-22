@@ -1,5 +1,36 @@
 # 04 — Book-keeping & ITR Correctness Gaps
 
+## Status at v1.0.0 (2026-11-22)
+
+Re-checked against `main` @ `9ef6cb9` (tag v1.0.0). Open items map to [DECISIONS.md](DECISIONS.md) (`D-…`) or [TASKS.md](TASKS.md) (`T-…`). The original 2026-09-30 text below is kept for history; its line numbers are stale.
+
+| Gap | v1.0.0 | Next |
+| --- | --- | --- |
+| §1 Grandfathering 112A | Open | D-GRANDFATHER |
+| §1 23-Jul-2024 regime | **Partial**: holding-period rules honour it (`trades/holding_period.rs:68-96`); one STCG + one LTCG ledger | D-REGIME |
+| §1 Holding-period test | **Fixed**: calendar months + per-class table, overridable per stock item | — |
+| §1 Intraday | Open | D-INTRADAY |
+| §1 F&O | Open (skipped by design) | D-FNO |
+| §1 Buybacks | **Fixed** for post-1-Oct-2024 treatment (`build_buyback`); earlier dates not distinguished | D-BUYBACK-OLD |
+| §1 Mergers | **Fixed** (`build_merger`, cost + dates carried) | — |
+| §1 Dividends | Open (no income recognition) | D-INCOME |
+| §1 Loss set-off / CG summary | Open | D-CG-REPORT |
+| §1 CA cost-basis tests | **Partial** (quantities tested, not post-CA CG class) | T-9 |
+| §2 Costing method pre-flight | Open; app creates items as Avg. Cost | D-COSTING |
+| §2 Batch-wise pre-flight | **Partial** (app-created items are batch-wise; others unchecked) | T-10 |
+| §3 BANKALLOCATIONS | Open | D-BRS |
+| §3 Blank narration | **Fixed** | — |
+| §3 Split vouchers | Open | D-SPLIT |
+| §3 Bill-wise | Open | D-BILLWISE |
+| §3 Cost centres | Open | D-COSTCENTRE |
+| §4 Income recognition | Open (learner can learn it; no ITR tagging) | D-INCOME, D-STARTER |
+| §4 AIS / 26AS | Open | D-AIS |
+| §5 GST / TDS | Open, scope never decided | D-GST |
+| §6 Locked-through date | Open | D-LOCK |
+| §6 Books-beginning date check | Open | T-11 |
+
+---
+
 The end goal is accurate books **and** a correct ITR. This file lists where
 the current vouchers diverge from what an Indian return (ITR-2/ITR-3,
 Schedules CG, 112A, OS, BP) needs, and where Tally-side hygiene is missing.

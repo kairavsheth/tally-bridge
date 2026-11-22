@@ -1,5 +1,21 @@
 # 06 — Enhancement Roadmap (toward minimum-click, human-in-the-loop books)
 
+## Status at v1.0.0 (2026-11-22)
+
+Re-checked against `main` @ `9ef6cb9` (tag v1.0.0). Open items map to [DECISIONS.md](DECISIONS.md) (`D-…`) or [TASKS.md](TASKS.md) (`T-…`). The original 2026-09-30 text below is kept for history; its line numbers are stale.
+
+| Phase | Done | Partial / open |
+| --- | --- | --- |
+| 0 Hotfixes | **All 8 done** (0.1–0.8) | — |
+| 1 Trust & recovery | Void statement, group-tree roles, per-company push, encrypted backup/restore | Read-back → D-READBACK; period lock → D-LOCK; scheduled backup → D-BACKUP; pre-flight → D-PREFLIGHT, T-10, T-11 |
+| 2 Minimum-click classification | Counterparty features, history learning, suggest tier, review queue, explainability (learner replaces rules) | `classified_by` → D-DECIDEDBY; auto tier → D-TRUST; bulk undo → T-17; rules → D-PINRULE |
+| 3 Fewer steps per import | Auto-route + multi-file drop, period from header, as-of opening, ±3-day expense window | Folder watch → D-INBOX; Ctrl+Enter → T-16 |
+| 4 Trade polish | Default ledgers + learner memory, stock-item memory, create stock item, out-of-order re-book, holdings-report diff, merger + buyback; 23-Jul-2024 holding period | Godown create → D-GODOWN; intraday → D-INTRADAY; grandfathering / ledger split → D-GRANDFATHER, D-REGIME |
+| 5 ITR pack | — | D-CG-REPORT, D-INCOME, D-AIS, D-YEAREND |
+| 6 Nice to have | — | D-SPLIT, D-BRS, D-COSTCENTRE, D-UNDO, D-LLM |
+
+---
+
 Prioritised in phases. Each item notes the **click saving** or **accuracy
 gain** and which finding it resolves.
 

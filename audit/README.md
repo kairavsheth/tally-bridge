@@ -1,4 +1,45 @@
-# Tally Bridge — Project Audit (2026-09-30)
+# Tally Bridge — Project Audit (2026-09-30, re-audited at v1.0.0 on 2026-11-22)
+
+## Re-audit at v1.0.0 (2026-11-22)
+
+Every point in these reports was re-checked against `main` @ `9ef6cb9` (tag
+**v1.0.0**, the first release) by reading the code. Each report now opens with
+a *Status at v1.0.0* section (03 has a status line per finding). Open items are
+split into two checklists:
+
+- **[DECISIONS.md](DECISIONS.md)** — choices Kishan needs to make (scope,
+  policy, tax treatment), each with options and a recommendation. Pending
+  decisions are *not* in the task list.
+- **[TASKS.md](TASKS.md)** — engineering work that needs no decision. When a
+  decision is made, its tasks are added there.
+
+**Headline.** All ten "fix first" issues below except #4 (read-back from
+Tally) are fixed and re-verified, as are the whole Phase 0 roadmap and most of
+Phase 1 and 3. The parked rules engine was removed and replaced by the `learn/`
+assignment learner on Classify Bank / Trade review, which never applies a value
+without review. What remains is mostly scope: Tally read-back, BRS bank
+allocations, period lock, idle lock, and the ITR-side tax features (112A
+grandfathering, intraday, AIS). On the engineering side the biggest gaps are
+**no CI checks** (the release workflow runs no tests), **no frontend tests**,
+and unverified Tally master requests.
+
+| Top-10 issue (2026-09-30) | v1.0.0 |
+| --- | --- |
+| 1 Opening double-counts pushed entries | Fixed |
+| 2 Blank narration | Fixed (bank allocations → D-BRS) |
+| 3 Backend doesn't lock pushed entries | Fixed (amend flow → D-AMEND) |
+| 4 No read-back from Tally | **Open** → D-READBACK |
+| 5 FIFO vs back-dated sells | Fixed (full replay + re-book) |
+| 6 No intraday / 112A / 23-Jul-2024 | Holding-period rule fixed; rest → D-INTRADAY, D-GRANDFATHER, D-REGIME |
+| 7 Reference dedupe ignores amount | Fixed |
+| 8 Wrong-account import can't be undone | Fixed (Void statement) |
+| 9 Group detection immediate parent only | Fixed (group roles with ancestry) |
+| 10 Optimistic push success | Fixed |
+
+The 2026-09-30 text below is kept as written.
+
+---
+
 
 Audit of branch `claude/trade-import-contract-notes-85bej5` @ `200aa3b`.
 Scope: where the project stands, gaps in the user flow, correctness risks for
@@ -25,6 +66,8 @@ Method: I read the code (Rust backend + Preact frontend) against the claims in
 | [05-auto-classification-revival.md](05-auto-classification-revival.md) | Design for bringing the parked rules/history engine back so it is safe and accurate |
 | [06-enhancement-roadmap.md](06-enhancement-roadmap.md) | Prioritised enhancements toward minimum-click entry |
 | [07-engineering-notes.md](07-engineering-notes.md) | Code health, testing, CI, security and operational notes |
+| [DECISIONS.md](DECISIONS.md) | v1.0.0 re-audit: decisions pending for Kishan |
+| [TASKS.md](TASKS.md) | v1.0.0 re-audit: engineering tasks (decided / no decision needed) |
 
 ## Executive summary
 

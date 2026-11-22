@@ -1,5 +1,48 @@
 # 01 — Current State
 
+## Status at v1.0.0 (2026-11-22)
+
+Re-checked against `main` @ `9ef6cb9` (tag v1.0.0). Open items map to [DECISIONS.md](DECISIONS.md) (`D-…`) or [TASKS.md](TASKS.md) (`T-…`). The original 2026-09-30 text below is kept for history; its line numbers are stale.
+
+### Module maturity now
+
+| Area | Was | Now | Notes |
+| --- | --- | --- | --- |
+| Statement parsing (`csv_import/`) | ● | ● | + `period` (declared statement period), workbook input. |
+| Import reconciliation (`ingest/`) | ◐ | ● | Pushed entries excluded, as-of-date opening, amount-aware dedupe; + `account` (auto-route), `passbook`. Confirm still trusts frontend rows → D-CONFIRM-TRUST. |
+| Contra / fund-transfer / cash-contra | ● | ● | Pushed entries never auto-merge candidates. |
+| Classify Bank (was Day Book) | ◐ | ◐ | Learner suggestions, review states, bulk accept; push needs every entry reviewed. Open: D-DECIDEDBY, D-ANOMALY, T-17. |
+| Expense import | ◐ | — | Screen removed 2026-11-18; matching (±3 days, direction-aware) reused by phone sync. Dead commands → T-19b. |
+| Rules / history | ○ | **Superseded** | `rules/` and `classify/` removed; `learn/` (kNN learner) + `daybook/`. |
+| Bank voucher push | ◐ | ◐ | Narration fallback, strict response parsing, live names, per-company gate. Still two-line only and no bank allocations → D-BRS, D-SPLIT, D-BILLWISE. |
+| Trade import (`trades/`) | ● | ● | Contract notes only; Claude Code fallback. |
+| Corporate actions | ◐ | ● | Own module (NSE feed + BharatStock); bonus / split / demerger / merger / rights / buyback / IPO / gifts render. Missing post-CA CG tests → T-9. |
+| Trade push + CG | ◐ | ◐ | Full replay + re-booking, calendar-month holding period. Tax gaps → D-GRANDFATHER, D-REGIME, D-INTRADAY, D-CG-REPORT. |
+| Tally client | ◐ | ◐ | TallyPrime/ERP 9 launch, local-only, no timeout re-send. Stock-item/godown/group requests still unverified → T-4. |
+| Auth / encryption | ● | ● | + backup / restore / delete-all. No idle lock → D-IDLE. |
+| Frontend infra | ◐ | ◐ | Still zero frontend tests → T-2. |
+| Mobile sync (`sync/`, `mobile/`) — new | | ◐ | Not security-reviewed yet → T-23. |
+| Group roles, intercompany, backup, passbook — new | | ◐/● | Intercompany UDFs unverified live → T-4. |
+
+### Tests & CI now
+
+- **Rust:** ~529 `#[test]`s (was 272); some command-layer tests now exist (`bank_classify`, `trade_vouchers`, `import`), but no push-loop tests with a fake Tally → T-3.
+- **Frontend:** still none → T-2.
+- **CI:** `.github/workflows/release.yml` builds installers on `main` and publishes releases; it runs no tests, clippy or tsc and has no PR trigger → T-1.
+
+### Documentation drift now
+
+| Claim | Now |
+| --- | --- |
+| `net_pending` counts pushed entries | **Fixed** (`db/store.rs:196-215`). |
+| "Backend re-verifies, doesn't trust the frontend" | **Still overstated** (`commands/import.rs:458-497`) → D-CONFIRM-TRUST. |
+| Day Book uses native dialogs | **Obsolete** (none remain; text gone from CLAUDE.md). |
+| Pushed rows read-only only in the UI | **Fixed** (`ensure_not_pushed`). |
+| Stock-item/godown requests unverified | **Still open** → T-4. |
+| *New:* CLAUDE.md says mergers refuse to render; *Current status* still describes the Import Expense screen | Stale → T-19. |
+
+---
+
 ## Pipeline at a glance
 
 ```

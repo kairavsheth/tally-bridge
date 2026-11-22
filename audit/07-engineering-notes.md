@@ -1,5 +1,36 @@
 # 07 — Engineering Notes
 
+## Status at v1.0.0 (2026-11-22)
+
+Re-checked against `main` @ `9ef6cb9` (tag v1.0.0). Open items map to [DECISIONS.md](DECISIONS.md) (`D-…`) or [TASKS.md](TASKS.md) (`T-…`). The original 2026-09-30 text below is kept for history; its line numbers are stale.
+
+| Note | v1.0.0 | Next |
+| --- | --- | --- |
+| Layering respected | Holds | — |
+| `store.rs` god-module | **Worse** (4,665 lines; some tables split out to other `db/` files) | T-7 |
+| trade.rs / holdings.rs lockstep | **Mostly superseded** (renderer driven by the replay's `FifoPlan`) | T-8 |
+| `.replace('P', …)` SQL | Open (3 sites) | T-5 |
+| Mutex poison | Open (105 `lock().unwrap()`) | T-6 |
+| Command-layer / fake Tally tests | Open | T-3 |
+| Push→import integration test | Open | T-3 |
+| Frontend tests | Open (none) | T-2 |
+| Real-world fixtures | Open | D-FIXTURES |
+| Tally contract fixtures | Open | T-3 |
+| CI | **Partial**: release workflow only, no checks | T-1 |
+| Backup / export | **Fixed** (`backup.rs`); scheduling open | D-BACKUP |
+| Idle auto-lock | Open | D-IDLE |
+| Dev auth fallback in release | Open | D-DEVAUTH |
+| PDF converter command display / logging | Open | T-15 (display), D-LOG (logging) |
+| Plain HTTP to remote Tally | Open | D-REMOTE |
+| TallyPrime vs ERP 9 | **Fixed** (auto-detected, local only) | — |
+| App log file | Open | D-LOG |
+| Force-refresh ledgers on push | **Fixed** for bank push; trade/CA to confirm | T-20 |
+| CLAUDE.md split | **Worse** (2,070 lines) | D-CLAUDEMD |
+| README quick-start | Open; README still describes rules | T-19 |
+| *New:* mobile sync daemon review | Not yet reviewed | T-23 |
+
+---
+
 ## Code health
 
 - **Layering is respected.** Parsers and matchers are pure, and DB/Tally
