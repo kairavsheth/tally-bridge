@@ -262,6 +262,8 @@ pub fn parse(content: &str) -> Result<ParsedStatement> {
         ));
     }
 
+    transactions.sort_by_key(|txn| txn.txn_date);
+
     let balances = balances::extract(&lines, delim_for_balances.as_deref());
 
     Ok(ParsedStatement {

@@ -37,6 +37,14 @@ cargo test -- --ignored  # the live/external tests (Tally, network, Claude CLI, 
 cargo clippy           # lint (inside src-tauri/)
 ```
 
+**Releases**: `main` is the only long-lived branch. Every push to `main` runs
+`.github/workflows/release.yml` (windows-latest): it builds the MSI + NSIS
+installers and, when no `v<version>` release exists yet (version read from
+`src-tauri/tauri.conf.json`), publishes that GitHub release. To ship, bump the
+version in `tauri.conf.json`, `Cargo.toml` and `package.json` (keep them equal)
+and merge to `main`; without a bump it only builds. v1.0.0 (2026-11-22) is the
+first real release — migrations are forward-only from here.
+
 Tests sit in each module's `#[cfg(test)] mod tests`. Shared fixtures
 (`trade_group`, `trade_line`) live in `src/test_support.rs` (test-only);
 override fields with struct-update syntax rather than spelling every field
