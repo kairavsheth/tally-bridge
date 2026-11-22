@@ -1846,6 +1846,49 @@ pub struct SetupResult {
     pub recovery_code: String,
 }
 
+/// `export_backup`: where the backup went and how big it is.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupResult {
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreBackupArgs {
+    /// The `.tbbackup` file.
+    pub path: String,
+    /// The recovery code of the install the backup came from.
+    pub recovery_code: String,
+    /// Required when this install already has data: it is moved aside.
+    #[serde(default)]
+    pub replace_existing: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreResult {
+    /// Unlocked, on the restored data.
+    pub status: AuthStatus,
+    /// When the backup was made (RFC 3339).
+    pub backup_created_at: String,
+    /// Folder holding this install's previous (encrypted) data, if any.
+    pub previous_data: Option<String>,
+    /// This computer's device key was re-created, so it unlocks without the
+    /// recovery code from now on.
+    pub device_key_rebound: bool,
+    /// Phones must be paired again (no sync identity on this computer).
+    pub phones_need_pairing: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteAllDataArgs {
+    /// Must be exactly `DELETE ALL DATA`.
+    pub confirmation: String,
+}
+
 // --- Intercompany account linking -------------------------------------
 
 /// A two-way mapping between one company's Family Loans / Add-on Cards

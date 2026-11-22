@@ -4,12 +4,13 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::error::{Error, Result};
 use crate::models::{
-    AuthStatus, EnrollBackupArgs, EnrolledKeyInfo, SetupArgs, SetupResult, UnlockArgs,
+    AuthStatus, BackupResult, DeleteAllDataArgs, EnrollBackupArgs, EnrolledKeyInfo,
+    RestoreBackupArgs, RestoreResult, SetupArgs, SetupResult, UnlockArgs,
 };
 use crate::state::AppState;
-use crate::{auth, db};
+use crate::{auth, backup, db};
 
-const DB_FILE: &str = "tally-bridge.db";
+const DB_FILE: &str = backup::DB_FILE;
 const DEFAULT_PRIMARY_LABEL: &str = "Primary passkey";
 const DEFAULT_BACKUP_LABEL: &str = "Backup USB key";
 
@@ -140,6 +141,7 @@ pub async fn unlock_database(
         return Err(Error::Auth("not set up yet — create the vault first".into()));
     }
     let args = args.unwrap_or_default();
+    let via_recovery = args.recovery_code.is_some();
     let opts = auth::UnlockOptions { pin: args.pin, recovery_code: args.recovery_code };
 
     let parent = parent_window(&app);
@@ -147,6 +149,13 @@ pub async fn unlock_database(
         let dir = dir.clone();
         run_blocking(move || auth::unlock(&dir, &opts, parent)).await?
     };
+    if via_recovery {
+        // The device key may be dead (new Windows profile / PC): replace it
+        // so the next unlock doesn't need the recovery code again.
+        if let Err(e) = auth::rebind_local_device(&dir, &master) {
+            eprintln!("auth: could not re-create this device's key: {e}");
+        }
+    }
 
     let conn = db::open_encrypted(&dir.join(DB_FILE), &master)?;
     // Rewrites the sync allowlist and replays anything spooled while locked.
@@ -208,4 +217,117 @@ pub async fn remove_enrolled_key(
     let dir = data_dir(&app)?;
     auth::remove_key(&dir, &id)?;
     status_for(&dir, true)
+}
+
+// --- Data: backup / restore / delete all ------------------------------------
+
+/// Write a backup (encrypted database + key vault) to `path`. Unlocked only.
+#[tauri::command]
+pub async fn export_backup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<BackupResult> {
+    let dir = data_dir(&app)?;
+    let out = PathBuf::from(path.trim());
+    if out.as_os_str().is_empty() {
+        return Err(Error::InvalidInput("choose where to save the backup".into()));
+    }
+    let size = {
+        let g = state.db.lock().unwrap();
+        let conn = g.as_ref().ok_or_else(|| Error::Auth("unlock the database first".into()))?;
+        backup::write_backup(&dir, conn, &out)?
+    };
+    Ok(BackupResult { path: out.to_string_lossy().into_owned(), size_bytes: size })
+}
+
+/// Recover data from a backup using the recovery code it was made with.
+/// Works locked, unlocked or before setup (a new computer). The code and the
+/// backup are verified before anything on disk changes; this install's
+/// current data (if any) is moved aside, never deleted.
+#[tauri::command]
+pub async fn restore_backup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    args: RestoreBackupArgs,
+) -> Result<RestoreResult> {
+    let dir = data_dir(&app)?;
+    if args.recovery_code.trim().is_empty() {
+        return Err(Error::InvalidInput("enter the recovery code of the backup".into()));
+    }
+    if auth::is_initialized(&dir) && !args.replace_existing {
+        return Err(Error::InvalidInput(
+            "this computer already has Tally Bridge data — confirm that the backup should replace it".into(),
+        ));
+    }
+    let path = PathBuf::from(args.path.trim());
+    let (bk, master) = {
+        let dir = dir.clone();
+        let code = args.recovery_code.clone();
+        run_blocking(move || {
+            let bk = backup::read_backup(&path)?;
+            let master = backup::stage_restore(&dir, &bk, &code)?;
+            Ok((bk, master))
+        })
+        .await?
+    };
+
+    // Verified: close everything that holds the current files, then swap.
+    state.sync.stop();
+    *state.db.lock().unwrap() = None;
+    *state.master.lock().unwrap() = None;
+    let aside = backup::commit_restore(&dir, &bk)?;
+    let rebound = auth::rebind_local_device(&dir, &master).unwrap_or_else(|e| {
+        eprintln!("auth: could not re-create this device's key: {e}");
+        false
+    });
+
+    let conn = db::open_encrypted(&dir.join(DB_FILE), &master)?;
+    crate::sync::install_connection(&state.db, &state.sync, &dir, conn);
+    *state.master.lock().unwrap() = Some(master);
+    super::tally::apply_tally_endpoint(state.inner())?;
+
+    // Same computer: keep the phones' pinned identity, re-keyed to the
+    // restored database's spool key, and restart the listener.
+    let has_identity = crate::sync::identity::exists(&dir);
+    if has_identity {
+        if let Err(e) = crate::sync::ensure_identity(&state.sync, &dir, &state.db) {
+            eprintln!("sync: could not restart after restore: {e}");
+        }
+    }
+    let phones_need_pairing = !has_identity && {
+        let g = state.db.lock().unwrap();
+        g.as_ref()
+            .and_then(|c| c.query_row("SELECT COUNT(*) FROM devices", [], |r| r.get::<_, i64>(0)).ok())
+            .unwrap_or(0)
+            > 0
+    };
+
+    Ok(RestoreResult {
+        status: status_for(&dir, true)?,
+        backup_created_at: bk.created_at,
+        previous_data: aside.map(|p| p.to_string_lossy().into_owned()),
+        device_key_rebound: rebound,
+        phones_need_pairing,
+    })
+}
+
+/// Permanently delete every Tally Bridge data file on this computer (the
+/// encrypted database, the key vault, the mobile-sync identity and spool).
+/// The app returns to first-run setup. Needs the typed confirmation phrase.
+#[tauri::command]
+pub async fn delete_all_data(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    args: DeleteAllDataArgs,
+) -> Result<AuthStatus> {
+    backup::check_delete_phrase(&args.confirmation)?;
+    let dir = data_dir(&app)?;
+    state.sync.stop();
+    *state.db.lock().unwrap() = None;
+    *state.master.lock().unwrap() = None;
+    state.pending_trade_files.lock().unwrap().clear();
+    let removed = backup::delete_all(&dir)?;
+    eprintln!("data: deleted all data ({removed} files/folders)");
+    status_for(&dir, false)
 }

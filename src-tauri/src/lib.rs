@@ -19,6 +19,7 @@
 //!   error        single error type for all commands
 
 mod auth;
+mod backup;
 mod commands;
 mod corporate_actions;
 mod csv_import;
@@ -64,6 +65,9 @@ pub fn run() {
             commands::auth::lock_database,
             commands::auth::enroll_backup_key,
             commands::auth::remove_enrolled_key,
+            commands::auth::export_backup,
+            commands::auth::restore_backup,
+            commands::auth::delete_all_data,
             commands::import::import_statement,
             commands::import::suggest_statement_account,
             commands::import::reevaluate_balance,

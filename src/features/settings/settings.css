@@ -12,3 +12,8 @@
 .settings-pane-head { margin-bottom: 14px; border-bottom: 1px solid var(--line); padding-bottom: 8px; }
 .settings-pane-head h2 { margin: 0 0 2px; }
 .settings-pane-desc { margin: 0; color: #5b6472; font-size: 13px; }
+
+/* Settings › Data (also used on the lock screen's "Recover from a backup") */
+.restore-form { display: flex; flex-direction: column; gap: 8px; align-items: stretch; }
+.restore-form .btn-row { align-items: center; flex-wrap: wrap; }
+.restore-path { overflow-wrap: anywhere; color: var(--muted, #666); }
