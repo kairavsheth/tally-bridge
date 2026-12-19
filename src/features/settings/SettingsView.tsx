@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { CaSettingsSection } from "../corporateActions/CaSettingsSection";
 import { GroupRolesSection } from "./GroupRolesSection";
 import { TallyConnectionSection } from "./TallyConnectionSection";
+import { UpdatesSection } from "./UpdatesSection";
 import { BackupRecoverSection, DeleteAllDataSection } from "./DataSection";
 import { TradeDefaultsSection } from "../trades/TradeDefaultsSection";
 import { Combobox, type ComboOption } from "../../components/Combobox";
@@ -1036,7 +1037,8 @@ export type SettingsSectionId =
   | "tradeImport"
   | "caApi"
   | "backup"
-  | "deleteData";
+  | "deleteData"
+  | "updates";
 
 export const SETTINGS_SECTIONS: {
   group: string;
@@ -1048,6 +1050,7 @@ export const SETTINGS_SECTIONS: {
       { id: "tally", title: "Tally connection", desc: "Where Tally's XML API listens. Applied as soon as you save." },
       { id: "companies", title: "Companies", desc: "Which Tally companies are part of Tally Bridge." },
       { id: "security", title: "Security & keys", desc: "Security keys that unlock the encrypted database, and backup enrolment." },
+      { id: "updates", title: "Updates", desc: "Check for a newer version of Tally Bridge and install it." },
     ],
   },
   {
@@ -1095,6 +1098,7 @@ function renderSection(
     case "tally": return <TallyConnectionSection heading={false} />;
     case "companies": return <CompaniesSection />;
     case "security": return <SecuritySection />;
+    case "updates": return <UpdatesSection />;
     case "groups": return <GroupRolesSection />;
     case "intercompany": return <IntercompanyLinksSection />;
     case "devices": return <DevicesView embedded onOpenPhoneTxns={onOpenPhoneTxns} />;

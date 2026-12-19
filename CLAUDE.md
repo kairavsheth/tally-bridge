@@ -7,7 +7,9 @@ vouchers, and push them to Tally through its local XML API (default
 connection**, persisted as `tally.host`/`tally.port` and applied to the live
 `TallyClient` on save and on unlock — see `TallyClient::build_endpoint` /
 `commands::tally::apply_tally_endpoint`). Offline except for the **mobile-sync LAN listener** (paired phones on the
-local network only — see *Mobile sync*) and explicit, user-triggered calls: **Fetch corporate actions** (Import Trades) reads NSE's
+local network only — see *Mobile sync*), the **update check** (the public
+release feed, shortly after launch and every 6 h unless turned off in Settings ›
+Updates — see `docs/updates.md`) and explicit, user-triggered calls: **Fetch corporate actions** (Import Trades) reads NSE's
 public corporate-actions feed + security lists, BSE's bhavcopy, and the
 BharatStock API for BSE-only stocks; **Create stock item** reads the same
 exchange lists (see *Corporate actions module*). Bank-side classification
@@ -42,7 +44,10 @@ cargo clippy           # lint (inside src-tauri/)
 installers and, when no `v<version>` release exists yet (version read from
 `src-tauri/tauri.conf.json`), publishes that GitHub release. To ship, bump the
 version in `tauri.conf.json`, `Cargo.toml` and `package.json` (keep them equal)
-and merge to `main`; without a bump it only builds. v1.0.0 (2026-11-22) is the
+and merge to `main`; without a bump it only builds. Each release (in this
+public repo) carries a signed `latest.json` for the **in-app updater**
+(Settings › Updates, `src/lib/updater.ts`; signing-key secrets + the public
+key in `tauri.conf.json` — setup in `docs/updates.md`). v1.0.0 (2026-11-22) is the
 first real release — migrations are forward-only from here.
 
 Tests sit in each module's `#[cfg(test)] mod tests`. Shared fixtures
@@ -156,7 +161,7 @@ commands (bank review counts over this FY, `push_summary`, the mobile work
 lists, `trade_review_items`, `ca_overview`), refreshed on every screen switch
 and every 2 min. **Settings** (`SettingsView({section, onSection,
 onOpenPhoneTxns})`) is a sub-menu (General: Tally connection, Companies,
-Security & keys · Tally masters: Group roles, Intercompany accounts · Bank:
+Security & keys, Updates · Tally masters: Group roles, Intercompany accounts · Bank:
 Mobile devices — pairing / revoking only; its counts link to Phone
 transactions —, Classifier starting knowledge · Trades: Default ledgers &
 charges, Contract-note import, Corporate actions API · Data: Back up & recover,

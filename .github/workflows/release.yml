@@ -4,6 +4,11 @@
 # tauri.conf.json, Cargo.toml and package.json, then merge to main. A push that
 # doesn't bump the version still builds (and keeps the installers as a
 # workflow artifact) but publishes nothing.
+#
+# Releases are published to this (public) repo. Each release carries
+# `latest.json`, the feed the in-app updater reads (`plugins.updater.endpoints`
+# in tauri.conf.json). Secrets needed — see docs/updates.md:
+#   TAURI_SIGNING_PRIVATE_KEY (+ _PASSWORD)  signs the update bundles
 name: Build & release
 
 on:
@@ -17,6 +22,10 @@ concurrency:
 
 permissions:
   contents: write
+
+env:
+  TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+  TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
 jobs:
   windows:
@@ -37,6 +46,18 @@ jobs:
 
       - name: Install frontend dependencies
         run: npm ci
+
+      # Updater bundles must be signed, and the app must carry the matching
+      # public key — fail early with a clear message rather than mid-build.
+      - name: Check updater signing setup
+        shell: bash
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::Secret TAURI_SIGNING_PRIVATE_KEY is not set — see docs/updates.md"; exit 1
+          fi
+          if grep -q REPLACE_WITH_UPDATER_PUBLIC_KEY src-tauri/tauri.conf.json; then
+            echo "::error::plugins.updater.pubkey in src-tauri/tauri.conf.json is still the placeholder — see docs/updates.md"; exit 1
+          fi
 
       - name: Read version / check for an existing release
         id: version
@@ -65,6 +86,9 @@ jobs:
           releaseBody: See the commits since the previous release for what changed.
           releaseDraft: false
           prerelease: false
+          # latest.json lists both installers; the updater picks the one this
+          # copy was installed with (windows-x86_64-msi / -nsis).
+          uploadUpdaterJson: true
 
       - name: Build only
         if: steps.version.outputs.publish != 'true'

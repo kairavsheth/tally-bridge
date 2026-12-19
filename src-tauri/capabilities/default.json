@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Capabilities for the main window and popped-out source-document windows",
   "windows": ["main", "source-*"],
-  "permissions": ["core:default", "dialog:default", "core:webview:allow-create-webview-window"]
+  "permissions": ["core:default", "dialog:default", "core:webview:allow-create-webview-window", "updater:default", "process:allow-restart"]
 }
