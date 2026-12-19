@@ -46,6 +46,14 @@ pub fn extract(lines: &[&str], delim: Option<&str>) -> StatementBalances {
         if !is_value_row(&values) {
             continue; // not a "<labels> / <numbers>" pair (e.g. the txn header)
         }
+        let (labels, values) = if labels.len() == values.len() {
+            (labels, values)
+        } else {
+            // A blank value cell ("Debits" with nothing under it on an
+            // all-credit statement) would shift every later value one label
+            // left; pair them by position instead.
+            align(lines[i], lines[j], delim)
+        };
         assign(&mut b, &labels, &values);
     }
     b
@@ -63,8 +71,82 @@ fn segments(line: &str, delim: Option<&str>) -> Vec<String> {
     // Card statements print the summary as a sum ("Opening Bal  -  Payment /
     // Credit  +  Purchases  =  Total Dues"); the operators are not labels.
     .into_iter()
-    .filter(|s| !matches!(s.as_str(), "-" | "+" | "=" | "−" | "–"))
+    .filter(|s| !is_operator(s))
     .collect()
+}
+
+fn is_operator(s: &str) -> bool {
+    matches!(s, "-" | "+" | "=" | "−" | "–")
+}
+
+/// Pair a label row with its value row by position rather than by order,
+/// for rows where some label has no value. Delimited rows pair cell by cell;
+/// fixed-width rows pair each value with the label whose span it overlaps
+/// most (else the nearest one). Labels left without a value are dropped.
+fn align(label_line: &str, value_line: &str, delim: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let mut out = (Vec::new(), Vec::new());
+    match delim {
+        Some(d) => {
+            let ls = delimiter::split_line(label_line, d);
+            let vs = delimiter::split_line(value_line, d);
+            for (l, v) in ls.iter().zip(vs.iter()) {
+                let (l, v) = (l.trim(), v.trim());
+                if l.is_empty() || v.is_empty() || is_operator(l) {
+                    continue;
+                }
+                out.0.push(l.to_string());
+                out.1.push(v.to_string());
+            }
+        }
+        None => {
+            let ls: Vec<_> = spans(label_line).into_iter().filter(|(_, _, t)| !is_operator(t)).collect();
+            let vs: Vec<_> = spans(value_line).into_iter().filter(|(_, _, t)| !is_operator(t)).collect();
+            let mut taken = vec![false; ls.len()];
+            for (vs_, ve, v) in vs {
+                let best = (0..ls.len()).filter(|&k| !taken[k]).max_by_key(|&k| {
+                    let (ls_, le, _) = &ls[k];
+                    let overlap = ve.min(*le) as i64 - vs_.max(*ls_) as i64;
+                    let gap = if overlap > 0 { 0 } else { -overlap };
+                    (overlap.max(0), -gap)
+                });
+                if let Some(k) = best {
+                    taken[k] = true;
+                    out.0.push(ls[k].2.clone());
+                    out.1.push(v);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Like [`split_on_wide_gaps`], with each segment's character span.
+fn spans(line: &str) -> Vec<(usize, usize, String)> {
+    let mut segs = Vec::new();
+    let mut cur = String::new();
+    let mut start = 0usize;
+    let mut gap = 0usize;
+    for (i, ch) in line.chars().map(|c| if c == '\t' { ' ' } else { c }).enumerate() {
+        if ch == ' ' {
+            gap += 1;
+            continue;
+        }
+        if gap >= 2 && !cur.is_empty() {
+            segs.push((start, i - gap, std::mem::take(&mut cur)));
+        } else if gap >= 1 && !cur.is_empty() {
+            cur.push(' ');
+        }
+        if cur.is_empty() {
+            start = i;
+        }
+        gap = 0;
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        let end = start + cur.chars().count();
+        segs.push((start, end, cur));
+    }
+    segs
 }
 
 /// Split on runs of two or more spaces (a single space stays inside a
@@ -202,6 +284,38 @@ mod tests {
         assert_eq!(b.opening, Some(4_804_387));
         assert_eq!(b.total_credits, Some(8_095_813));
         assert_eq!(b.total_debits, Some(14_381_458));
+    }
+
+    #[test]
+    fn blank_debits_value_does_not_shift_later_values_delimited() {
+        // An all-credit month: the Debits cell is empty, not 0.00.
+        let lines = [
+            "Opening Balance,Debits,Credits,Closing Balance",
+            "1000.00,,500.00,1500.00",
+        ];
+        let b = extract(&lines, Some(","));
+        assert_eq!(b.opening, Some(100_000));
+        assert_eq!(b.total_debits, None);
+        assert_eq!(b.total_credits, Some(50_000));
+        assert_eq!(b.closing, Some(150_000));
+    }
+
+    #[test]
+    fn blank_debits_value_does_not_shift_later_values_fixed_width() {
+        let lines = [
+            "           Opening Balance              Debits          Credits        Closing Bal ",
+            "                 37.84                                751,714.00     751,751.84 ",
+            "",
+            "                                          Dr Count         Cr Count ",
+            "                                                                  8 ",
+        ];
+        let b = extract(&lines, None);
+        assert_eq!(b.opening, Some(3784));
+        assert_eq!(b.total_debits, None);
+        assert_eq!(b.total_credits, Some(75_171_400));
+        assert_eq!(b.closing, Some(75_175_184));
+        assert_eq!(b.debit_count, None);
+        assert_eq!(b.credit_count, Some(8));
     }
 
     #[test]
