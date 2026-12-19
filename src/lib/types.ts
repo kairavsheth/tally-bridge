@@ -113,6 +113,17 @@ export interface BalanceCheck {
   runningConsistent: boolean;
 }
 
+/**
+ * Where a statement's expected opening is anchored: Tally's balance as of the
+ * day before `fromDate` (the first kept row's date) + pending entries before
+ * it + `leadingDuplicateNet` (skipped rows on that day ahead of the first kept
+ * row; paise, statement sign).
+ */
+export interface OpeningAnchorPoint {
+  fromDate: string | null;
+  leadingDuplicateNet: number;
+}
+
 /** Result of re-evaluating balances against Tally after a historic fix there. */
 export interface BalanceReeval {
   expectedOpening: number | null;
@@ -220,6 +231,8 @@ export interface ImportPreview {
   balances: StatementBalances;
   entityMatch: EntityMatch;
   balanceCheck: BalanceCheck;
+  /** Where `balanceCheck.expectedOpening` was anchored (the default skips' first kept row). */
+  openingAnchor: OpeningAnchorPoint;
   rows: PreviewRow[];
   skippedLeading: number;
   skippedTrailing: number;

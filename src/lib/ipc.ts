@@ -38,6 +38,7 @@ import type {
   CaOverview,
   CaStockMapping,
   BalanceReeval,
+  OpeningAnchorPoint,
   SetupResult,
   CompanyChoices,
   CompanyList,
@@ -254,11 +255,6 @@ export function confirmImport(args: ConfirmImportArgs): Promise<ImportSaveResult
   return invoke("confirm_import", { args });
 }
 
-/**
- * Re-evaluate the expected opening from Tally. `fromDate` = the statement's
- * first transaction date; `leadingDuplicateNet` = net of its leading rows that
- * are already imported (paise, statement sign).
- */
 /** Bank › Passbook entry: the balance a passbook starting on `firstDate` should open at. */
 export function passbookOpening(
   company: string,
@@ -280,13 +276,24 @@ export function previewPassbook(
   return invoke("preview_passbook", { company, bankLedgerGuid, label, opening, rows });
 }
 
+/**
+ * Re-evaluate the expected opening from Tally, anchored at `anchor` (the first
+ * kept row's date + the skipped rows on that day ahead of it). `refreshLedgers`
+ * (default true) also re-reads the account's current balance.
+ */
 export function reevaluateBalance(
   company: string,
   bankLedgerGuid: string,
-  fromDate: string | null,
-  leadingDuplicateNet: number
+  anchor: OpeningAnchorPoint,
+  refreshLedgers = true
 ): Promise<BalanceReeval> {
-  return invoke("reevaluate_balance", { company, bankLedgerGuid, fromDate, leadingDuplicateNet });
+  return invoke("reevaluate_balance", {
+    company,
+    bankLedgerGuid,
+    fromDate: anchor.fromDate,
+    leadingDuplicateNet: anchor.leadingDuplicateNet,
+    refreshLedgers,
+  });
 }
 
 // --- Expense report import -------------------------------------------------

@@ -470,6 +470,17 @@ pub struct BalanceCheck {
 /// Result of re-evaluating balances against Tally (after the user fixed a
 /// historic entry there): the refreshed book balance and the recomputed
 /// `expected_opening` the preview's reconciliation should anchor on.
+/// Where a statement's expected opening is anchored: Tally's balance as of
+/// the day before `from_date` (the first kept row's date) + our pending
+/// entries before it + `leading_duplicate_net` (skipped, already-imported rows
+/// dated on that day ahead of the first kept row; statement sign, paise).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpeningAnchorPoint {
+    pub from_date: Option<NaiveDate>,
+    pub leading_duplicate_net: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BalanceReeval {
@@ -568,6 +579,9 @@ pub struct ImportPreview {
     pub balances: StatementBalances,
     pub entity_match: EntityMatch,
     pub balance_check: BalanceCheck,
+    /// Where `balance_check.expected_opening` was anchored (the default
+    /// skips' first kept row); the UI re-anchors when the user's skips move it.
+    pub opening_anchor: OpeningAnchorPoint,
     pub rows: Vec<PreviewRow>,
     pub skipped_leading: usize,
     pub skipped_trailing: usize,
