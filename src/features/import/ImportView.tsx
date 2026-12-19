@@ -19,6 +19,7 @@ import type {
   ImportPreview,
   ImportSaveResult,
   LedgerEntryRow,
+  OpeningAnchorPoint,
   PreviewRow,
   StatementAccountGuess,
   TallyCompany,
@@ -117,34 +118,66 @@ export function ImportView({
   const [reevaluating, setReevaluating] = useState(false);
   const [reevalNote, setReevalNote] = useState<string | null>(null);
 
+  // Where the expected opening should be anchored for the current skips: the
+  // first KEPT row's date (Tally's balance as of the day before it), plus the
+  // skipped rows on that same day ahead of it (a day split across two
+  // downloads). Mirrors `commands::import::anchor_point`.
+  const anchorFor = (rows: PreviewRow[], ds: Decision[]): OpeningAnchorPoint => {
+    const skipped = (i: number) => ds[i]?.skip ?? rows[i].skip;
+    const firstKept = rows.findIndex((_, i) => !skipped(i));
+    if (firstKept < 0) {
+      const fromDate = rows.reduce<string | null>((m, r) => (m && m <= r.txnDate ? m : r.txnDate), null);
+      return { fromDate, leadingDuplicateNet: 0 };
+    }
+    const day = rows[firstKept].txnDate;
+    let leadingDuplicateNet = 0;
+    for (let i = 0; i < firstKept; i++) {
+      if (skipped(i) && rows[i].txnDate >= day) leadingDuplicateNet += rows[i].amount;
+    }
+    return { fromDate: day, leadingDuplicateNet };
+  };
+
   // Re-fetch the account's balance from Tally and recompute the expected opening
   // — for when the user fixed a historic entry in Tally and the mismatch is now
-  // stale. Updates the preview's reconciliation in place (keeps row decisions).
-  const reevaluate = async () => {
+  // stale (`refreshLedgers`), or automatically when a Skip change moves the
+  // first kept row. Updates the preview's reconciliation in place (keeps row
+  // decisions).
+  const reanchorSeq = useRef(0);
+  const reevaluate = async (refreshLedgers = true) => {
     if (!preview) return;
+    const anchor = anchorFor(preview.rows, decisions);
+    const seq = ++reanchorSeq.current;
     setReevaluating(true);
-    setReevalNote(null);
+    if (refreshLedgers) setReevalNote(null);
     setError(null);
     try {
-      // Anchor on the statement's first date; its leading rows that are already
-      // imported sit between that day and the first new row.
-      const fromDate = preview.rows.reduce<string | null>((m, r) => (m && m <= r.txnDate ? m : r.txnDate), null);
-      let leadingDuplicateNet = 0;
-      for (const row of preview.rows) {
-        if (!row.duplicateOf) break;
-        leadingDuplicateNet += row.amount;
-      }
-      const r = await reevaluateBalance(preview.company, preview.bankLedgerGuid, fromDate, leadingDuplicateNet);
+      const r = await reevaluateBalance(preview.company, preview.bankLedgerGuid, anchor, refreshLedgers);
+      if (seq !== reanchorSeq.current) return; // a newer re-anchor is on its way
       setPreview((p) =>
-        p ? { ...p, balanceCheck: { ...p.balanceCheck, expectedOpening: r.expectedOpening } } : p
+        p
+          ? { ...p, openingAnchor: anchor, balanceCheck: { ...p.balanceCheck, expectedOpening: r.expectedOpening } }
+          : p
       );
-      setReevalNote(r.warning ?? "Balances re-evaluated from Tally.");
+      if (refreshLedgers || r.warning) setReevalNote(r.warning ?? "Balances re-evaluated from Tally.");
     } catch (e) {
-      setError(String(e));
+      if (seq === reanchorSeq.current) setError(String(e));
     } finally {
-      setReevaluating(false);
+      if (seq === reanchorSeq.current) setReevaluating(false);
     }
   };
+
+  // Skipping (or un-skipping) the leading rows moves the first kept row, and
+  // with it the day Tally's balance is read for: re-anchor shortly after.
+  const currentAnchor = preview ? anchorFor(preview.rows, decisions) : null;
+  const anchorKey = currentAnchor ? `${currentAnchor.fromDate}|${currentAnchor.leadingDuplicateNet}` : "";
+  const evaluatedKey = preview
+    ? `${preview.openingAnchor.fromDate}|${preview.openingAnchor.leadingDuplicateNet}`
+    : "";
+  useEffect(() => {
+    if (!preview || anchorKey === evaluatedKey) return;
+    const t = setTimeout(() => void reevaluate(false), 400);
+    return () => clearTimeout(t);
+  }, [anchorKey, evaluatedKey]);
 
   const loadCompanies = async (refresh: boolean) => {
     try {
@@ -665,7 +698,7 @@ export function ImportView({
           <BalanceBand
             preview={preview}
             recon={recon}
-            onReevaluate={reevaluate}
+            onReevaluate={() => void reevaluate(true)}
             reevaluating={reevaluating}
             note={reevalNote}
             onPeriod={(periodFrom, periodTo) => setPreview((p) => (p ? { ...p, periodFrom, periodTo } : p))}

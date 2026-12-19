@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use chrono::NaiveDate;
 
@@ -8,6 +8,7 @@ use tauri::State;
 use crate::error::{Error, Result};
 use crate::ingest::{self, contra};
 use crate::models::{
+    OpeningAnchorPoint,
     AccountSuggestion, BalanceCheck, BalanceReeval, ConfirmImportArgs, EntityMatch, ImportPreview,
     ImportSaveResult, ParsedTransaction, PreviewRow, StatementAccountGuess, TransferCandidate,
 };
@@ -165,9 +166,35 @@ pub(crate) async fn preview_parsed(
     bank_ledger_guid: String,
     source: PreviewSource,
 ) -> Result<ImportPreview> {
-    let first_date = parsed.transactions.iter().map(|t| t.txn_date).min();
+    // Which rows are skipped by default (overlaps with what is already
+    // imported, and repeats within the file) decides where the expected
+    // opening is anchored: the first row that will actually be imported.
+    let keys = ingest::dedupe::compute(&bank_ledger_guid, &parsed.transactions);
+    let existing = {
+        let guard = state.db.lock().unwrap();
+        let conn = guard
+            .as_ref()
+            .ok_or_else(|| Error::Auth("database is locked; unlock before importing".into()))?;
+        db::store::active_dedupe_keys(conn, &bank_ledger_guid)?
+    };
+    let default_skip: Vec<bool> = {
+        let mut seen = HashSet::new();
+        keys.iter()
+            .map(|k| {
+                let within_file = !seen.insert(k.dedupe_key.clone());
+                existing.contains_key(&k.dedupe_key) || within_file
+            })
+            .collect()
+    };
+    let point = anchor_point(
+        parsed
+            .transactions
+            .iter()
+            .zip(default_skip.iter())
+            .map(|(t, &skip)| (t.txn_date, t.amount, skip)),
+    );
     // Live, before taking the DB lock (never held across the network).
-    let anchor = opening_anchor(state, &company, &bank_ledger_guid, first_date).await;
+    let anchor = opening_anchor(state, &company, &bank_ledger_guid, point.from_date).await;
     if let Some(w) = &anchor.warning {
         parsed.warnings.push(w.clone());
     }
@@ -219,23 +246,19 @@ pub(crate) async fn preview_parsed(
         },
     };
 
-    let keys = ingest::dedupe::compute(&bank_ledger_guid, &parsed.transactions);
     let existing = db::store::active_dedupe_keys(conn, &bank_ledger_guid)?;
 
     // Expected opening = Tally book balance (negated into the statement's sign
     // convention — debit/asset balances are negative in Tally) + net of our
-    // pending entries, anchored on the statement's first date (see
-    // `OpeningAnchor`).
-    let leading = leading_duplicate_net(
-        parsed.transactions.iter().zip(keys.iter()).map(|(t, k)| (k.dedupe_key.as_str(), t.amount)),
-        &existing,
-    );
-    let (expected_opening, _) = anchor.expected(conn, &bank_ledger_guid, ledger.closing_balance, leading)?;
-    // Preview seeds the check over all rows (no skips yet); the UI recomputes
-    // it live as the user toggles Skip.
-    let no_skips = vec![false; parsed.transactions.len()];
+    // pending entries, anchored on the first kept row's date (see
+    // `OpeningAnchor` / `anchor_point`).
+    let (expected_opening, _) =
+        anchor.expected(conn, &bank_ledger_guid, ledger.closing_balance, point.leading_duplicate_net)?;
+    // Preview seeds the check with the default skips; the UI recomputes it
+    // live as the user toggles Skip (and re-anchors when the first kept row
+    // moves).
     let balance_check: BalanceCheck =
-        ingest::balance::check(&parsed.balances, &parsed.transactions, &no_skips, expected_opening);
+        ingest::balance::check(&parsed.balances, &parsed.transactions, &default_skip, expected_opening);
     let known = db::store::known_accounts(conn, &company, &bank_ledger_guid)?;
     // Our accounts in *other* companies — cross-company fund-transfer targets.
     let known_external = db::store::known_external_accounts(conn, &company)?;
@@ -394,6 +417,7 @@ pub(crate) async fn preview_parsed(
         balances: parsed.balances,
         entity_match,
         balance_check,
+        opening_anchor: point,
         rows,
         skipped_leading: parsed.skipped_leading,
         skipped_trailing: parsed.skipped_trailing,
@@ -412,23 +436,31 @@ pub async fn reevaluate_balance(
     state: State<'_, AppState>,
     company: String,
     bank_ledger_guid: String,
-    // The statement's first transaction date and the net of its leading rows
-    // that are already-imported duplicates (from the preview) — display only;
-    // `confirm_import` recomputes both itself.
+    // The first kept row's date and the net of the skipped, already-imported
+    // rows on that day before it (`anchor_point`, mirrored by the preview) —
+    // display only; `confirm_import` recomputes both itself.
     from_date: Option<NaiveDate>,
     leading_duplicate_net: Option<i64>,
+    // Also re-read the account's current balance (the offline fallback).
+    // Default true; the preview's automatic re-anchor on a Skip change sends
+    // false.
+    refresh_ledgers: Option<bool>,
 ) -> Result<BalanceReeval> {
     // Refresh from Tally first — never hold the DB lock across the await.
     let anchor = opening_anchor(&state, &company, &bank_ledger_guid, from_date).await;
-    let warning = match state.tally.fetch_ledgers(&company).await {
-        Ok(fresh) => {
-            let guard = state.db.lock().unwrap();
-            if let Some(conn) = guard.as_ref() {
-                db::cache::upsert_ledgers(conn, &company, &fresh)?;
+    let warning = if refresh_ledgers.unwrap_or(true) {
+        match state.tally.fetch_ledgers(&company).await {
+            Ok(fresh) => {
+                let guard = state.db.lock().unwrap();
+                if let Some(conn) = guard.as_ref() {
+                    db::cache::upsert_ledgers(conn, &company, &fresh)?;
+                }
+                None
             }
-            None
+            Err(e) => Some(format!("Tally is unreachable ({e}); used the cached balance.")),
         }
-        Err(e) => Some(format!("Tally is unreachable ({e}); used the cached balance.")),
+    } else {
+        None
     };
 
     let guard = state.db.lock().unwrap();
@@ -483,8 +515,10 @@ pub async fn confirm_import(
         ));
     }
 
-    let first_date = args.rows.iter().map(|r| r.txn_date).min();
-    let anchor = opening_anchor(&state, &args.company, &args.bank_ledger_guid, first_date).await;
+    // Anchor the expected opening on the first kept row (see `anchor_point`).
+    let point =
+        anchor_point(args.rows.iter().map(|r| (r.txn_date, r.amount, r.skip)));
+    let anchor = opening_anchor(&state, &args.company, &args.bank_ledger_guid, point.from_date).await;
 
     let mut guard = state.db.lock().unwrap();
     let conn = guard
@@ -510,10 +544,8 @@ pub async fn confirm_import(
     let skip: Vec<bool> = args.rows.iter().map(|r| r.skip).collect();
     let book_balance =
         db::cache::ledger_by_guid(conn, &args.bank_ledger_guid)?.and_then(|l| l.closing_balance);
-    let existing = db::store::active_dedupe_keys(conn, &args.bank_ledger_guid)?;
-    let leading =
-        leading_duplicate_net(args.rows.iter().map(|r| (r.dedupe_key.as_str(), r.amount)), &existing);
-    let (expected_opening, _) = anchor.expected(conn, &args.bank_ledger_guid, book_balance, leading)?;
+    let (expected_opening, _) =
+        anchor.expected(conn, &args.bank_ledger_guid, book_balance, point.leading_duplicate_net)?;
     let check = ingest::balance::check(&args.balances, &rows, &skip, expected_opening);
     if check.severity == "severe" && !args.override_balance {
         return Err(Error::InvalidInput(format!(
@@ -606,13 +638,41 @@ impl OpeningAnchor {
     }
 }
 
-/// Net (statement sign) of the statement's leading rows — in file order, up to
-/// the first new one — that duplicate an active entry already imported.
-fn leading_duplicate_net<'a>(
-    rows: impl Iterator<Item = (&'a str, i64)>,
-    existing: &HashMap<String, i64>,
-) -> i64 {
-    rows.take_while(|(key, _)| existing.contains_key(*key)).map(|(_, amount)| amount).sum()
+/// Where the expected opening is anchored, given every row in file order as
+/// `(date, amount, skipped)`.
+///
+/// The opening check compares against the balance just before the **first
+/// kept row** (`ingest::balance::compute_continuity_opening`), so Tally's
+/// balance is read as of the day before **that row's date** — not the
+/// statement's first date. Leading rows skipped as already imported, or
+/// skipped by hand because they are already in the books, dated before it are
+/// then inside Tally's as-of balance (or our pending entries before that day).
+/// What the as-of balance can't see are skipped rows dated **on** the anchor
+/// day itself ahead of the first kept row — a day split across two downloads,
+/// half of it imported with the earlier statement: their net is added
+/// (`leading_duplicate_net`). They are skipped as already in the books
+/// whether the duplicate check caught them or the user skipped them by hand
+/// (an export whose narration differs isn't always recognised).
+///
+/// With every row skipped there is nothing to import; the statement's first
+/// date is used.
+fn anchor_point(
+    rows: impl IntoIterator<Item = (NaiveDate, i64, bool)>,
+) -> OpeningAnchorPoint {
+    let rows: Vec<_> = rows.into_iter().collect();
+    let Some(first_kept) = rows.iter().position(|r| !r.2) else {
+        return OpeningAnchorPoint {
+            from_date: rows.iter().map(|r| r.0).min(),
+            leading_duplicate_net: 0,
+        };
+    };
+    let day = rows[first_kept].0;
+    let leading_duplicate_net = rows[..first_kept]
+        .iter()
+        .filter(|(date, _, skip)| *skip && *date >= day)
+        .map(|r| r.1)
+        .sum();
+    OpeningAnchorPoint { from_date: Some(day), leading_duplicate_net }
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {
@@ -623,12 +683,50 @@ fn hex_sha256(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    fn d(s: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
     #[test]
-    fn leading_duplicate_net_stops_at_the_first_new_row() {
-        let existing: HashMap<String, i64> = [("a".to_string(), 1), ("c".to_string(), 3)].into();
-        let rows = [("a", 500), ("b", -200), ("c", 900)];
-        assert_eq!(leading_duplicate_net(rows.iter().copied(), &existing), 500);
-        assert_eq!(leading_duplicate_net([("b", 1)].into_iter(), &existing), 0);
+    fn anchor_is_the_first_kept_row_not_the_statement_start() {
+        // A 1 Apr – 30 Jun statement whose April rows were imported earlier
+        // (skipped as duplicates) or skipped by hand: Tally is read as of the
+        // day before the first kept row (1 May), not before 1 Apr.
+        let rows = [
+            (d("2026-04-01"), 500, true),  // already imported
+            (d("2026-04-20"), -200, true), // skipped by hand
+            (d("2026-05-01"), 900, false),
+            (d("2026-05-03"), -100, true),
+        ];
+        let p = anchor_point(rows);
+        assert_eq!(p.from_date, Some(d("2026-05-01")));
+        assert_eq!(p.leading_duplicate_net, 0);
+    }
+
+    #[test]
+    fn a_day_split_across_two_statements_adds_its_skipped_half() {
+        // The earlier download ended mid-way through 1 May: those rows are
+        // skipped here (caught as duplicates or by hand) and are not in
+        // Tally's balance as of 30 Apr, so they are added on top of it.
+        let rows = [
+            (d("2026-04-30"), 500, true),  // before the anchor day: inside Tally's balance
+            (d("2026-05-01"), -200, true), // anchor day, already imported
+            (d("2026-05-01"), 70, true),   // anchor day, skipped by hand
+            (d("2026-05-01"), 900, false),
+            (d("2026-05-01"), 40, true),   // after the first kept row: not leading
+        ];
+        let p = anchor_point(rows);
+        assert_eq!(p.from_date, Some(d("2026-05-01")));
+        assert_eq!(p.leading_duplicate_net, -130);
+    }
+
+    #[test]
+    fn nothing_skipped_or_everything_skipped_anchors_on_the_first_date() {
+        let kept = [(d("2026-04-01"), 1, false), (d("2026-04-02"), 2, false)];
+        assert_eq!(anchor_point(kept).from_date, Some(d("2026-04-01")));
+        let all = [(d("2026-04-02"), 1, true), (d("2026-04-01"), 2, true)];
+        let p = anchor_point(all);
+        assert_eq!((p.from_date, p.leading_duplicate_net), (Some(d("2026-04-01")), 0));
     }
 
     #[test]

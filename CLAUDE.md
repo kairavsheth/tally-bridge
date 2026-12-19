@@ -314,10 +314,14 @@ mirrors this on the backend).
 - **Continuity opening** = the balance *just before the first kept row*:
   that row's running balance, else `statement opening + Σ(leading skipped
   amounts)`. This is compared against `expected_opening` (always enforced).
-  `expected_opening` is **anchored on the statement's first date `D`**
-  (`commands::import::OpeningAnchor`): `-(Tally balance as of D−1) +
-  net_pending(before D) + Σ(the file's leading rows that duplicate an
-  already-imported entry)` — Tally stores a bank asset as a negative (debit)
+  `expected_opening` is **anchored on the first kept row's date `D`**
+  (`commands::import::anchor_point` → `OpeningAnchor`; not the statement's
+  first date, so leading rows skipped as duplicates or by hand are inside
+  Tally's as-of balance): `-(Tally balance as of D−1) + net_pending(before D)
+  + Σ(the skipped rows dated D ahead of the first kept row)` — a day split
+  across two downloads. The preview reports the anchor it used
+  (`ImportPreview.opening_anchor`); when a Skip change moves it, `ImportView`
+  re-anchors via `reevaluate_balance(.., refreshLedgers: false)` — Tally stores a bank asset as a negative (debit)
   balance, so it's **negated** into the statement's sign convention;
   `net_pending` is the net of our active **not-yet-pushed** entries for the
   account (pushed ones are already inside Tally's balance — counting them
