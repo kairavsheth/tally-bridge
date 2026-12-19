@@ -214,8 +214,12 @@ pub fn parse(content: &str) -> Result<ParsedStatement> {
         );
     }
 
-    let (cm, mut col_warnings) = columns::map_columns(&headers, &body)?;
+    let (mut cm, mut col_warnings) = columns::map_columns(&headers, &body)?;
     warnings.append(&mut col_warnings);
+    let balances = balances::extract(&lines, delim_for_balances.as_deref());
+    if cm.drcr_unmarked {
+        resolve_unmarked_side(&mut cm, &headers, &body, &balances, &mut warnings);
+    }
 
     let mut transactions = Vec::with_capacity(body.len());
     let mut bad_rows = 0usize;
@@ -264,8 +268,6 @@ pub fn parse(content: &str) -> Result<ParsedStatement> {
 
     transactions.sort_by_key(|txn| txn.txn_date);
 
-    let balances = balances::extract(&lines, delim_for_balances.as_deref());
-
     Ok(ParsedStatement {
         entity,
         period_from: period.map(|p| p.0),
@@ -278,6 +280,40 @@ pub fn parse(content: &str) -> Result<ParsedStatement> {
         skipped_trailing,
         warnings,
     })
+}
+
+/// The indicator column is blank on every row (a card statement with only
+/// purchases, say — such statements mark only credits): decide which side
+/// the blanks mean from the declared summary totals. The unsigned amounts'
+/// sum is compared with the declared debits and credits; the nearer one wins
+/// (a card's finance charges sit outside "Purchases / Debits", so the match
+/// needn't be exact). With no declared totals the amounts stay as printed.
+fn resolve_unmarked_side(
+    cm: &mut columns::ColumnMap,
+    headers: &[String],
+    body: &[Vec<String>],
+    balances: &crate::models::StatementBalances,
+    warnings: &mut Vec<String>,
+) {
+    let Some(a) = cm.amount else { return };
+    let t = cm.drcr.expect("drcr_unmarked implies an indicator column");
+    let sum: i64 = body.iter().filter_map(|r| amount::parse(&r[a])).map(|(p, _)| p.abs()).sum();
+    let side = match (balances.total_debits, balances.total_credits) {
+        (Some(d), Some(c)) if (d - sum).abs() < (c - sum).abs() => Some(amount::CrDr::Dr),
+        (Some(d), Some(c)) if (c - sum).abs() < (d - sum).abs() => Some(amount::CrDr::Cr),
+        (Some(d), None) if d > 0 => Some(amount::CrDr::Dr),
+        (None, Some(c)) if c > 0 => Some(amount::CrDr::Cr),
+        _ => None,
+    };
+    if let Some(b) = side {
+        cm.drcr_blank = Some(b);
+        warnings.push(format!(
+            "every '{}' value is blank; treated as {} (matches the declared {})",
+            headers[t],
+            if b == amount::CrDr::Cr { "Cr" } else { "Dr" },
+            if b == amount::CrDr::Cr { "credits" } else { "debits" },
+        ));
+    }
 }
 
 /// Resolve the signed amount (paise; credit positive, debit negative) for
@@ -461,6 +497,43 @@ Opening Balance~|~Earned~|~Disbursed~|~Adjusted/Lapsed~|~Closing Balance~|~Expir
         assert_eq!(p.transactions[3].amount, -122_300);
         assert_eq!(p.transactions[0].particulars, "COFFEE SHOP BANGALORE");
         assert!(p.warnings.iter().any(|w| w.contains("blank") && w.contains("Dr")));
+    }
+
+    // The same card layout in a month with no payment or refund: the
+    // "Debit /Credit" column is blank on every row, so nothing says which
+    // side the blanks mean — the summary does (Payment / Credit 0.00,
+    // Purchases / Debits > 0). Finance charges are rows of the table but a
+    // separate summary term, so the declared debits include them.
+    const CC_TILDE_PIPE_DEBITS_ONLY: &str = "\
+Name~|~SAMPLE CUSTOMER
+
+Account Summary
+Opening Bal~|~-~|~Payment / Credit~|~+~|~Purchases / Debits~|~+~|~Finance Charges~|~=~|~Total Dues
+305.17~|~-~|~0.00~|~+~|~1,461.92~|~+~|~54.59~|~=~|~1,822.00
+
+Card No: 4375 46XX XXXX 8164
+
+Domestic / International Transactions
+Transaction type~|~Primary / Addon Customer Name~|~DATE~|~Description~|~AMT~|~Debit /Credit~|~REWARDS
+Domestic~|~MR SAMPLE ~|~19/06/2026 10:00:00~|~UPI-BIG BASKET ~|~842.92~|~~|~+ 20
+Domestic~|~MR SAMPLE ~|~08/07/2026 21:00:00~|~Swiggy Food ~|~501.00~|~~|~+ 12
+Domestic~|~MR SAMPLE ~|~09/07/2026 00:00:00~|~LATE FEE ~|~100.00~|~~|~
+Domestic~|~MR SAMPLE ~|~09/07/2026 00:00:00~|~IGST RATE 18.0 ~|~18.00~|~~|~
+Domestic~|~MR SAMPLE ~|~16/07/2026 00:00:00~|~FINANCE CHARGES ~|~8.65~|~~|~
+Domestic~|~MR SAMPLE ~|~16/07/2026 00:00:00~|~FINANCE CHARGES ~|~45.94~|~~|~
+";
+
+    #[test]
+    fn cc_statement_with_no_credits_reads_blank_indicator_as_dr() {
+        let p = parse(CC_TILDE_PIPE_DEBITS_ONLY).unwrap();
+        assert_eq!(p.transactions.len(), 6);
+        assert!(p.transactions.iter().all(|t| t.amount < 0), "{:?}", p.transactions);
+        assert_eq!(p.transactions[0].amount, -84_292);
+        assert_eq!(p.balances.total_debits, Some(151_651)); // purchases + finance charges
+        assert_eq!(p.balances.total_credits, Some(0));
+        let sum: i64 = p.transactions.iter().map(|t| t.amount).sum();
+        assert_eq!(sum, -151_651);
+        assert!(p.warnings.iter().any(|w| w.contains("every") && w.contains("Dr")));
     }
 
     // Column-aligned (fixed-width), multipage: a dash ruler defines the

@@ -116,9 +116,15 @@ fn is_value_row(values: &[String]) -> bool {
 }
 
 fn assign(b: &mut StatementBalances, labels: &[String], values: &[String]) {
+    let debits_before = b.total_debits;
+    // A card summary's "Finance Charges" term: those charges are rows of the
+    // transaction table (debits) but sit outside "Purchases / Debits".
+    let mut finance: Option<i64> = None;
     for (label, value) in labels.iter().zip(values.iter()) {
         let n = norm(label);
-        if n.contains("count") {
+        if n.contains("finance charge") {
+            set_if_empty(&mut finance, amount::parse(value).map(|(p, _)| p.abs()));
+        } else if n.contains("count") {
             let target = if n.contains("dr") || n.contains("debit") {
                 &mut b.debit_count
             } else if n.contains("cr") || n.contains("credit") {
@@ -140,6 +146,11 @@ fn assign(b: &mut StatementBalances, labels: &[String], values: &[String]) {
                 continue;
             };
             set_if_empty(target, amount::parse(value).map(|(p, _)| p));
+        }
+    }
+    if debits_before.is_none() {
+        if let (Some(f), Some(d)) = (finance, b.total_debits.as_mut()) {
+            *d += f;
         }
     }
 }

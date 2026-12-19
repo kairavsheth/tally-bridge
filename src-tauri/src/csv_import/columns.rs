@@ -21,6 +21,11 @@ pub struct ColumnMap {
     /// What a blank indicator cell means, when the column only ever spells
     /// out one side (e.g. credit-card statements marking just "Cr").
     pub drcr_blank: Option<CrDr>,
+    /// The indicator column's header names both sides ("Debit / Credit",
+    /// "Dr/Cr") but every cell is blank — a card statement with no credit in
+    /// it. Which side the blanks mean is then decided from the declared
+    /// summary totals (`super::resolve_unmarked_side`).
+    pub drcr_unmarked: bool,
     /// Unique transaction reference (cheque/UTR/ref no), if present.
     pub reference: Option<usize>,
     /// Running (closing) balance column, if present.
@@ -114,8 +119,11 @@ pub fn map_columns(headers: &[String], body: &[Vec<String>]) -> Result<(ColumnMa
         &["addon customer name", "add on customer name", "card holder", "cardholder", "card member", "name on card", "customer name"],
     );
 
-    let mut drcr = find_contains(&h, &["dr cr", "cr dr"])
-        .or_else(|| find_equals(&h, &["type", "txn type", "transaction type"]));
+    let named_drcr = find_contains(&h, &["dr cr", "cr dr"]);
+    let mut drcr = named_drcr.or_else(|| find_equals(&h, &["type", "txn type", "transaction type"]));
+    // Whether `drcr` is a column whose header names both sides (as opposed
+    // to a "type" column that only might hold Cr/Dr values).
+    let mut drcr_named_both = named_drcr.is_some();
 
     let mut debit = find_contains(&h, &["withdrawal", "debit"]).or_else(|| find_equals(&h, &["dr"]));
     let mut credit = find_contains(&h, &["deposit", "credit"]).or_else(|| find_equals(&h, &["cr"]));
@@ -123,6 +131,7 @@ pub fn map_columns(headers: &[String], body: &[Vec<String>]) -> Result<(ColumnMa
         // One header naming both sides ("Debit / Credit") is a Cr/Dr
         // indicator column, not a pair of amount columns.
         drcr = debit;
+        drcr_named_both = true;
         debit = None;
         credit = None;
     } else if debit.is_some() != credit.is_some() {
@@ -135,8 +144,14 @@ pub fn map_columns(headers: &[String], body: &[Vec<String>]) -> Result<(ColumnMa
     // headers often mean something else entirely (Domestic/International,
     // POS/UPI, ...), and trusting those would mis-sign every amount.
     let mut drcr_blank = None;
+    let mut drcr_unmarked = false;
     if let Some(t) = drcr {
         match indicator_signals(body, t) {
+            // Every cell blank under a header naming both sides: still the
+            // indicator column, its blanks resolved later from the summary.
+            None if drcr_named_both && body.iter().all(|r| r[t].trim().is_empty()) => {
+                drcr_unmarked = true;
+            }
             None => drcr = None,
             Some((has_cr, has_dr, has_blank)) => {
                 if has_blank {
@@ -213,7 +228,7 @@ pub fn map_columns(headers: &[String], body: &[Vec<String>]) -> Result<(ColumnMa
     };
 
     Ok((
-        ColumnMap { date, particulars, debit, credit, amount, drcr, drcr_blank, reference, balance, card_holder },
+        ColumnMap { date, particulars, debit, credit, amount, drcr, drcr_blank, drcr_unmarked, reference, balance, card_holder },
         warnings,
     ))
 }
