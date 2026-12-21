@@ -25,7 +25,9 @@ fn is_linkable(conn: &Connection, guid: &str) -> Result<bool> {
 /// The current type of a stored entry, and whether it is still potential.
 pub fn entry_kind(e: &LedgerEntryRow) -> (String, bool) {
     let cash_detected = e.transfer_detection.as_ref().is_some_and(|d| d.kind == "cashContra");
-    if e.cross_post_status == "posted" {
+    if e.split_count > 0 {
+        ("split".into(), false)
+    } else if e.cross_post_status == "posted" {
         ("crossPosting".into(), false)
     } else if e.contra_status == "cash" {
         ("cashContra".into(), false)
@@ -83,8 +85,15 @@ pub fn facts(conn: &Connection, e: &LedgerEntryRow) -> Result<EntryFacts> {
             }
         }
     }
+    let split = if kind == "split" {
+        let lines = super::split::split_lines(conn, e.id)?;
+        Some((super::split::fingerprint(&lines), super::split::summary(&lines)))
+    } else {
+        None
+    };
     Ok(EntryFacts {
         id: e.id,
+        split,
         company: e.company.clone(),
         kind,
         potential,

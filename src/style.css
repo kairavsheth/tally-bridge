@@ -5011,3 +5011,17 @@ button.push-card.link:disabled {
 .passbook-grid th:nth-child(5), .passbook-grid th:nth-child(6) { width: 9em; }
 .passbook-grid th:nth-child(7) { width: 11em; }
 .pb-totals { font-variant-numeric: tabular-nums; }
+
+/* Split across ledgers (SplitEditor + the entry panel's line list). */
+.split-editor { min-width: 640px; }
+.split-table, .split-lines { width: 100%; border-collapse: collapse; margin: 6px 0; }
+.split-table th { text-align: left; font-weight: 600; font-size: 12px; padding: 4px 6px; }
+.split-table td, .split-lines td { padding: 3px 6px; vertical-align: top; }
+.split-table .num, .split-lines .num { text-align: right; white-space: nowrap; }
+.split-ledger { min-width: 240px; }
+.split-xpost { display: flex; flex-direction: column; gap: 4px; }
+.split-amount { width: 110px; text-align: right; }
+.split-amount.invalid { border-color: var(--danger, #c33); }
+.split-check { text-align: center; }
+.split-lines { font-size: 13px; }
+.split-lines tr + tr td { border-top: 1px solid var(--border, #ddd); }

@@ -138,6 +138,7 @@ pub fn void_statement(conn: &mut Connection, statement_id: i64, comment: &str) -
         if cp == "posted" && !is_mirror {
             undo_cross_posting_tx(&tx, id)?;
         }
+        crate::db::split::retire_mirrors_tx(&tx, id, "Source statement voided")?;
         delete_signatures_for_entry(&tx, id)?;
     }
     let reason = format!("Statement voided: {comment}");
@@ -615,7 +616,7 @@ fn ledger_name_of(conn: &Connection, guid: &str) -> Result<Option<String>> {
         .optional()?)
 }
 
-fn delete_signatures_for_entry(conn: &Connection, entry_id: i64) -> Result<()> {
+pub(crate) fn delete_signatures_for_entry(conn: &Connection, entry_id: i64) -> Result<()> {
     conn.execute("DELETE FROM transfer_signatures WHERE entry_id = ?1", [entry_id])?;
     Ok(())
 }
@@ -677,7 +678,7 @@ fn entry_is_linkable(conn: &Connection, entry_id: i64) -> Result<bool> {
 /// transfer / cross-posting partner is (the two share a narration and a linked
 /// pair, so editing one edits the other). The app's copy must never drift from
 /// what was pushed; the UI hides these actions, this is the backend's own check.
-fn ensure_not_pushed(conn: &Connection, entry_id: i64) -> Result<()> {
+pub(crate) fn ensure_not_pushed(conn: &Connection, entry_id: i64) -> Result<()> {
     let pushed: Option<i64> = conn
         .query_row(
             "SELECT id FROM ledger_entries
@@ -685,7 +686,8 @@ fn ensure_not_pushed(conn: &Connection, entry_id: i64) -> Result<()> {
                AND id IN (SELECT ?1
                           UNION SELECT contra_partner_id FROM ledger_entries WHERE id = ?1
                           UNION SELECT fund_transfer_partner_id FROM ledger_entries WHERE id = ?1
-                          UNION SELECT cross_post_partner_id FROM ledger_entries WHERE id = ?1)
+                          UNION SELECT cross_post_partner_id FROM ledger_entries WHERE id = ?1
+                          UNION SELECT mirror_entry_id FROM entry_splits WHERE entry_id = ?1)
              LIMIT 1",
             [entry_id],
             |r| r.get(0),
@@ -786,6 +788,11 @@ pub fn unlink_fund_transfer(conn: &Connection, entry_id: i64) -> Result<()> {
 /// stays in metadata and any waiting signature is dropped.
 pub fn clear_transfer_tag(conn: &mut Connection, entry_id: i64) -> Result<()> {
     ensure_not_pushed(conn, entry_id)?;
+    // A split entry returns to a normal, unclassified one (lines and the
+    // mirrors of cross-posted lines dropped).
+    if entry_facts(conn, entry_id)?.split {
+        return crate::db::split::clear_split(conn, entry_id);
+    }
     let (contra_status, ft_status, cp_status): (String, String, String) = conn.query_row(
         "SELECT contra_status, fund_transfer_status, cross_post_status
          FROM ledger_entries WHERE id = ?1",
@@ -1115,7 +1122,8 @@ const ENTRY_COLUMNS: &str =
      e.fund_transfer_status, e.fund_transfer_partner_id, e.metadata,
      (SELECT company FROM statements WHERE id = e.statement_id) AS company,
      e.cross_post_status, e.cross_post_partner_id, e.is_mirror, e.tally_voucher_id,
-     (SELECT overridden FROM statements WHERE id = e.statement_id) AS statement_overridden";
+     (SELECT overridden FROM statements WHERE id = e.statement_id) AS statement_overridden,
+     (SELECT COUNT(*) FROM entry_splits WHERE entry_id = e.id) AS split_count";
 
 /// Raw entry columns plus the two partner ids and metadata, to be hydrated
 /// (partner references and transfer detection) with a second pass.
@@ -1146,8 +1154,12 @@ fn read_raw_entry(r: &rusqlite::Row) -> rusqlite::Result<RawEntry> {
     let contra_status: String = r.get(17)?;
     let fund_transfer_status: String = r.get(19)?;
     let cross_post_status: String = r.get(23)?;
-    let entry_type =
-        effective_entry_type(&contra_status, &fund_transfer_status, &cross_post_status);
+    let split_count: i64 = r.get(28)?;
+    let entry_type = if split_count > 0 {
+        "split".into()
+    } else {
+        effective_entry_type(&contra_status, &fund_transfer_status, &cross_post_status)
+    };
     Ok(RawEntry {
         base: LedgerEntryRow {
             id: r.get(0)?,
@@ -1184,6 +1196,7 @@ fn read_raw_entry(r: &rusqlite::Row) -> rusqlite::Result<RawEntry> {
             company: r.get(22)?,
             statement_overridden: r.get::<_, i64>(27)? != 0,
             card_holder: card_holder_from_metadata(&metadata),
+            split_count,
         },
         contra_partner_id: r.get(18)?,
         fund_transfer_partner_id: r.get(20)?,
@@ -1488,9 +1501,11 @@ fn clause_predicate(c: &FilterClause) -> Result<(String, Vec<SqlValue>)> {
         )),
         "ledger" => Ok((
             "(e.debit_ledger_name LIKE ? OR e.credit_ledger_name LIKE ? \
-              OR e.debit_ledger_guid = ? OR e.credit_ledger_guid = ?)"
+              OR e.debit_ledger_guid = ? OR e.credit_ledger_guid = ? \
+              OR EXISTS (SELECT 1 FROM entry_splits sl WHERE sl.entry_id = e.id \
+                         AND (sl.ledger_name LIKE ? OR sl.ledger_guid = ?)))"
                 .into(),
-            vec![like(&c.value), like(&c.value), text(&c.value), text(&c.value)],
+            vec![like(&c.value), like(&c.value), text(&c.value), text(&c.value), like(&c.value), text(&c.value)],
         )),
         "type" => {
             let pred = match c.value.as_str() {
@@ -1501,8 +1516,10 @@ fn clause_predicate(c: &FilterClause) -> Result<(String, Vec<SqlValue>)> {
                     "(e.fund_transfer_status <> 'none' OR json_extract(e.metadata, '$.transferDetection.kind') = 'fundTransfer')"
                 }
                 "crossPosting" => "(e.cross_post_status <> 'none')",
+                "split" => "EXISTS (SELECT 1 FROM entry_splits sl WHERE sl.entry_id = e.id)",
                 "normal" => {
-                    "(e.contra_status = 'none' AND e.fund_transfer_status = 'none' AND e.cross_post_status = 'none')"
+                    "(e.contra_status = 'none' AND e.fund_transfer_status = 'none' AND e.cross_post_status = 'none' \
+                      AND NOT EXISTS (SELECT 1 FROM entry_splits sl WHERE sl.entry_id = e.id))"
                 }
                 other => return Err(Error::InvalidInput(format!("unknown type '{other}'"))),
             };
@@ -1887,6 +1904,11 @@ pub fn clear_counterpart(conn: &Connection, entry_id: i64) -> Result<()> {
 /// not an unresolved potential, not a pair-governed transfer / cross-posting
 /// source). A cross-posting mirror's external head stays editable here.
 fn ensure_open_settable(f: &EntryFacts) -> Result<()> {
+    if f.split {
+        return Err(Error::InvalidInput(
+            "this entry is split across several ledgers — edit its split lines".into(),
+        ));
+    }
     if f.debit_locked && f.credit_locked {
         return Err(Error::InvalidInput(
             "both ledgers are locked (merged contra) — unmerge to edit".into(),
@@ -1915,7 +1937,8 @@ pub fn set_narration(conn: &Connection, entry_id: i64, narration: &str) -> Resul
          SET narration = ?2
          WHERE id = ?1
             OR id = (SELECT COALESCE(fund_transfer_partner_id, cross_post_partner_id)
-                     FROM ledger_entries WHERE id = ?1)",
+                     FROM ledger_entries WHERE id = ?1)
+            OR id IN (SELECT mirror_entry_id FROM entry_splits WHERE entry_id = ?1 AND note = '')",
         params![entry_id, narration],
     )?;
     Ok(())
@@ -2197,24 +2220,26 @@ fn unmerge_contra_tx(tx: &Connection, survivor_id: i64) -> Result<()> {
 // --- Manual transaction-type conversion (Day Book) -------------------------
 
 /// Snapshot of an entry needed to validate/convert it.
-struct EntryFacts {
-    date: String,
-    amount: i64,
-    debit_locked: bool,
-    credit_locked: bool,
-    company: String,
-    contra_status: String,
-    fund_transfer_status: String,
-    cross_post_status: String,
-    deleted: bool,
-    is_mirror: bool,
+pub(crate) struct EntryFacts {
+    pub(crate) date: String,
+    pub(crate) amount: i64,
+    pub(crate) debit_locked: bool,
+    pub(crate) credit_locked: bool,
+    pub(crate) company: String,
+    pub(crate) contra_status: String,
+    pub(crate) fund_transfer_status: String,
+    pub(crate) cross_post_status: String,
+    pub(crate) deleted: bool,
+    pub(crate) is_mirror: bool,
+    /// Booked across split lines (`entry_splits`).
+    pub(crate) split: bool,
 }
 
-fn entry_facts(conn: &Connection, entry_id: i64) -> Result<EntryFacts> {
+pub(crate) fn entry_facts(conn: &Connection, entry_id: i64) -> Result<EntryFacts> {
     conn.query_row(
         "SELECT e.entry_date, e.amount, e.debit_locked, e.credit_locked, s.company,
                 e.contra_status, e.fund_transfer_status, e.cross_post_status, e.deleted,
-                e.is_mirror
+                e.is_mirror, EXISTS (SELECT 1 FROM entry_splits WHERE entry_id = e.id)
          FROM ledger_entries e JOIN statements s ON s.id = e.statement_id
          WHERE e.id = ?1",
         [entry_id],
@@ -2230,6 +2255,7 @@ fn entry_facts(conn: &Connection, entry_id: i64) -> Result<EntryFacts> {
                 cross_post_status: r.get(7)?,
                 deleted: r.get::<_, i64>(8)? != 0,
                 is_mirror: r.get::<_, i64>(9)? != 0,
+                split: r.get::<_, i64>(10)? != 0,
             })
         },
     )
@@ -2245,6 +2271,9 @@ fn ensure_convertible(f: &EntryFacts) -> Result<()> {
     }
     if f.is_mirror {
         return Err(Error::InvalidInput("a generated mirror entry cannot be re-typed".into()));
+    }
+    if f.split {
+        return Err(Error::InvalidInput("remove the split before re-typing the entry".into()));
     }
     if f.contra_status != "none" || f.fund_transfer_status != "none" || f.cross_post_status != "none"
     {
@@ -2392,7 +2421,7 @@ fn set_open_side(conn: &Connection, entry_id: i64, ledger: Option<(&str, &str)>)
 }
 
 /// The two ledgers of an intercompany link, as `(company, guid, name)` pairs.
-type LinkSide = (String, String, String);
+pub(crate) type LinkSide = (String, String, String);
 fn intercompany_link_sides(conn: &Connection, link_id: i64) -> Result<(LinkSide, LinkSide)> {
     conn.query_row(
         "SELECT company_a, ledger_a_guid, ledger_a_name,
@@ -2412,7 +2441,7 @@ fn intercompany_link_sides(conn: &Connection, link_id: i64) -> Result<(LinkSide,
 
 /// The link half belonging to `company`, and the other half. Errors if the
 /// link does not touch `company`.
-fn link_half_for(conn: &Connection, link_id: i64, company: &str) -> Result<(LinkSide, LinkSide)> {
+pub(crate) fn link_half_for(conn: &Connection, link_id: i64, company: &str) -> Result<(LinkSide, LinkSide)> {
     let (a, b) = intercompany_link_sides(conn, link_id)?;
     if a.0 == company {
         Ok((a, b))
@@ -2536,7 +2565,7 @@ fn set_pair_ledger(conn: &Connection, entry_id: i64, guid: &str, name: &str) -> 
 
 /// A synthetic, per-company statement that holds generated (mirror) entries, so
 /// they satisfy the `statement_id` FK and carry a company like any other row.
-fn get_or_create_generated_statement(conn: &Connection, company: &str) -> Result<i64> {
+pub(crate) fn get_or_create_generated_statement(conn: &Connection, company: &str) -> Result<i64> {
     let hash = format!("__generated__:{company}");
     if let Some(id) = conn
         .query_row("SELECT id FROM statements WHERE file_hash = ?1", [&hash], |r| r.get::<_, i64>(0))
@@ -2632,7 +2661,7 @@ pub fn convert_to_cross_posting(
 
 /// True if `guid` is a ledger of `company` that is an external head — i.e. not
 /// a bank/bank-OD ledger and not a Family Loans / Add-on Cards ledger.
-fn ledger_is_external(conn: &Connection, guid: &str, company: &str) -> Result<bool> {
+pub(crate) fn ledger_is_external(conn: &Connection, guid: &str, company: &str) -> Result<bool> {
     let row: Option<(bool, Option<String>, bool)> = conn
         .query_row(
             "SELECT is_bank, link_group, is_cash FROM tally_ledgers WHERE guid = ?1 AND company = ?2",
@@ -3282,7 +3311,7 @@ pub fn log_voucher(
     Ok(())
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     chrono::Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 

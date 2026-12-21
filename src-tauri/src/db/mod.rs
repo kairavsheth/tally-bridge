@@ -16,6 +16,7 @@ pub mod learn;
 pub mod mobile;
 pub mod mobile_match;
 mod migrations;
+pub mod split;
 pub mod store;
 pub mod trades;
 

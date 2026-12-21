@@ -163,7 +163,7 @@ pub fn parent_card_of(conn: &Connection, addon_ledger: &str) -> Result<Option<(S
 /// sign (credits positive, debits negative) — what pushing them would add to
 /// the ledger's Tally balance.
 pub fn pending_net(conn: &Connection, guid: &str) -> Result<i64> {
-    Ok(conn.query_row(
+    let whole: i64 = conn.query_row(
         "SELECT COALESCE(SUM(CASE WHEN credit_ledger_guid = ?1 THEN amount ELSE 0 END), 0)
               - COALESCE(SUM(CASE WHEN debit_ledger_guid = ?1 THEN amount ELSE 0 END), 0)
          FROM ledger_entries
@@ -171,7 +171,17 @@ pub fn pending_net(conn: &Connection, guid: &str) -> Result<i64> {
            AND (debit_ledger_guid = ?1 OR credit_ledger_guid = ?1)",
         [guid],
         |r| r.get(0),
-    )?)
+    )?;
+    // Split lines (e.g. a cross-posted line through this loan ledger) sit on
+    // the entry's open side: credited when the bank is debited.
+    let split: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(CASE WHEN e.debit_locked = 1 THEN l.amount ELSE -l.amount END), 0)
+         FROM entry_splits l JOIN ledger_entries e ON e.id = l.entry_id
+         WHERE l.ledger_guid = ?1 AND e.deleted = 0 AND e.tally_voucher_id IS NULL",
+        [guid],
+        |r| r.get(0),
+    )?;
+    Ok(whole + split)
 }
 
 #[cfg(test)]

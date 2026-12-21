@@ -33,7 +33,7 @@ import { Combobox, type ComboOption } from "../../components/Combobox";
 import { useDialogs } from "../../components/dialogs";
 import { Modal } from "../../components/Modal";
 import { MenuButton } from "../../components/Menu";
-import { formatDate, formatDateTime, signedRupee } from "../../lib/format";
+import { formatDate, formatDateTime, rupee, signedRupee } from "../../lib/format";
 import { ReviewLayout } from "../../components/ReviewLayout";
 import { SlotRow, slotAcceptable, slotPending } from "../../components/SlotReview";
 import { SuggestionChips } from "../../components/SuggestionChips";
@@ -44,6 +44,7 @@ import {
   bankReviewList,
   bankSimilarDecisions,
   bulkBankReview,
+  clearBankEntrySplit,
   bankTypeOptions,
   classifyBankEntries,
   convertBankEntry,
@@ -55,6 +56,7 @@ import {
   narrationFieldOptions,
   recordBankDecisions,
   restoreEntry,
+  setBankEntrySplit,
   unreviewBankSlots,
 } from "../../lib/ipc";
 import type {
@@ -73,6 +75,7 @@ import type {
   ReviewSlot,
   SlotDecision,
   SlotNeighbours,
+  SplitLineInput,
   StatusCount,
 } from "../../lib/types";
 import { MentionInput } from "./MentionInput";
@@ -88,6 +91,7 @@ import {
 } from "./filterQuery";
 import { PAGE_SIZE } from "./pagination";
 import { savedQueryStore, type SavedQuery } from "./savedQueries";
+import { SplitEditor } from "./SplitEditor";
 import { companyHue, typeRowClass } from "./transactionType";
 
 type Mode = "view" | "edit";
@@ -131,6 +135,7 @@ const TYPE_LABEL: Record<BankEntryType, string> = {
   cashContra: "Cash contra",
   fundTransfer: "Fund transfer",
   crossPosting: "Cross-posting",
+  split: "Split",
 };
 
 
@@ -559,6 +564,26 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
       () => unreviewBankSlots(e!.id, slot ? [slot] : []),
       slot ? "Reviewed mark removed — what it taught was reversed." : "All reviewed marks removed for this entry."
     );
+
+  // --- Split across ledgers ----------------------------------------------
+
+  const [splitOpen, setSplitOpen] = useState(false);
+  useEffect(() => setSplitOpen(false), [selected]);
+  const splittable = !!item && (item.entryType === "split" || (item.entryType === "normal" && item.status !== "potential"));
+  const saveSplit = async (lines: SplitLineInput[]) => {
+    const d = await setBankEntrySplit(e!.id, lines);
+    applyDetail(d);
+    setSplitOpen(false);
+    setNotice(`Split into ${lines.length} lines — reviewed.`);
+    return true;
+  };
+  const removeSplit = async () => {
+    const d = await clearBankEntrySplit(e!.id);
+    applyDetail(d);
+    setSplitOpen(false);
+    setNotice("Split removed — book the entry to one ledger again.");
+    return true;
+  };
 
   const rerun = () =>
     act(async () => {
@@ -1146,6 +1171,15 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
     <p class="placeholder">{loading ? "Loading…" : "Select an entry to review."}</p>
   ) : (
     <div class="review-entry">
+      {splitOpen && (
+        <SplitEditor
+          entry={e}
+          lines={detail?.splitLines ?? []}
+          onSave={saveSplit}
+          onRemove={item.entryType === "split" ? removeSplit : undefined}
+          onCancel={() => setSplitOpen(false)}
+        />
+      )}
       <div class="review-entry-head">
         <div>
           <div class="ri-title">
@@ -1199,6 +1233,27 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
         <>
           <h3 class="review-h">Classification</h3>
           <div class="slot-list">{rowSlots.map(renderSlot)}</div>
+          {!!detail?.splitLines.length && (
+            <table class="split-lines">
+              <tbody>
+                {detail.splitLines.map((l) => (
+                  <tr key={l.id}>
+                    <td>
+                      {l.linkId != null ? (
+                        <>
+                          {l.headName ?? "—"} <span class="hints">in {companyName(l.crossPostCompany)} · via {l.ledgerName}</span>
+                        </>
+                      ) : (
+                        l.ledgerName
+                      )}
+                      {l.note && <span class="hints"> · {l.note}</span>}
+                    </td>
+                    <td class="num">{rupee(l.amount)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </>
       )}
 
@@ -1231,6 +1286,15 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
                   title="More actions on this entry"
                   items={[
                     { label: "Re-classify", onSelect: rerun, title: "Re-classify the rows not yet reviewed" },
+                    ...(splittable
+                      ? [
+                          {
+                            label: item.entryType === "split" ? "Edit split…" : "Split across ledgers…",
+                            onSelect: () => setSplitOpen(true),
+                            title: "Book parts of this amount to different ledgers (a part can be cross-posted)",
+                          },
+                        ]
+                      : []),
                     {
                       label: "Un-review all",
                       onSelect: () => unreview(null),

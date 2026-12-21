@@ -24,7 +24,7 @@ use crate::learn::{self, Candidate, Config, Example};
 use crate::models::{
     BankBulkAction, BankBulkResult, BankBulkSkip, BankEntryReview, BankReviewItem, BankReviewPage,
     BankTypeOptions, EntryQuery, LedgerEntryRow, NarrationSegment, ReviewSlot, SeedImportReport, SeedInfo,
-    SimilarDecision, SimilarSource, SlotAssignment, SlotDecision, SlotNeighbours, SlotOptions, StatusCount,
+    SimilarDecision, SimilarSource, SlotAssignment, SlotDecision, SlotNeighbours, SlotOptions, SplitLineInput, StatusCount,
     TradeClassifyResult,
 };
 use crate::db::bank_classify::*;
@@ -120,7 +120,8 @@ fn entry_review(conn: &Connection, cache: &mut Cache, id: i64) -> Result<BankEnt
             .map(String::from)
             .collect()
     };
-    Ok(BankEntryReview { entry: l.row, item, options, partner, feasible_types: feasible })
+    let split_lines = if l.facts.kind == "split" { db::split::split_lines(conn, id)? } else { Vec::new() };
+    Ok(BankEntryReview { entry: l.row, item, options, partner, feasible_types: feasible, split_lines })
 }
 
 // --- Learning -------------------------------------------------------------------
@@ -244,6 +245,10 @@ fn confirm_implicit_type(conn: &mut Connection, id: i64) -> Result<()> {
     }
     if l.facts.potential || !defs.iter().filter(|d| d.master != Master::Type).all(reviewed) {
         return Ok(());
+    }
+    if l.facts.kind == "split" {
+        // A split is never taught as a type (it is entered, not proposed).
+        return mark_reviewed_plain(conn, id, tdef, "confirmed with the entry");
     }
     let cur = tdef.current.clone().map(|(id, name)| Candidate { id, name }).expect("type value");
     learn_and_mark(conn, &l, tdef, &Scope::of(&l.facts), Some(&cur), &cur, false, "confirmed with the entry")
@@ -649,7 +654,16 @@ fn record_one(conn: &mut Connection, cache: &mut Cache, id: i64, d: &SlotDecisio
             if chosen.id != l.facts.kind {
                 return Err(Error::InvalidInput("a type change is applied with Convert (change type)".into()));
             }
+            if l.facts.kind == "split" {
+                return mark_reviewed_plain(conn, id, &def, "kept");
+            }
             learn_and_mark(conn, &l, &def, &scope, auto_of(&existing).as_ref(), &chosen, d.via_chip, "kept")
+        }
+        Master::Split => {
+            if chosen.as_ref().map(|c| &c.id) != def.current.as_ref().map(|c| &c.0) {
+                return Err(Error::InvalidInput("change the split lines with Split… (edit split)".into()));
+            }
+            mark_reviewed_plain(conn, id, &def, "accepted")
         }
         Master::Entry => {
             let chosen = chosen.ok_or_else(|| Error::InvalidInput("choose the opposite entry".into()))?;
@@ -814,6 +828,9 @@ fn convert(
     if target == l.facts.kind {
         return Err(Error::InvalidInput("the entry already has this type".into()));
     }
+    if target == "split" {
+        return Err(Error::InvalidInput("split an entry with Split across ledgers…".into()));
+    }
     let pick = |slot: &str| decisions.iter().find(|d| d.slot == slot).and_then(|d| d.label_id.clone()).filter(|s| !s.is_empty());
     let target_company = pick("crossPostCompany");
     let opposite: Option<i64> = pick("opposite").and_then(|o| o.parse().ok());
@@ -914,6 +931,59 @@ fn convert(
     let mut out = TradeClassifyResult::default();
     classify_entry(conn, cache, id, false, &mut out)?;
     confirm_implicit_type(conn, id)
+}
+
+/// Split an entry across several counterpart ledgers (replacing any earlier
+/// split; a line may be cross-posted). Saving the split is the review: the
+/// type and the lines are marked reviewed (nothing is taught — a split is the
+/// user's own entry), the narration keeps its own review.
+#[tauri::command]
+pub async fn set_bank_entry_split(state: State<'_, AppState>, entry_id: i64, lines: Vec<SplitLineInput>) -> Result<BankEntryReview> {
+    with_db(&state, |conn| {
+        let mut cache = Cache::default();
+        save_split(conn, &mut cache, entry_id, &lines)?;
+        entry_review(conn, &mut cache, entry_id)
+    })
+}
+
+fn save_split(conn: &mut Connection, cache: &mut Cache, id: i64, lines: &[SplitLineInput]) -> Result<()> {
+    let l = load(conn, id)?;
+    if read_only(&l) {
+        return Err(Error::InvalidInput("this entry is read-only (pushed or deleted)".into()));
+    }
+    db::split::set_split(conn, id, lines)?;
+    let keep_narration = db::learn::assignment(conn, DOMAIN, id, "narration")?;
+    db::learn::clear_assignments(conn, DOMAIN, id)?;
+    if let Some(n) = keep_narration.filter(|n| n.state == "reviewed") {
+        db::learn::upsert_assignment(conn, DOMAIN, &n)?;
+    }
+    let nl = load(conn, id)?;
+    for def in dc::slots(&nl.facts).into_iter().filter(|d| matches!(d.master, Master::Type | Master::Split)) {
+        mark_reviewed_plain(conn, id, &def, "split by you")?;
+    }
+    let mut out = TradeClassifyResult::default();
+    classify_entry(conn, cache, id, false, &mut out)
+}
+
+/// Undo a split: the entry is a normal one again, to classify.
+#[tauri::command]
+pub async fn clear_bank_entry_split(state: State<'_, AppState>, entry_id: i64) -> Result<BankEntryReview> {
+    with_db(&state, |conn| {
+        let mut cache = Cache::default();
+        let l = load(conn, entry_id)?;
+        if read_only(&l) {
+            return Err(Error::InvalidInput("this entry is read-only (pushed or deleted)".into()));
+        }
+        db::split::clear_split(conn, entry_id)?;
+        let keep_narration = db::learn::assignment(conn, DOMAIN, entry_id, "narration")?;
+        db::learn::clear_assignments(conn, DOMAIN, entry_id)?;
+        if let Some(n) = keep_narration.filter(|n| n.state == "reviewed") {
+            db::learn::upsert_assignment(conn, DOMAIN, &n)?;
+        }
+        let mut out = TradeClassifyResult::default();
+        classify_entry(conn, &mut cache, entry_id, false, &mut out)?;
+        entry_review(conn, &mut cache, entry_id)
+    })
 }
 
 /// Remove the "reviewed" mark from slots (all when `slots` is empty): their
@@ -1120,6 +1190,73 @@ mod tests {
         let d = SlotDecision { slot: slot.into(), label_id: Some(label.into()), label_name: None, via_chip: chip };
         record_one(conn, &mut Cache::default(), id, &d).unwrap();
         confirm_implicit_type(conn, id).unwrap();
+    }
+
+    #[test]
+    fn a_split_with_a_cross_posted_line_is_reviewed_by_saving_and_pushes_with_its_mirror() {
+        use crate::models::SplitCrossPost;
+        let mut conn = setup();
+        // A deposit: rent + a share another company owes for.
+        import(&mut conn, "h1", &[("NEFT TENANT RENT AND DEPOSIT", 50_000)]);
+        classify_all(&mut conn);
+        let id = id_of(&conn, "NEFT TENANT RENT AND DEPOSIT");
+        let line = |guid: Option<&str>, amount: i64, cp: Option<(&str, &str)>| SplitLineInput {
+            ledger_guid: guid.map(String::from),
+            amount,
+            note: String::new(),
+            cross_post: cp.map(|(p, h)| SplitCrossPost { pair_guid: p.into(), head_guid: h.into() }),
+        };
+        let mut cache = Cache::default();
+        // Validation: two lines at least, adding up, own external ledgers.
+        assert!(save_split(&mut conn, &mut cache, id, &[line(Some("rent-a"), 50_000, None)]).is_err());
+        assert!(save_split(&mut conn, &mut cache, id, &[line(Some("rent-a"), 30_000, None), line(Some("food-a"), 10_000, None)]).is_err());
+        assert!(save_split(&mut conn, &mut cache, id, &[line(Some("rent-a"), 30_000, None), line(Some("fam-a"), 20_000, None)]).is_err());
+        assert!(save_split(&mut conn, &mut cache, id, &[line(Some("rent-a"), 30_000, None), line(None, 20_000, Some(("fam-a", "rent-a")))]).is_err());
+
+        save_split(&mut conn, &mut cache, id, &[line(Some("rent-a"), 30_000, None), line(None, 20_000, Some(("fam-a", "exp-b")))]).unwrap();
+        let r = review(&conn, id);
+        assert_eq!(r.entry.entry_type, "split");
+        assert_eq!(r.entry.status, "valid");
+        assert_eq!(r.entry.credit_ledger_guid, None, "the open side is carried by the lines");
+        assert_eq!(r.split_lines.len(), 2);
+        let cp = &r.split_lines[1];
+        assert_eq!((cp.ledger_guid.as_str(), cp.cross_post_company.as_deref(), cp.head_guid.as_deref()), ("fam-a", Some("Company B"), Some("exp-b")));
+        // Type and lines are reviewed by the save; only the narration is left.
+        assert_eq!(slot(&r, "splitLines").state.as_deref(), Some("reviewed"));
+        assert!(!r.item.slots.iter().any(|s| s.field == "counterLedger"));
+        assert_ne!(r.item.status, "reviewed");
+        let mirror = cp.mirror_entry_id.unwrap();
+        let m = store::get_entry(&conn, mirror).unwrap().unwrap();
+        assert!(m.is_mirror);
+        assert_eq!((m.company.as_str(), m.amount), ("Company B", 20_000));
+        // Deposit: the loan from A sits on the bank's (debit) side, the head is credited.
+        assert_eq!((m.debit_ledger_guid.as_deref(), m.credit_ledger_guid.as_deref()), (Some("fam-b"), Some("exp-b")));
+        assert_eq!(crate::db::intercompany::pending_net(&conn, "fam-a").unwrap(), 20_000);
+        // The counterpart can't be set behind the split's back.
+        assert!(store::set_counterpart(&conn, id, "food-a", "Food Exps").is_err());
+
+        // Push gate: held back (and its mirror with it) until the narration is accepted.
+        assert!(dbd::unreviewed(&conn, &[id, mirror]).unwrap().len() == 2);
+        decide_one(&mut conn, id, "narration", "stmt", false);
+        assert_eq!(review(&conn, id).item.status, "reviewed");
+        assert!(dbd::unreviewed(&conn, &[id, mirror]).unwrap().is_empty());
+        // Re-classifying never re-proposes a type for a split.
+        classify_entry(&conn, &mut Cache::default(), id, true, &mut TradeClassifyResult::default()).unwrap();
+        assert_eq!(review(&conn, id).item.status, "reviewed");
+
+        // Re-splitting replaces the lines and retires the old mirror.
+        save_split(&mut conn, &mut cache, id, &[line(Some("rent-a"), 25_000, None), line(Some("food-a"), 25_000, None)]).unwrap();
+        assert!(store::get_entry(&conn, mirror).unwrap().unwrap().deleted);
+        assert_eq!(crate::db::intercompany::pending_net(&conn, "fam-a").unwrap(), 0);
+
+        // Change type → Normal removes the split: a normal entry to classify
+        // again (the classifier may propose a counterpart — never reviewed).
+        convert(&mut conn, &mut cache, id, "normal", &[], false).unwrap();
+        let r = review(&conn, id);
+        assert_eq!(r.entry.entry_type, "normal");
+        assert!(r.split_lines.is_empty());
+        assert_ne!(slot(&r, "counterLedger").state.as_deref(), Some("reviewed"));
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM entry_splits", [], |x| x.get::<_, i64>(0)).unwrap(), 0);
     }
 
     #[test]

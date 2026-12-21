@@ -19,7 +19,7 @@ use tauri::State;
 
 use crate::db::{cache, store};
 use crate::error::{Error, Result};
-use crate::models::{LedgerEntryRow, PushSummary, VoucherResult};
+use crate::models::{LedgerEntryRow, PushSummary, SplitLine, VoucherResult};
 use crate::state::AppState;
 use crate::tally::{xml, LiveMasters, MasterSet};
 use crate::vouchers;
@@ -55,12 +55,30 @@ struct Pending {
     entry: LedgerEntryRow,
     debit_money: bool,
     credit_money: bool,
+    /// A split entry's lines (empty otherwise).
+    splits: Vec<SplitLine>,
 }
 
 /// Render an entry with its ledgers' **current** names from the live snapshot
 /// (the stored names are display labels only).
 fn render_live(p: &Pending, live: &LiveMasters) -> Result<vouchers::RenderedVoucher> {
     let mut entry = p.entry.clone();
+    if !p.splits.is_empty() {
+        let (guid, name, money) = if entry.debit_locked {
+            (&entry.debit_ledger_guid, &mut entry.debit_ledger_name, p.debit_money)
+        } else {
+            (&entry.credit_ledger_guid, &mut entry.credit_ledger_name, p.credit_money)
+        };
+        let guid = guid.as_deref().filter(|g| !g.is_empty()).ok_or_else(|| {
+            Error::InvalidInput(format!("entry {} has no bank ledger", p.entry.id))
+        })?;
+        *name = Some(live.ledger(guid)?.to_string());
+        let mut lines = p.splits.clone();
+        for l in &mut lines {
+            l.ledger_name = live.ledger(&l.ledger_guid)?.to_string();
+        }
+        return vouchers::render_split_message(&entry, money, &lines);
+    }
     for (guid, name) in [
         (&entry.debit_ledger_guid, &mut entry.debit_ledger_name),
         (&entry.credit_ledger_guid, &mut entry.credit_ledger_name),
@@ -116,7 +134,8 @@ pub async fn push_vouchers(
             // The voucher type depends on both ledgers' group roles.
             let debit_money = ledger_is_money(conn, entry.debit_ledger_guid.as_deref())?;
             let credit_money = ledger_is_money(conn, entry.credit_ledger_guid.as_deref())?;
-            pending.push(Pending { entry, debit_money, credit_money });
+            let splits = if entry.split_count > 0 { crate::db::split::split_lines(conn, entry.id)? } else { Vec::new() };
+            pending.push(Pending { entry, debit_money, credit_money, splits });
         }
         pending
     };
