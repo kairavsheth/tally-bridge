@@ -281,6 +281,12 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // A notice (not an error) clears itself, so the grid's toast never lingers.
+  useEffect(() => {
+    if (!notice) return;
+    const t = setTimeout(() => setNotice(null), 4000);
+    return () => clearTimeout(t);
+  }, [notice]);
   const [recent, setRecent] = useState<SavedQuery[]>([]);
   const [starred, setStarred] = useState<SavedQuery[]>([]);
   // Bulk selection: ticked entries, or every entry the filter matches.
@@ -850,8 +856,8 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
 
   /** ✓ on a row: accept what it shows, then move to the next row needing work.
    *  A row with a disagreement or a waiting transfer opens instead. */
-  const rowAccept = async (r: LedgerEntryRow) => {
-    const it = reviewMap[r.id];
+  const rowAccept = async (r: LedgerEntryRow, fresh?: BankReviewItem) => {
+    const it = fresh ?? reviewMap[r.id];
     if (!it || r.deleted || r.tallyVoucherId) return;
     if (needsOpen(it)) return openDrawer(r.id);
     const decisions = acceptDecisions(it);
@@ -881,11 +887,24 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
   };
 
   /** The inline narration committed (blank = keep the statement narration). */
-  const rowNarration = async (r: LedgerEntryRow, slot: ReviewSlot, text: string) => {
+  const rowNarration = async (r: LedgerEntryRow, slot: ReviewSlot, text: string): Promise<BankEntryReview | null> => {
     const t = text.trim();
     const id = t ? `n:${t}` : "stmt";
-    if (id === slot.currentId) return;
-    await rowDecide(r.id, [{ slot: slot.slot, labelId: id, labelName: t, viaChip: false }], "Narration saved.");
+    if (id === slot.currentId) return null;
+    return rowDecide(r.id, [{ slot: slot.slot, labelId: id, labelName: t, viaChip: false }], "Narration saved.");
+  };
+
+  /** Ctrl+A on a grid row: save a narration being typed, then accept the row. */
+  const rowSaveAccept = async (r: LedgerEntryRow, narrInput?: HTMLInputElement) => {
+    if (rowBusy === r.id) return;
+    const it = reviewMap[r.id];
+    const slot = it?.slots.find((x) => !x.hidden && x.field === "narration");
+    let fresh: BankEntryReview | null = null;
+    if (narrInput && slot) {
+      narrInput.dataset.committed = "1"; // its blur must not save it again
+      fresh = await rowNarration(r, slot, narrInput.value);
+    }
+    await rowAccept(fresh?.entry ?? r, fresh?.item);
   };
 
   const openDrawer = (id: number) => {
@@ -923,6 +942,26 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
     if (ev.key === "Escape" && view === "grid" && drawer && !typing) {
       ev.preventDefault();
       closeDrawer();
+      return;
+    }
+    // Ctrl+A in the grid: save and accept the active row, even from its ledger picker.
+    if (
+      view === "grid" &&
+      ev.ctrlKey &&
+      !ev.altKey &&
+      !ev.shiftKey &&
+      (ev.key === "a" || ev.key === "A") &&
+      !t.closest(".query-bar, .dg-drawer, .modal-overlay, textarea") &&
+      mode === "view" &&
+      !change &&
+      !busy
+    ) {
+      const rowId = Number(t.closest<HTMLElement>(".dg-row")?.dataset.entry ?? selected);
+      const r = rows.find((x) => x.id === rowId);
+      if (r) {
+        ev.preventDefault();
+        rowSaveAccept(r);
+      }
       return;
     }
     if (change && ev.key === "Enter" && !typing && !t.closest("button")) {
@@ -1341,8 +1380,20 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
           }}
           onChange={(v) => rowLedger(r, slot, v, opts.find((o) => o.value === v)?.label ?? v)}
         />
-        {auto && <span class="dg-conf" title={slot.reason ?? "Filled in by the classifier"}>auto · {Math.round(slot.confidence * 100)}%</span>}
-        {slot.state === "conflict" && <span class="dg-conf warn" title={slot.reason ?? ""}>disagrees</span>}
+        {auto && (
+          <span
+            class="dg-conf"
+            title={`Filled in by the classifier · ${Math.round(slot.confidence * 100)}% sure${slot.reason ? `\n${slot.reason}` : ""}`}
+            aria-label={`Auto, ${Math.round(slot.confidence * 100)}% confidence`}
+          >
+            ✦
+          </span>
+        )}
+        {slot.state === "conflict" && (
+          <span class="dg-conf warn" title={`Disagrees with the classifier${slot.reason ? `\n${slot.reason}` : ""}`} aria-label="Disagrees with the classifier">
+            !
+          </span>
+        )}
       </div>
     );
   };
@@ -1362,7 +1413,11 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
           placeholder={r.statementNarration ? "(statement narration)" : "Narration…"}
           title={r.statementNarration ? `Blank keeps the statement narration: ${r.statementNarration}` : undefined}
           onKeyDown={(ev) => {
-            if (ev.key === "Enter") {
+            if (ev.ctrlKey && (ev.key === "a" || ev.key === "A")) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              rowSaveAccept(r, ev.target as HTMLInputElement);
+            } else if (ev.key === "Enter") {
               ev.preventDefault();
               (ev.target as HTMLInputElement).blur();
             } else if (ev.key === "Escape") {
@@ -1370,15 +1425,20 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
               (ev.target as HTMLInputElement).blur();
             }
           }}
-          onBlur={(ev) => slot && rowNarration(r, slot, (ev.target as HTMLInputElement).value)}
+          onBlur={(ev) => {
+            const el = ev.target as HTMLInputElement;
+            if (el.dataset.committed) delete el.dataset.committed;
+            else if (slot) rowNarration(r, slot, el.value);
+          }}
         />
       </div>
     );
   };
 
   const grid = (
-    <div class="dg-scroll" ref={scrollRef}>
+    <div class="dg-grid">
       {bulkBar}
+      <div class="dg-scroll" ref={scrollRef}>
       <table class="dg-table">
         <colgroup>
           <col class="c-check" />
@@ -1416,11 +1476,10 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
                 data-entry={r.id}
                 tabIndex={r.id === selected ? 0 : -1}
                 aria-selected={r.id === selected}
-                class={`dg-row ${typeRowClass(r.entryType)}${r.id === selected ? " active" : ""}${r.deleted ? " row-skip" : ""}${
+                class={`dg-row dg-st-${st} ${typeRowClass(r.entryType)}${r.id === selected ? " active" : ""}${r.deleted ? " row-skip" : ""}${
                   matchAll || checked.has(r.id) ? " checked" : ""
                 }`}
                 onClick={() => select(r.id)}
-                onDblClick={() => openDrawer(r.id)}
               >
                 <td>
                   <input
@@ -1499,6 +1558,7 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
         <p class="placeholder review-empty">{loading ? "Classifying…" : "Nothing matches the filter — all caught up?"}</p>
       )}
       {rows.length < total && <p class="hints review-more">{loading ? "Loading…" : `${total - rows.length} more — scroll`}</p>}
+      </div>
     </div>
   );
 
@@ -1561,11 +1621,24 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
         extraTerms={REVIEW_TERMS}
       />
       {tabs}
-      {(error || notice) && view === "grid" && !drawer && (
-        <div class="dg-msg">{error ? <span class="error inline">{error}</span> : <span class="success inline">{notice}</span>}</div>
-      )}
       {view === "grid" ? (
         <div class={`dg-wrap${drawerPane ? (pinned ? " with-pinned" : " with-drawer") : ""}`}>
+          {(error || notice) && !drawer && (
+            // Floats over the grid (never pushes the table down); a notice fades on its own.
+            <div class={`dg-toast${error ? " err" : ""}`} role={error ? "alert" : "status"}>
+              <span>{error ?? notice}</span>
+              <button
+                class="icon-btn"
+                title="Dismiss"
+                onClick={() => {
+                  setError(null);
+                  setNotice(null);
+                }}
+              >
+                ✕
+              </button>
+            </div>
+          )}
           {grid}
           {drawerPane}
         </div>

@@ -4386,13 +4386,31 @@ button.primary.danger-bg {
   display: flex;
   gap: 10px;
 }
-.dg-scroll {
+.dg-grid {
   flex: 1;
   min-width: 0;
-  overflow: auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   border: 1px solid var(--line);
   border-radius: 6px;
   background: #fff;
+  overflow: hidden;
+}
+/* The bulk bar sits above the scroller (not inside it), so the sticky column
+   header can never slide over it. */
+.classify-bank .dg-grid > .bank-bulk {
+  position: static;
+  flex: none;
+  min-height: 34px; /* same height selected or not: the table never moves */
+  flex-wrap: nowrap;
+  overflow-x: auto;
+}
+.dg-scroll {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
 }
 .dg-table {
   width: 100%;
@@ -4452,18 +4470,59 @@ button.primary.danger-bg {
 .dg-row {
   cursor: default;
 }
+/* Status colours: a left stripe + a faint tint, so done vs pending reads at a glance. */
+.dg-row > td:first-child {
+  box-shadow: inset 4px 0 0 transparent;
+}
+.dg-row.dg-st-toAssign {
+  background: #fff6f0;
+}
+.dg-row.dg-st-toAssign > td:first-child {
+  box-shadow: inset 4px 0 0 #f0a477;
+}
+.dg-row.dg-st-toReview {
+  background: #fffbea;
+}
+.dg-row.dg-st-toReview > td:first-child {
+  box-shadow: inset 4px 0 0 #e6c650;
+}
+.dg-row.dg-st-potential,
+.dg-row.dg-st-unclassified {
+  background: #f5f8fd;
+}
+.dg-row.dg-st-potential > td:first-child,
+.dg-row.dg-st-unclassified > td:first-child {
+  box-shadow: inset 4px 0 0 #9db7dc;
+}
+.dg-row.dg-st-reviewed {
+  background: #f1faf4;
+}
+.dg-row.dg-st-reviewed > td:first-child {
+  box-shadow: inset 4px 0 0 #5fb37e;
+}
+.dg-row.dg-st-pushed {
+  background: #f7f7f3;
+  color: #6b7280;
+}
+.dg-row.dg-st-pushed > td:first-child {
+  box-shadow: inset 4px 0 0 #b9b8ad;
+}
+.dg-row.dg-st-deleted > td:first-child {
+  box-shadow: inset 4px 0 0 #d9a3a3;
+}
 .dg-row:hover {
-  background: #faf9f2;
+  filter: brightness(0.985);
 }
 .dg-row.active {
-  background: #eef6f5;
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 .dg-row:focus {
-  outline: none;
-  box-shadow: inset 3px 0 0 var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 .dg-row.checked {
-  background: #fff8e0;
+  background: #eaf2ff;
 }
 .dg-date {
   white-space: nowrap;
@@ -4499,8 +4558,12 @@ button.primary.danger-bg {
 }
 .dg-ledger {
   display: flex;
-  flex-direction: column;
-  gap: 1px;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.dg-ledger > :first-child {
+  flex: 1;
   min-width: 0;
 }
 .dg-ledger input,
@@ -4511,12 +4574,17 @@ button.primary.danger-bg {
   font-size: 13px;
 }
 .dg-conf {
-  font-size: 10px;
-  color: #7a5b00;
+  flex: none;
+  width: 14px;
+  text-align: center;
+  font-size: 11px;
+  line-height: 1;
+  color: #b08900;
+  cursor: help;
 }
 .dg-conf.warn {
   color: #b00020;
-  font-weight: 600;
+  font-weight: 700;
 }
 .dg-ro {
   display: block;
@@ -4556,8 +4624,34 @@ button.primary.danger-bg {
   height: 24px;
   margin-left: 4px;
 }
-.dg-msg {
-  flex: none;
+/* Grid messages float over the bottom of the table: they never move rows. */
+.dg-toast {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 5;
+  max-width: min(520px, 70%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 12px;
+  border-radius: 6px;
+  font-size: 13px;
+  background: #e8f6ee;
+  color: #166534;
+  border: 1px solid #b7e2c7;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12);
+  pointer-events: auto;
+}
+.dg-toast.err {
+  background: #fdecec;
+  color: #8a1c1c;
+  border-color: #f0bcbc;
+}
+.dg-toast .icon-btn {
+  width: 22px;
+  height: 22px;
 }
 
 /* The entry drawer: over the grid, or pinned beside it. */

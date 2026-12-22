@@ -1941,7 +1941,13 @@ signed amount · an **inline ledger picker** for the counterpart / cash ledger
 narration · one status word · ✓ (accept what the row shows, then the next
 row needing work) or **Open** (a disagreement, a proposed type change, a
 waiting transfer, or an empty non-ledger slot). Keys ↑/↓ row, Enter open, A
-accept, L ledger, N narration, Space select. **Enter / ⋯ opens the entry in a
+accept, **Ctrl+A** save + accept the active row (even while typing its
+narration or in its ledger picker), L ledger, N narration, Space select; a
+click only selects (no double-click open). Rows are tinted + left-striped by
+status (`dg-st-<status>`); an auto-filled ledger shows a small ✦ (confidence
++ reason on hover). Messages float as a toast over the grid (`dg-toast`, a
+notice fades after 4 s) and the bulk bar sits above the scroller, so neither
+moves the table. **Enter / ⋯ opens the entry in a
 drawer** over the grid (or **pinned beside** it, `classifyBank.drawerPinned`)
 with every row, the type change, ⋯ More (Re-classify, Un-review all, Delete…)
 and the statement row / similar decisions in a collapsible section. The
