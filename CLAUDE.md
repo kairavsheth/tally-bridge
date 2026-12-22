@@ -1938,7 +1938,8 @@ import assign nothing — the expense import will become pure matching).
 
 
 **Two views** (`classifyBank.view`, browser storage): the **grid** (default) —
-one compact row per entry: date · payee (the cleaned **counterparty**,
+one compact row per entry: date · **account** (the bank ledger; a transfer
+shows its route "HDFC → ICICI") · payee (the cleaned **counterparty**,
 `LedgerEntryRow.counterparty` from `daybook::narration::parse` on the
 preserved statement narration; the raw narration small underneath) · company ·
 signed amount · an **inline ledger picker** for the counterpart / cash ledger
@@ -1960,6 +1961,18 @@ and the statement row / similar decisions in a collapsible section. The
 column over the entry when the window is too narrow for three columns).
 Status tabs (Needs you · Needs ledger · Check · Waiting · Done · Pushed · All,
 counts before the status filter) replace the review chips.
+**Two-sided transfers fold to one row** (`pairTransfers`, frontend only): a
+linked fund transfer whose other side is loaded too, and a potential contra /
+fund transfer whose opposite is loaded and proposes it back, show as one row
+led by the withdrawal side — route "from → to", both companies, a neutral
+"⇄ amount", the more urgent status of the two, and **⇄ 2 entries** to expand
+both sides; ✓ accepts both, **Link as contra / fund transfer** picks the
+opposite on a potential pair. A decision on one side re-reads the other
+(`syncLinked`; a side a contra merge superseded drops out). The drawer header
+and the source column name the account (`EntryDetail.account` /
+`.statement`: ledger ····tail, company, statement file + period), the linked
+entry's too. Bulk actions keep the selection afterwards — only **Accept all**
+clears it.
 - **Entity** = an imported `ledger_entries` row (`is_mirror = 0`), learner
   domain `daybook`. **Slots** by type (`daybook::classify::slots`): `type`
   (always), then normal → `counterLedger`; cash contra → `cashLedger`; contra
