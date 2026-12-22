@@ -1,6 +1,6 @@
 [package]
 name = "tally-bridge"
-version = "1.0.0"
+version = "1.0.1"
 description = "Import bank statement CSVs, classify transactions, and create Tally vouchers via the local XML API"
 edition = "2021"
 rust-version = "1.77"
