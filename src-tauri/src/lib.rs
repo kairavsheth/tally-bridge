@@ -47,6 +47,9 @@ pub use error::{Error, Result};
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        // In-app updates (Settings › Updates; see `src/lib/updater.ts`).
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(state::AppState::new())
         .setup(|app| {
             use tauri::Manager;

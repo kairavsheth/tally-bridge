@@ -36,6 +36,7 @@ import { HomeView } from "./features/home/HomeView";
 import { StatementsView } from "./features/import/StatementsView";
 import { PhoneTransactionsView } from "./features/mobile/PhoneTransactionsView";
 import { refreshAttention, sectionBadges, startAttentionMonitor, useAttention } from "./lib/attention";
+import { dismissUpdate, startUpdateMonitor, useUpdater } from "./lib/updater";
 
 /** Pages of the four sections. */
 type Screen =
@@ -286,6 +287,12 @@ export function App() {
   }, [screen]);
   const badges = sectionBadges(att);
 
+  // Updates: a quiet check shortly after launch, then every 6 hours (unless
+  // turned off in Settings › Updates); a newer release raises the strip below.
+  const upd = useUpdater();
+  useEffect(() => startUpdateMonitor(), []);
+  const showUpdate = !!upd.update && upd.update.version !== upd.dismissed && !upd.installing;
+
   // Tally status: launch-check once, then re-check every 2 minutes / on focus.
   const tm = useTallyMonitor();
   useEffect(() => {
@@ -450,6 +457,17 @@ export function App() {
             Review
           </button>
           <button class="link-btn" onClick={dismissIntercompanyAlert} title="Hide until the mismatch changes">
+            Dismiss
+          </button>
+        </div>
+      )}
+      {showUpdate && upd.update && (
+        <div class="app-alert info" role="status">
+          <span>Tally Bridge {upd.update.version} is available (you have {upd.current ?? "an older version"}).</span>
+          <button class="link-btn" onClick={() => goSettings("updates")}>
+            Review and install
+          </button>
+          <button class="link-btn" onClick={dismissUpdate} title="Hide until the next version">
             Dismiss
           </button>
         </div>
