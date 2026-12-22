@@ -13,6 +13,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("sql/0003_addon_parent_card.sql"),
     include_str!("sql/0004_mobile_sync.sql"),
     include_str!("sql/0005_trade_counterparty.sql"),
+    include_str!("sql/0006_entry_splits.sql"),
 ];
 
 pub fn apply(conn: &Connection) -> Result<()> {

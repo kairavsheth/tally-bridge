@@ -12,6 +12,7 @@ import type {
   BackupResult,
   RestoreResult,
   BankEntryReview,
+  SplitLineInput,
   BankEntryType,
   BankReviewPage,
   BankTypeOptions,
@@ -847,6 +848,17 @@ export function convertBankEntry(
   viaChip: boolean
 ): Promise<BankEntryReview> {
   return invoke("convert_bank_entry", { entryId, targetType, decisions, viaChip });
+}
+
+/** Split an entry across several ledgers (replaces any earlier split; saving
+ *  reviews the lines). */
+export function setBankEntrySplit(entryId: number, lines: SplitLineInput[]): Promise<BankEntryReview> {
+  return invoke("set_bank_entry_split", { entryId, lines });
+}
+
+/** Undo a split: a normal entry to classify again. */
+export function clearBankEntrySplit(entryId: number): Promise<BankEntryReview> {
+  return invoke("clear_bank_entry_split", { entryId });
 }
 
 export function unreviewBankSlots(entryId: number, slots: string[]): Promise<BankEntryReview> {

@@ -346,7 +346,7 @@ export interface LedgerEntryRow {
   isMirror: boolean;
   /** Set once pushed to Tally as a voucher; the row becomes read-only. */
   tallyVoucherId: string | null;
-  /** Effective kind: normal | contra | fundTransfer | crossPosting. */
+  /** Effective kind: normal | contra | fundTransfer | crossPosting | split. */
   entryType: string;
   /** Original detection, preserved even if the tag was cleared. */
   transferDetection: TransferDetection | null;
@@ -365,6 +365,35 @@ export interface LedgerEntryRow {
   cardHolder?: string | null;
   /** Cleaned payee parsed from the statement narration ("Swiggy"). */
   counterparty?: string | null;
+  /** How many split lines the entry is booked across (0 = not split). */
+  splitCount?: number;
+}
+
+/** One line of a split entry (a counterpart ledger and its share). A
+ *  cross-posted line books to our half of an intercompany link; its mirror
+ *  books the amount against `head*` in `crossPostCompany`. */
+export interface SplitLine {
+  id: number;
+  lineNo: number;
+  ledgerGuid: string;
+  ledgerName: string;
+  /** Positive paise. */
+  amount: number;
+  note: string;
+  linkId: number | null;
+  crossPostCompany: string | null;
+  headGuid: string | null;
+  headName: string | null;
+  mirrorEntryId: number | null;
+}
+
+/** A split line as the editor saves it: an own-company ledger, or a
+ *  cross-posting (the link by our half's ledger GUID + the head there). */
+export interface SplitLineInput {
+  ledgerGuid: string | null;
+  amount: number;
+  note: string;
+  crossPost: { pairGuid: string; headGuid: string } | null;
 }
 
 /** One imported statement (Bank › Statements). */
@@ -1669,7 +1698,7 @@ export interface IpoCreateResult {
 // --- Classify Bank (bank-entry auto-classifier) -----------------------------
 
 /** A bank entry's transaction type. */
-export type BankEntryType = "normal" | "contra" | "cashContra" | "fundTransfer" | "crossPosting";
+export type BankEntryType = "normal" | "contra" | "cashContra" | "fundTransfer" | "crossPosting" | "split";
 
 export type BankReviewStatus =
   | "unclassified"
@@ -1717,6 +1746,8 @@ export interface BankEntryReview {
   /** The linked transfer partner / cross-posting mirror / merged contra side. */
   partner: LedgerEntryRow | null;
   feasibleTypes: BankEntryType[];
+  /** The entry's split lines (empty unless it is split). */
+  splitLines: SplitLine[];
 }
 
 /** What a type change would need, pre-decided by the classifier. */

@@ -13,7 +13,7 @@
 pub mod trade;
 
 use crate::error::{Error, Result};
-use crate::models::LedgerEntryRow;
+use crate::models::{LedgerEntryRow, SplitLine};
 use crate::tally::xml;
 
 /// A rendered voucher ready to post: the stable remote id (idempotency key)
@@ -74,6 +74,39 @@ pub fn render_tally_message(
     Ok(RenderedVoucher { remote_id, message })
 }
 
+/// Render a **split** entry: the bank line for the full amount against one
+/// line per split line (ledger names as given — the caller resolves them
+/// live), in one voucher. The counterpart lines are never money (external
+/// heads or a cross-posted line's loan ledger), so the type follows the bank
+/// side alone: a deposit is a Receipt, a withdrawal a Payment (an OD bank: a
+/// Journal).
+pub fn render_split_message(entry: &LedgerEntryRow, bank_money: bool, lines: &[SplitLine]) -> Result<RenderedVoucher> {
+    let bank_debit = entry.debit_locked;
+    let bank = if bank_debit { &entry.debit_ledger_name } else { &entry.credit_ledger_name };
+    let bank = bank.as_deref().filter(|s| !s.is_empty()).ok_or_else(|| {
+        Error::InvalidInput(format!("entry {} has no bank ledger", entry.id))
+    })?;
+    if lines.len() < 2 {
+        return Err(Error::InvalidInput(format!("entry {} has no split lines", entry.id)));
+    }
+    let total: i64 = lines.iter().map(|l| l.amount).sum();
+    if total != entry.amount {
+        return Err(Error::InvalidInput(format!(
+            "entry {}: the split lines don't add up to the entry's amount",
+            entry.id
+        )));
+    }
+    let mut vl = vec![xml::VoucherLine { ledger: bank, debit: bank_debit, amount_paise: entry.amount }];
+    for l in lines {
+        vl.push(xml::VoucherLine { ledger: &l.ledger_name, debit: !bank_debit, amount_paise: l.amount });
+    }
+    let (dm, cm) = if bank_debit { (bank_money, false) } else { (false, bank_money) };
+    let vtype = xml::voucher_type(dm, cm);
+    let remote_id = remote_id(entry.id);
+    let message = xml::voucher_message_lines(&remote_id, vtype, entry.entry_date, push_narration(entry), &vl);
+    Ok(RenderedVoucher { remote_id, message })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,6 +146,7 @@ mod tests {
             statement_narration: None,
             company: "Acme".into(),
             statement_overridden: false,
+            split_count: 0,
         }
     }
 
@@ -160,6 +194,57 @@ mod tests {
         ] {
             assert_eq!(voucher_type_of(&e, Some(debit), Some(credit)), want, "{debit} / {credit}");
         }
+    }
+
+    fn line(n: i64, name: &str, amount: i64) -> SplitLine {
+        SplitLine {
+            id: n,
+            line_no: n,
+            ledger_guid: format!("g{n}"),
+            ledger_name: name.into(),
+            amount,
+            note: String::new(),
+            link_id: None,
+            cross_post_company: None,
+            head_guid: None,
+            head_name: None,
+            mirror_entry_id: None,
+        }
+    }
+
+    #[test]
+    fn a_split_deposit_is_one_receipt_with_a_line_per_ledger() {
+        let mut e = base_entry();
+        e.debit_locked = true; // bank debited: a deposit
+        e.credit_ledger_guid = None;
+        e.credit_ledger_name = None;
+        let lines = [line(1, "Rent Income", 30000), line(2, "Tenant Deposit", 20000)];
+        let msg = render_split_message(&e, true, &lines).unwrap().message;
+        assert!(msg.contains("<VOUCHERTYPENAME>Receipt</VOUCHERTYPENAME>"));
+        assert!(msg.contains(r#"REMOTEID="TALLYBRIDGE-7""#));
+        assert_eq!(msg.matches("<ALLLEDGERENTRIES.LIST>").count(), 3);
+        // The bank debit first for the whole amount, then each credit line.
+        let bank = msg.find("HDFC Bank A/c").unwrap();
+        let rent = msg.find("Rent Income").unwrap();
+        let dep = msg.find("Tenant Deposit").unwrap();
+        assert!(bank < rent && rent < dep);
+        assert!(msg.contains("<AMOUNT>-500.00</AMOUNT>"));
+        assert!(msg.contains("<AMOUNT>300.00</AMOUNT>"));
+        assert!(msg.contains("<AMOUNT>200.00</AMOUNT>"));
+
+        // A withdrawal is a Payment: lines debited (negative), bank credited.
+        let mut w = base_entry();
+        w.debit_locked = false;
+        w.credit_locked = true;
+        w.credit_ledger_name = Some("HDFC Bank A/c".into());
+        w.debit_ledger_name = None;
+        let msg = render_split_message(&w, true, &lines).unwrap().message;
+        assert!(msg.contains("<VOUCHERTYPENAME>Payment</VOUCHERTYPENAME>"));
+        assert!(msg.contains("<AMOUNT>-300.00</AMOUNT>") && msg.contains("<AMOUNT>500.00</AMOUNT>"));
+        // An OD bank is not money: a Journal.
+        assert!(render_split_message(&w, false, &lines).unwrap().message.contains("<VOUCHERTYPENAME>Journal</VOUCHERTYPENAME>"));
+        // Lines that don't add up never render.
+        assert!(render_split_message(&e, true, &[line(1, "Rent Income", 30000), line(2, "Deposit", 1)]).is_err());
     }
 
     #[test]

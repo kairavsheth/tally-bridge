@@ -2070,6 +2070,20 @@ counts before the status filter) replace the review chips.
   **and of its linked entry**, and its override / deletion / statement
   balance-override reasons are in the source column; ↻ (Ctrl+R) in an edit
   picker re-reads the ledgers from Tally.
+- **Split across ledgers** (`db::split`, migration `0006_entry_splits.sql`,
+  `SplitEditor.tsx`; entry ⋯ More → *Split across ledgers…*): a normal entry's
+  amount is booked to ≥ 2 lines (`entry_splits`: ledger GUID, amount in paise,
+  note), summing exactly to the entry; the open side stays NULL and the entry
+  type is `split` (`type:split` filter, `ledger:` also matches split lines).
+  A line can be **cross-posted**: its ledger is our half of an intercompany
+  link and it gets its own mirror entry (dedupe `XSPLIT|{entry}|{line}`) in
+  the other company, booked against a head there. Saving (`set_bank_entry_split`)
+  marks the type + `splitLines` rows reviewed (nothing is learned or proposed
+  — split is never a classifier type); narration keeps its own review;
+  `clear_bank_entry_split` / Convert to regular undo it (mirrors soft-deleted).
+  Push renders one voucher (`vouchers::render_split_message`): the bank line
+  for the full amount + a line per split line; type from the bank side alone
+  (Receipt / Payment, Journal for OD). Mirrors push as ordinary Journals.
 - **Similar past decisions** (`bank_similar_decisions(entry)` →
   `SlotNeighbours[]`, source column): per row, the kNN neighbours
   (`learn::nearest`, shared with the vote; `db::learn::stored_examples` adds

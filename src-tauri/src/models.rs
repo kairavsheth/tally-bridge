@@ -785,6 +785,57 @@ pub struct LedgerEntryRow {
     /// (`daybook::narration::parse`), for the Daybook grid's first column.
     #[serde(default)]
     pub counterparty: Option<String>,
+    /// How many split lines the entry is booked across (0 = not split; see
+    /// [`SplitLine`]). A split entry's open side is NULL — the lines carry
+    /// the counterparts.
+    #[serde(default)]
+    pub split_count: i64,
+}
+
+/// One line of a split entry: a counterpart ledger and its share of the
+/// entry's amount. A cross-posted line books to our half of an intercompany
+/// link (`ledger_*`) and its generated mirror books the same amount against
+/// `head_*` in the other company.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitLine {
+    pub id: i64,
+    pub line_no: i64,
+    pub ledger_guid: String,
+    pub ledger_name: String,
+    /// Positive paise.
+    pub amount: i64,
+    pub note: String,
+    /// The intercompany link a cross-posted line goes through.
+    pub link_id: Option<i64>,
+    /// The cross-posted company (GUID), its external head and the mirror.
+    pub cross_post_company: Option<String>,
+    pub head_guid: Option<String>,
+    pub head_name: Option<String>,
+    pub mirror_entry_id: Option<i64>,
+}
+
+/// A split line as the editor sends it: an own-company external ledger, or a
+/// cross-posting (`cross_post`) — then the ledger is derived from the link.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitLineInput {
+    #[serde(default)]
+    pub ledger_guid: Option<String>,
+    pub amount: i64,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub cross_post: Option<SplitCrossPost>,
+}
+
+/// A split line's cross-posting: which link (named by our half's ledger GUID,
+/// as the cross-posting slots do) and the head in the other company.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitCrossPost {
+    pub pair_guid: String,
+    pub head_guid: String,
 }
 
 /// One imported statement, for the Bank › Statements list (coverage,
@@ -1560,6 +1611,9 @@ pub struct BankEntryReview {
     pub partner: Option<LedgerEntryRow>,
     /// The types this entry may be changed to (its own included).
     pub feasible_types: Vec<String>,
+    /// The entry's split lines (empty unless it is split).
+    #[serde(default)]
+    pub split_lines: Vec<SplitLine>,
 }
 
 /// The slots a type change would need, pre-decided by the classifier.

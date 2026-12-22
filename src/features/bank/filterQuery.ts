@@ -64,6 +64,7 @@ export const SMART_TERMS: SmartTerm[] = [
   // Transaction kind.
   { label: "contra (same-company transfer)", field: "type", value: "contra", keywords: ["contra", "transfer", "self transfer"] },
   { label: "fund transfer (intercompany)", field: "type", value: "fundTransfer", keywords: ["fund transfer", "fundtransfer", "intercompany", "inter company"] },
+  { label: "split across ledgers", field: "type", value: "split", keywords: ["split", "split entry", "multiple ledgers"] },
   { label: "normal entry", field: "type", value: "normal", keywords: ["normal", "regular"] },
   // Status / lifecycle.
   { label: "unclassified (incomplete)", field: "status", value: "incomplete", keywords: ["incomplete", "unclassified", "pending", "open", "todo", "unbooked"] },

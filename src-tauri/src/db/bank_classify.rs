@@ -190,6 +190,12 @@ pub(crate) fn options(conn: &Connection, cache: &mut Cache, l: &Loaded, def: &Sl
                     .collect()
             }
         }
+        Master::Split => l
+            .facts
+            .split
+            .iter()
+            .map(|(id, name)| Candidate { id: id.clone(), name: name.clone() })
+            .collect(),
         Master::Narration => {
             let mut out: Vec<Candidate> = Vec::new();
             for (_, t) in narration_templates(conn, cache, l)? {
@@ -254,6 +260,19 @@ pub(crate) fn decide(conn: &Connection, cache: &mut Cache, l: &Loaded, def: &Slo
     let opts = options(conn, cache, l, def, scope)?;
     let field = learned_field(def.field);
     let v = match def.master {
+        // A split's lines are the user's own entry; its type is never re-proposed.
+        Master::Split => Verdict {
+            assigned: opts.first().cloned(),
+            suggestions: opts.iter().map(|c| scored(c, 1.0)).collect(),
+            confidence: 1.0,
+            reason: "entered with the split editor".into(),
+        },
+        Master::Type if l.facts.kind == "split" => Verdict {
+            assigned: def.current.clone().map(|(id, name)| Candidate { id, name }),
+            suggestions: Vec::new(),
+            confidence: 1.0,
+            reason: "split across ledgers by you".into(),
+        },
         Master::Entry => Verdict {
             assigned: None,
             suggestions: opts.iter().map(|c| scored(c, 1.0)).collect(),

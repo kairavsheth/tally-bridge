@@ -1012,12 +1012,13 @@ pub fn paise_to_decimal(paise: i64) -> String {
 
 /// Build a single voucher `<TALLYMESSAGE>` for import.
 ///
-/// Two ledger lines (we never emit more): the debit ledger and the credit
-/// ledger. Tally's sign convention is that a **debit** carries
-/// `ISDEEMEDPOSITIVE Yes` with a **negative** amount, and a **credit**
-/// `ISDEEMEDPOSITIVE No` with a positive amount. `remote_id` is a stable
-/// per-entry key so a re-push ALTERs the same voucher rather than duplicating.
-/// `voucher_type` is one of `Receipt` / `Payment` / `Contra` / `Journal`.
+/// Two ledger lines: the debit ledger and the credit ledger (a split entry
+/// uses [`voucher_message_lines`]). Tally's sign convention is that a
+/// **debit** carries `ISDEEMEDPOSITIVE Yes` with a **negative** amount, and a
+/// **credit** `ISDEEMEDPOSITIVE No` with a positive amount. `remote_id` is a
+/// stable per-entry key so a re-push ALTERs the same voucher rather than
+/// duplicating. `voucher_type` is one of `Receipt` / `Payment` / `Contra` /
+/// `Journal`.
 pub fn voucher_message(
     remote_id: &str,
     voucher_type: &str,
@@ -1027,32 +1028,62 @@ pub fn voucher_message(
     credit_ledger: &str,
     amount_paise: i64,
 ) -> String {
+    voucher_message_lines(
+        remote_id,
+        voucher_type,
+        date,
+        narration,
+        &[
+            VoucherLine { ledger: debit_ledger, debit: true, amount_paise },
+            VoucherLine { ledger: credit_ledger, debit: false, amount_paise },
+        ],
+    )
+}
+
+/// One ledger line of a voucher: positive paise, its side.
+#[derive(Debug, Clone, Copy)]
+pub struct VoucherLine<'a> {
+    pub ledger: &'a str,
+    pub debit: bool,
+    pub amount_paise: i64,
+}
+
+/// A voucher with any number of ledger lines (debits first, in the order
+/// given, then credits) — the caller balances them.
+pub fn voucher_message_lines(
+    remote_id: &str,
+    voucher_type: &str,
+    date: chrono::NaiveDate,
+    narration: &str,
+    lines: &[VoucherLine],
+) -> String {
     let date = date.format("%Y%m%d").to_string();
-    let amount = paise_to_decimal(amount_paise);
+    let mut body = String::new();
+    for l in lines.iter().filter(|l| l.debit).chain(lines.iter().filter(|l| !l.debit)) {
+        let amount = paise_to_decimal(l.amount_paise);
+        let (deemed, sign) = if l.debit { ("Yes", "-") } else { ("No", "") };
+        body.push_str(&format!(
+            r#"
+    <ALLLEDGERENTRIES.LIST>
+      <LEDGERNAME>{ledger}</LEDGERNAME>
+      <ISDEEMEDPOSITIVE>{deemed}</ISDEEMEDPOSITIVE>
+      <AMOUNT>{sign}{amount}</AMOUNT>
+    </ALLLEDGERENTRIES.LIST>"#,
+            ledger = escape(l.ledger),
+        ));
+    }
     format!(
         r#"<TALLYMESSAGE xmlns:UDF="TallyUDF">
   <VOUCHER REMOTEID="{remote_id}" VCHTYPE="{vtype}" ACTION="Create" OBJVIEW="Accounting Voucher View">
     <DATE>{date}</DATE>
     <EFFECTIVEDATE>{date}</EFFECTIVEDATE>
     <VOUCHERTYPENAME>{vtype}</VOUCHERTYPENAME>
-    <NARRATION>{narration}</NARRATION>
-    <ALLLEDGERENTRIES.LIST>
-      <LEDGERNAME>{debit}</LEDGERNAME>
-      <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
-      <AMOUNT>-{amount}</AMOUNT>
-    </ALLLEDGERENTRIES.LIST>
-    <ALLLEDGERENTRIES.LIST>
-      <LEDGERNAME>{credit}</LEDGERNAME>
-      <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
-      <AMOUNT>{amount}</AMOUNT>
-    </ALLLEDGERENTRIES.LIST>
+    <NARRATION>{narration}</NARRATION>{body}
   </VOUCHER>
 </TALLYMESSAGE>"#,
         remote_id = escape(remote_id),
         vtype = escape(voucher_type),
         narration = escape(narration),
-        debit = escape(debit_ledger),
-        credit = escape(credit_ledger),
     )
 }
 

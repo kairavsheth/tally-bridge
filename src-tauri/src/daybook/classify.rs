@@ -34,6 +34,9 @@ pub const TYPES: &[(&str, &str)] = &[
     ("cashContra", "Cash contra"),
     ("fundTransfer", "Fund transfer"),
     ("crossPosting", "Cross-posting"),
+    // Booked across several ledgers (`db::split`). Never learned or proposed:
+    // entered with the split editor and reviewed by saving it.
+    ("split", "Split"),
 ];
 
 pub fn type_label(t: &str) -> &'static str {
@@ -57,6 +60,8 @@ pub enum Master {
     Entry,
     /// A narration template.
     Narration,
+    /// A split entry's lines (entered with the split editor; not learned).
+    Split,
 }
 
 impl Master {
@@ -68,6 +73,7 @@ impl Master {
             Master::Link => "link",
             Master::Entry => "entry",
             Master::Narration => "narration",
+            Master::Split => "split",
         }
     }
 }
@@ -92,6 +98,8 @@ pub struct EntryFacts {
     /// A cross-posting's mirror: (its company, its external head).
     pub mirror_company: Option<String>,
     pub mirror_head: Option<(String, String)>,
+    /// A split entry's lines: (fingerprint, summary) — `db::split`.
+    pub split: Option<(String, String)>,
     pub deleted: bool,
     pub pushed: bool,
     pub is_mirror: bool,
@@ -165,6 +173,14 @@ pub fn slots_for(facts: &EntryFacts, kind: &str) -> Vec<SlotDef> {
                 label: "Cash ledger".into(),
                 required: true,
                 current: cur(&facts.open_ledger),
+            }),
+            "split" => out.push(SlotDef {
+                slot: "splitLines",
+                field: "splitLines",
+                master: Master::Split,
+                label: "Split across ledgers".into(),
+                required: true,
+                current: cur(&facts.split),
             }),
             "contra" => {
                 if !same {
@@ -367,6 +383,7 @@ pub fn feasible_types(current: &str, f: &Feasibility) -> Vec<&'static str> {
                     "cashContra" => f.cash_ledger,
                     "fundTransfer" => f.fund_transfer,
                     "crossPosting" => f.links,
+                    // Split is entered with the split editor, never a type change.
                     _ => false,
                 }
         })
@@ -1008,7 +1025,10 @@ mod tests {
         assert_eq!(feasible_types("normal", &none), vec!["normal"]);
         assert_eq!(feasible_types("contra", &none), vec!["normal", "contra"]);
         let all = Feasibility { contra: true, cash_ledger: true, fund_transfer: true, links: true };
-        assert_eq!(feasible_types("normal", &all).len(), TYPES.len());
+        // Every type but split (entered with the split editor, never a change).
+        assert_eq!(feasible_types("normal", &all).len(), TYPES.len() - 1);
+        assert!(!feasible_types("normal", &all).contains(&"split"));
+        assert!(feasible_types("split", &none).contains(&"split") && feasible_types("split", &none).contains(&"normal"));
     }
 
     fn ctx(particulars: &str, category: Option<&str>) -> Context {
