@@ -4510,8 +4510,11 @@ button.primary.danger-bg {
 .dg-row.dg-st-deleted > td:first-child {
   box-shadow: inset 4px 0 0 #d9a3a3;
 }
-.dg-row:hover {
-  filter: brightness(0.985);
+/* Hover darkens with a background layer, never `filter`: a filter makes the row
+   the containing block of the ledger picker's position:fixed list (and a
+   stacking context), which threw the list off under the row and behind others. */
+.dg-row:hover > td {
+  background-image: linear-gradient(rgba(0, 0, 0, 0.025), rgba(0, 0, 0, 0.025));
 }
 .dg-row.active {
   outline: 2px solid var(--accent);
