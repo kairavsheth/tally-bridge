@@ -14,7 +14,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("sql/0004_mobile_sync.sql"),
     include_str!("sql/0005_trade_counterparty.sql"),
     include_str!("sql/0006_entry_splits.sql"),
-    include_str!("sql/0007_split_negative_lines.sql"),
+    include_str!("sql/0008_split_negative_lines.sql"),
 ];
 
 pub fn apply(conn: &Connection) -> Result<()> {
