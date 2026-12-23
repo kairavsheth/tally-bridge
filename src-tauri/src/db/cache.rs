@@ -300,7 +300,33 @@ pub fn reclassify(conn: &Connection, company: Option<&str>) -> Result<()> {
             upd.execute(params![guid, group_roles::join_roles(&roles)])?;
         }
     }
+    mark_linked_heads(&tx)?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Mark every cached ledger that is one side of an income / expense link
+/// (`intercompany_links.group_kind_* = 'incomeExpense'`) as a pair ledger
+/// (`link_group = 'incomeExpense'`), and clear the mark from heads no longer
+/// linked. Such a head has no group role of its own — it is linkable because
+/// it is linked — so this runs after every group-role re-derivation and
+/// after a link is saved or removed. A ledger whose group already makes it a
+/// Family-Loan / Add-on-Card, bank or cash ledger is never re-marked.
+pub fn mark_linked_heads(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "UPDATE tally_ledgers SET link_group = NULL
+         WHERE link_group = 'incomeExpense'
+           AND guid NOT IN (SELECT ledger_a_guid FROM intercompany_links WHERE group_kind_a = 'incomeExpense'
+                            UNION SELECT ledger_b_guid FROM intercompany_links WHERE group_kind_b = 'incomeExpense')",
+        [],
+    )?;
+    conn.execute(
+        "UPDATE tally_ledgers SET link_group = 'incomeExpense'
+         WHERE link_group IS NULL AND is_bank = 0 AND is_cash = 0
+           AND guid IN (SELECT ledger_a_guid FROM intercompany_links WHERE group_kind_a = 'incomeExpense'
+                        UNION SELECT ledger_b_guid FROM intercompany_links WHERE group_kind_b = 'incomeExpense')",
+        [],
+    )?;
     Ok(())
 }
 

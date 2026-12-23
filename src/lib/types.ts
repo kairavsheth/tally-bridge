@@ -22,7 +22,9 @@ export interface TallyConnection {
 }
 
 /** Eligible parent group for intercompany linking. */
-export type LinkGroupKind = "familyLoan" | "addonCard";
+/** A pair ledger: Family Loans / Add-on Cards by group, or an income /
+ *  expense head that is on a link (e.g. pocket money). */
+export type LinkGroupKind = "familyLoan" | "addonCard" | "incomeExpense";
 
 export interface TallyLedger {
   guid: string;
@@ -38,7 +40,8 @@ export interface TallyLedger {
   bankAccountNo: string | null;
   openingBalance: number | null;
   closingBalance: number | null;
-  /** In a "Family Loans" or "Add-on Cards" group; null if not linkable. */
+  /** In a "Family Loans" or "Add-on Cards" group, or an income / expense
+   *  head on a link; null otherwise. */
   linkGroup: LinkGroupKind | null;
   /** LINKEDCOMPANY/LINKEDLEDGER UDF values read from Tally, if any: the
    *  linked company's and ledger's GUIDs. */
