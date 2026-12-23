@@ -462,6 +462,16 @@ export interface EntryDetail {
   statementOverrideComment: string | null;
   /** What the phone sent (present when the entry is enriched from mobile). */
   mobile?: MobileDetail | null;
+  /** The account the entry belongs to (bank ledger + masked tail, company). */
+  account?: EntryRef | null;
+  /** The statement file it was imported from (null for a generated mirror). */
+  statement?: EntryStatementInfo | null;
+}
+
+export interface EntryStatementInfo {
+  fileName: string;
+  fromDate: string | null;
+  toDate: string | null;
 }
 
 /**

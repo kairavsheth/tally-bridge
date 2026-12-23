@@ -891,6 +891,20 @@ pub struct EntryDetail {
     pub statement_override_comment: Option<String>,
     /// What the phone sent (present when the entry is enriched from mobile).
     pub mobile: Option<MobileDetail>,
+    /// The account the entry belongs to (its bank ledger + masked tail,
+    /// company, date, amount, direction).
+    pub account: Option<EntryRef>,
+    /// The statement file it was imported from (None for a generated mirror).
+    pub statement: Option<EntryStatementInfo>,
+}
+
+/// Which statement file an entry came from, for the source column.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryStatementInfo {
+    pub file_name: String,
+    pub from_date: Option<String>,
+    pub to_date: Option<String>,
 }
 
 /// One piece of an @mention narration template: literal `text`, or a `field`

@@ -68,6 +68,7 @@ import type {
   BankReviewStatus,
   BankTypeOptions,
   EntryDetail,
+  EntryRef,
   EntryFilterContext,
   IntercompanyLink,
   LedgerEntryRow,
@@ -182,6 +183,11 @@ const STATUS_CLASS: Record<BankReviewStatus, string> = {
   deleted: "st st-deleted",
 };
 
+/** Most-urgent first: a folded transfer shows the side that needs more. */
+const URGENCY: BankReviewStatus[] = ["toAssign", "potential", "toReview", "unclassified", "reviewed", "pushed", "deleted"];
+const moreUrgent = (a: BankReviewItem | undefined, b: BankReviewItem | undefined) =>
+  !b ? a : !a ? b : URGENCY.indexOf(b.status) < URGENCY.indexOf(a.status) ? b : a;
+
 /** Status tabs over the grid / list (counts are before the status filter). */
 const TABS: { id: string; label: string; statuses: string[] }[] = [
   { id: "needs", label: "Needs you", statuses: ["toAssign", "toReview", "potential", "unclassified"] },
@@ -227,6 +233,82 @@ const DEFAULT_ITEMS: QueryItem[] = [review("toAssign"), review("toReview"), revi
 /** Deposit (bank debited) = Cr on the statement. */
 const isDeposit = (e: LedgerEntryRow) => e.debitLocked && !e.creditLocked;
 const bankName = (e: LedgerEntryRow) => (e.debitLocked ? e.debitLedgerName : e.creditLedgerName) ?? "—";
+
+/** An `EntryRef`'s account as a short label: "ICICI ····8164". */
+const refAccount = (r: EntryRef) => `${r.ledgerName || "—"}${r.accountTail ? ` ····${r.accountTail}` : ""}`;
+
+/** Where the money went for a transfer: from → to (account + company). */
+interface TransferRoute {
+  from: string;
+  to: string;
+  fromCompany: string;
+  toCompany: string;
+}
+
+/**
+ * The route of a contra / cash contra / fund transfer as this row knows it
+ * (money flows from the credited account to the debited one). `partner` is the
+ * other side's row when it is loaded (a fund transfer's own statement entry).
+ * `null` for an ordinary entry.
+ */
+function transferRoute(r: LedgerEntryRow, partner?: LedgerEntryRow | null): TransferRoute | null {
+  const dep = isDeposit(r);
+  const flow = (other: string, otherCo: string): TransferRoute =>
+    dep
+      ? { from: other, to: bankName(r), fromCompany: otherCo, toCompany: r.company }
+      : { from: bankName(r), to: other, fromCompany: r.company, toCompany: otherCo };
+  if (r.contraStatus === "merged") {
+    return { from: r.creditLedgerName ?? "—", to: r.debitLedgerName ?? "—", fromCompany: r.company, toCompany: r.company };
+  }
+  if (r.contraStatus === "cash") {
+    return flow((dep ? r.creditLedgerName : r.debitLedgerName) ?? "Cash", r.company);
+  }
+  if (r.fundTransferStatus === "linked") {
+    if (partner) return flow(bankName(partner), partner.company);
+    if (r.fundTransferPartner) return flow(refAccount(r.fundTransferPartner), r.fundTransferPartner.company);
+  }
+  if (r.contraStatus === "potential" || r.fundTransferStatus === "potential") {
+    if (partner) return flow(bankName(partner), partner.company);
+    const t = r.transferDetection;
+    if (t && !t.clearedByUser && t.counterpartLedger) return flow(t.counterpartLedger, t.counterpartCompany ?? r.company);
+  }
+  return null;
+}
+
+/** The entry a potential transfer's "opposite" row proposes first, if any. */
+function topOpposite(it: BankReviewItem | undefined): number | null {
+  if (it?.status !== "potential") return null;
+  const id = Number(it.slots.find((s) => s.field === "opposite")?.suggestions[0]?.id);
+  return Number.isFinite(id) && id > 0 ? id : null;
+}
+
+/**
+ * The two-sided transfers in the list, folded to one row each: a linked fund
+ * transfer whose other side is loaded too, and a potential contra / fund
+ * transfer whose opposite is loaded and proposes it back. The withdrawal side
+ * leads (money "from → to"); the other one is `hidden` under it.
+ */
+function pairTransfers(rows: LedgerEntryRow[], items: Record<number, BankReviewItem>) {
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  const partnerOf = new Map<number, number>();
+  const leadOf = new Map<number, number>();
+  for (const r of rows) {
+    if (partnerOf.has(r.id) || leadOf.has(r.id)) continue;
+    let pid: number | null = null;
+    if (r.fundTransferStatus === "linked" && r.fundTransferPartner) {
+      pid = r.fundTransferPartner.id;
+    } else {
+      const o = topOpposite(items[r.id]);
+      if (o != null && topOpposite(items[o]) === r.id) pid = o;
+    }
+    const p = pid != null ? byId.get(pid) : undefined;
+    if (!p || p.id === r.id || p.deleted !== r.deleted || partnerOf.has(p.id) || leadOf.has(p.id)) continue;
+    const [lead, other] = isDeposit(r) && !isDeposit(p) ? [p, r] : [r, p];
+    partnerOf.set(lead.id, other.id);
+    leadOf.set(other.id, lead.id);
+  }
+  return { partnerOf, leadOf };
+}
 
 /** Split the review-status chips off the Day Book query. */
 function splitReview(items: QueryItem[]) {
@@ -326,6 +408,31 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
   const [ledgerOpts, setLedgerOpts] = useState<Record<string, { ext: ComboOption[]; cash: ComboOption[] }>>({});
   const ledgerAsked = useRef(new Set<string>());
   const [rowBusy, setRowBusy] = useState<number | null>(null);
+  /** Two-sided transfers fold to one row (the lead); expanded ones show both. */
+  const pairs = useMemo(() => pairTransfers(rows, reviewMap), [rows, reviewMap]);
+  const [expanded, setExpanded] = useState<Set<number>>(new Set());
+  const toggleExpanded = (lead: number) => {
+    // Folding away the open side: the lead row takes the selection.
+    if (expanded.has(lead) && selected != null && pairs.partnerOf.get(lead) === selected) setSelected(lead);
+    setExpanded((x) => {
+      const n = new Set(x);
+      if (n.has(lead)) n.delete(lead);
+      else n.add(lead);
+      return n;
+    });
+  };
+  /** The rows as listed: a folded pair's other side only when expanded. */
+  const visible = useMemo(
+    () => rows.filter((r) => {
+      const lead = pairs.leadOf.get(r.id);
+      return lead == null || expanded.has(lead);
+    }),
+    [rows, pairs, expanded]
+  );
+  const partnerRow = (r: LedgerEntryRow) => {
+    const id = pairs.partnerOf.get(r.id) ?? pairs.leadOf.get(r.id);
+    return id != null ? rows.find((x) => x.id === id) ?? null : null;
+  };
 
   /** Load (or append) a page; never-classified entries are classified first. */
   /** The list's query (the Day Book part) and its review-status filter. */
@@ -339,7 +446,7 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
     return { query, statuses, exclude };
   };
 
-  const load = async (offset = 0, classified = false) => {
+  const load = async (offset = 0, classified = false): Promise<LedgerEntryRow[] | null> => {
     const seq = ++loadSeq.current;
     setLoading(true);
     try {
@@ -350,14 +457,16 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
         await classifyBankEntries(fresh, false);
         return load(offset, true);
       }
-      if (seq !== loadSeq.current) return;
+      if (seq !== loadSeq.current) return null;
       setRows((r) => (offset ? [...r, ...page.rows] : page.rows));
       setReviewMap((m) => ({ ...(offset ? m : {}), ...Object.fromEntries(page.items.map((i) => [i.entryId, i])) }));
       setTotal(page.total);
       setCounts(page.counts);
       setLearned(page.learnedDecisions);
+      return page.rows;
     } catch (e) {
       setError(String(e));
+      return null;
     } finally {
       if (seq === loadSeq.current) setLoading(false);
     }
@@ -395,8 +504,11 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
   // Keep a selection while browsing.
   useEffect(() => {
     if (mode !== "view" || change) return;
-    if (selected == null || !rows.some((r) => r.id === selected)) setSelected(rows[0]?.id ?? null);
-  }, [rows]);
+    if (selected == null || !rows.some((r) => r.id === selected)) setSelected(visible[0]?.id ?? null);
+    // A folded side was opened (e.g. from its partner): show the pair.
+    const lead = selected != null ? pairs.leadOf.get(selected) : undefined;
+    if (lead != null && !expanded.has(lead)) toggleExpanded(lead);
+  }, [rows, selected]);
 
   // On opening, the keyboard starts on the first row (not on the page itself).
   useEffect(() => {
@@ -468,9 +580,9 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
   };
 
   const move = (delta: number, dom: "slot" | "list" | null = null) => {
-    if (!rows.length) return;
-    const i = rows.findIndex((r) => r.id === selected);
-    const next = rows[Math.max(0, Math.min(rows.length - 1, (i < 0 ? 0 : i) + delta))];
+    if (!visible.length) return;
+    const i = visible.findIndex((r) => r.id === selected);
+    const next = visible[Math.max(0, Math.min(visible.length - 1, (i < 0 ? 0 : i) + delta))];
     if (next.id === selected) {
       if (dom === "list") domFocusEntry(next.id);
       return;
@@ -480,19 +592,32 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
   };
 
   const nextPending = (afterId: number): number | null => {
-    const i = rows.findIndex((r) => r.id === afterId);
-    const rest = [...rows.slice(i + 1), ...rows.slice(0, Math.max(0, i))];
-    return rest.find((r) => ["toAssign", "toReview", "potential"].includes(reviewMap[r.id]?.status ?? ""))?.id ?? null;
+    const i = visible.findIndex((r) => r.id === afterId);
+    const rest = [...visible.slice(i + 1), ...visible.slice(0, Math.max(0, i))];
+    const busy = (id: number) => ["toAssign", "toReview", "potential"].includes(reviewMap[id]?.status ?? "");
+    // A folded pair counts as pending when either side is.
+    const pending = (r: LedgerEntryRow) => {
+      const p = pairs.partnerOf.get(r.id);
+      return busy(r.id) || (p != null && p !== afterId && !expanded.has(r.id) && busy(p));
+    };
+    return rest.find(pending)?.id ?? null;
   };
 
   /** Run a backend action on the open entry; the fresh review is applied. */
-  const act = async (fn: () => Promise<BankEntryReview>, msg: string, advance = false): Promise<boolean> => {
+  const act = async (
+    fn: () => Promise<BankEntryReview>,
+    msg: string,
+    advance = false,
+    decisions: SlotDecision[] = []
+  ): Promise<boolean> => {
     if (!e) return false;
     setBusy(true);
     setError(null);
     try {
+      const before = e;
       const d = await fn();
       applyDetail(d);
+      await syncLinked(before, d, decisions);
       setNotice(msg);
       if (advance && d.item.status === "reviewed") {
         const n = nextPending(d.entry.id);
@@ -514,7 +639,8 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
     act(
       () => recordBankDecisions(e!.id, decisions),
       `Saved ${decisions.length} decision${decisions.length === 1 ? "" : "s"} — the classifier learns from them.`,
-      advance
+      advance,
+      decisions
     );
 
   const nextSlotAfter = (slot: string): string | null => {
@@ -655,7 +781,9 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
       .map((s) => ({ slot: s.slot, labelId: change.picks[s.slot], labelName: null, viaChip: !!change.chips[s.slot] }));
     const ok = await act(
       () => convertBankEntry(e.id, change.target, decisions, change.proposed),
-      `Changed to ${TYPE_LABEL[change.target]} — the classifier learns from it.`
+      `Changed to ${TYPE_LABEL[change.target]} — the classifier learns from it.`,
+      false,
+      decisions
     );
     if (ok) setChange(null);
   };
@@ -804,9 +932,15 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
     setBusy(true);
     try {
       const r = await bulkBankReview(ids, action);
-      clearChecked();
       setBulkModal(null);
-      await load(0);
+      const fresh = await load(0);
+      // Only "Accept all" ends the selection; after any other action the same
+      // entries stay ticked for the next one (minus any that left the list).
+      if (action.kind === "acceptAll") clearChecked();
+      else if (fresh && !matchAll && fresh.length < PAGE_SIZE) {
+        const still = new Set(fresh.map((x) => x.id));
+        setChecked((c) => new Set([...c].filter((id) => still.has(id))));
+      }
       if (selected != null) {
         const d = await bankEntryReview(selected);
         setDetail(d);
@@ -861,14 +995,57 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
     setLearnVersion((v) => v + 1);
   };
 
+  /**
+   * A decision on one side of a transfer changes the other too (a link, a
+   * merge that supersedes it, a shared narration / pair): re-read the loaded
+   * rows it touched. A side a contra merge superseded drops out of the list
+   * (unless deleted entries are listed); if it was open, its survivor opens.
+   */
+  const syncLinked = async (before: LedgerEntryRow | null | undefined, d: BankEntryReview, decisions: SlotDecision[] = []) => {
+    const ids = new Set<number>();
+    const add = (r: LedgerEntryRow | null | undefined) => {
+      if (!r) return;
+      for (const x of [r.contraPartner?.id, r.fundTransferPartner?.id]) if (x != null) ids.add(x);
+    };
+    add(before);
+    add(d.entry);
+    if (d.partner) ids.add(d.partner.id);
+    for (const x of decisions) if (x.slot === "opposite" && Number(x.labelId) > 0) ids.add(Number(x.labelId));
+    const pid = pairs.partnerOf.get(d.entry.id) ?? pairs.leadOf.get(d.entry.id);
+    if (pid != null) ids.add(pid);
+    ids.delete(d.entry.id);
+    const loaded = [...ids].filter((id) => rows.some((r) => r.id === id));
+    const superseded = d.entry.deleted && d.entry.contraStatus === "superseded";
+    if (!loaded.length && !superseded) return;
+    const got = (await Promise.all(loaded.map((id) => bankEntryReview(id).catch(() => null)))).filter(
+      (x): x is BankEntryReview => !!x
+    );
+    const showDeleted = splitReview(itemsRef.current).statuses.includes("deleted");
+    const fresh = new Map(got.map((g) => [g.entry.id, g]));
+    const drop = (r: LedgerEntryRow) => !showDeleted && r.deleted && r.contraStatus === "superseded";
+    setRows((rs) =>
+      rs.flatMap((r) => {
+        const n = fresh.get(r.id)?.entry ?? (r.id === d.entry.id ? d.entry : r);
+        return drop(n) ? [] : [n];
+      })
+    );
+    setReviewMap((m) => ({ ...m, ...Object.fromEntries(got.map((g) => [g.entry.id, g.item])) }));
+    if (superseded && !showDeleted && d.entry.id === selected) {
+      const survivor = d.entry.contraPartner?.id ?? got[0]?.entry.id;
+      if (survivor != null) setSelected(survivor);
+    }
+  };
+
   /** Decisions on one grid row (not necessarily the open one). */
   const rowDecide = async (id: number, decisions: SlotDecision[], msg: string): Promise<BankEntryReview | null> => {
     if (!decisions.length) return null;
     setRowBusy(id);
     setError(null);
     try {
+      const before = rows.find((r) => r.id === id);
       const d = await recordBankDecisions(id, decisions);
       applyRow(d);
+      await syncLinked(before, d, decisions);
       setNotice(msg);
       return d;
     } catch (err) {
@@ -891,6 +1068,16 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
       return;
     }
     const d = await rowDecide(r.id, decisions, "Accepted.");
+    // A folded transfer: its other side is accepted with it (when it can be).
+    const pid = pairs.partnerOf.get(r.id);
+    if (d && pid != null && !expanded.has(r.id)) {
+      const pd = await bankEntryReview(pid).catch(() => null);
+      if (pd && ["toReview", "toAssign"].includes(pd.item.status) && !needsOpen(pd.item) && rowAcceptable(pd.item)) {
+        await rowDecide(pid, acceptDecisions(pd.item), "Accepted both sides.");
+      } else if (pd && pd.item.status !== "reviewed" && pd.item.status !== "pushed") {
+        setNotice("Accepted — the other side still needs a look (⇄ to show it).");
+      }
+    }
     if (d && d.item.status === "reviewed") {
       const n = nextPending(r.id);
       if (n != null) {
@@ -901,6 +1088,15 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
     } else if (d) {
       domFocusEntry(r.id);
     }
+  };
+
+  /** "Link" on a folded potential pair: pick the other side as the opposite. */
+  const rowLink = async (lead: LedgerEntryRow, other: LedgerEntryRow) => {
+    const slot = reviewMap[lead.id]?.slots.find((x) => x.field === "opposite");
+    if (!slot) return openDrawer(lead.id);
+    const c = slot.suggestions.find((x) => Number(x.id) === other.id);
+    await rowDecide(lead.id, [{ slot: slot.slot, labelId: String(other.id), labelName: c?.name ?? null, viaChip: true }], "Linked the two sides.");
+    domFocusEntry(lead.id);
   };
 
   /** The inline ledger picked: a decision on that slot (reviewed + learned). */
@@ -1114,9 +1310,11 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
       {rows.length === 0 && (
         <p class="placeholder review-empty">{loading ? "Classifying…" : "Nothing matches the filter — all caught up?"}</p>
       )}
-      {rows.map((r) => {
+      {visible.map((r) => {
         const it = reviewMap[r.id];
         const cr = isDeposit(r);
+        const pairId = pairs.partnerOf.get(r.id);
+        const route = transferRoute(r, partnerRow(r));
         return (
           <div
             key={r.id}
@@ -1124,7 +1322,9 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
             data-entry={r.id}
             aria-selected={r.id === selected}
             tabIndex={r.id === selected ? 0 : -1}
-            class={`review-item ${typeRowClass(r.entryType)}${r.id === selected ? " active" : ""}${r.deleted ? " row-skip" : ""}`}
+            class={`review-item ${typeRowClass(r.entryType)}${r.id === selected ? " active" : ""}${r.deleted ? " row-skip" : ""}${
+              pairs.leadOf.has(r.id) ? " ri-sub-side" : ""
+            }`}
             onClick={() => select(r.id)}
           >
             <div class="ri-top">
@@ -1151,7 +1351,20 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
               <span class="company-chip" style={`--hue:${companyHue(r.company)}`}>
                 {companyName(r.company)}
               </span>{" "}
-              {bankName(r)} · {TYPE_LABEL[(it?.entryType ?? r.entryType) as BankEntryType] ?? r.entryType}
+              {route ? `${route.from} → ${route.to}` : bankName(r)} · {TYPE_LABEL[(it?.entryType ?? r.entryType) as BankEntryType] ?? r.entryType}
+              {pairId != null && (
+                <button
+                  class="dg-pair-toggle"
+                  aria-expanded={expanded.has(r.id)}
+                  title="One transfer, two statement entries — show both"
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    toggleExpanded(r.id);
+                  }}
+                >
+                  ⇄ 2 entries {expanded.has(r.id) ? "▾" : "▸"}
+                </button>
+              )}
               {isFromPhone(r) && (
                 <span class="pill pill-soft" title="Enriched from the phone">
                   {" "}📱 {r.expense?.givenName ?? ""}
@@ -1228,11 +1441,12 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
               {signedRupee(e.amount, isDeposit(e))} {isDeposit(e) ? "received" : "paid"}
             </span>
           </div>
+          <div class="ri-account">
+            <span class="ri-account-label">{transferRoute(e, detail?.partner) ? "Transfer" : "Account"}</span>
+            <AccountLine e={e} partner={detail?.partner ?? null} />
+          </div>
           <div class="hints">
-            <span class="company-chip" style={`--hue:${companyHue(e.company)}`}>
-              {companyName(e.company)}
-            </span>{" "}
-            {bankName(e)} · {e.statementNarration ?? ""}
+            {e.statementNarration ?? ""}
             {isFromPhone(e) && " · 📱 phone"}
             {e.expense?.givenName && ` · ${e.expense.givenName}`}
             {e.expense?.category && ` · expense: ${e.expense.category}`}
@@ -1416,7 +1630,11 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
       const t = TYPE_LABEL[(it?.entryType ?? r.entryType) as BankEntryType] ?? r.entryType;
       return (
         <span class="dg-ro" title={other ?? undefined}>
-          {it?.status === "potential" ? "Waiting for the other side" : other ? `${t} · ${other}` : t}
+          {it?.status === "potential"
+            ? "Waiting for the other side"
+            : other && r.contraStatus !== "merged"
+              ? `${t} · ${other}`
+              : t}
         </span>
       );
     }
@@ -1499,6 +1717,41 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
     );
   };
 
+  /** The account column: the entry's bank account, or a transfer's route. */
+  const accountCell = (r: LedgerEntryRow, partner: LedgerEntryRow | null) => {
+    const route = transferRoute(r, partner);
+    if (!route) {
+      return (
+        <div class="dg-acct" title={bankName(r)}>
+          {bankName(r)}
+        </div>
+      );
+    }
+    const text = `${route.from} → ${route.to}`;
+    return (
+      <div class="dg-acct dg-route" title={text}>
+        <span>{route.from}</span>
+        <span class="dg-arrow">→</span>
+        <span>{route.to}</span>
+      </div>
+    );
+  };
+  const companyCell = (r: LedgerEntryRow, partner: LedgerEntryRow | null) => {
+    const route = transferRoute(r, partner);
+    const chip = (c: string) => (
+      <span class="company-chip" style={`--hue:${companyHue(c)}`} title={companyName(c)}>
+        {companyName(c)}
+      </span>
+    );
+    if (!route || route.fromCompany === route.toCompany) return chip(r.company);
+    return (
+      <div class="dg-co-route" title={`${companyName(route.fromCompany)} → ${companyName(route.toCompany)}`}>
+        {chip(route.fromCompany)}
+        {chip(route.toCompany)}
+      </div>
+    );
+  };
+
   const grid = (
     <div class="dg-grid">
       {bulkBar}
@@ -1507,6 +1760,7 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
         <colgroup>
           <col class="c-check" />
           <col class="c-date" />
+          <col class="c-acct" />
           <col class="c-payee" />
           <col class="c-co" />
           <col class="c-amt" />
@@ -1519,6 +1773,7 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
           <tr>
             <th />
             <th>Date</th>
+            <th>Account</th>
             <th>Payee</th>
             <th>Co.</th>
             <th class="num">Amount</th>
@@ -1529,11 +1784,21 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
           </tr>
         </thead>
         <tbody ref={view === "grid" ? (listRef as unknown as { current: HTMLTableSectionElement | null }) : undefined}>
-          {rows.map((r) => {
+          {visible.map((r) => {
             const it = reviewMap[r.id];
             const cr = isDeposit(r);
             const st = it?.status ?? "unclassified";
             const ro = r.deleted || !!r.tallyVoucherId;
+            // A folded two-sided transfer: this row leads, `pair` is the other side.
+            const pairId = pairs.partnerOf.get(r.id);
+            const pair = pairId != null ? rows.find((x) => x.id === pairId) ?? null : null;
+            const isSub = pairs.leadOf.has(r.id);
+            const folded = !!pair && !expanded.has(r.id);
+            const potentialPair = !!pair && it?.status === "potential";
+            const routeTo = pair ?? (isSub ? partnerRow(r) : null);
+            // Folded: the status (and ✓) are the side that still needs more.
+            const shownIt = folded && pair ? moreUrgent(it, reviewMap[pair.id]) : it;
+            const actRow = folded && pair && shownIt !== it ? pair : r;
             return (
               <tr
                 key={r.id}
@@ -1542,7 +1807,7 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
                 aria-selected={r.id === selected}
                 class={`dg-row dg-st-${st} ${typeRowClass(r.entryType)}${r.id === selected ? " active" : ""}${r.deleted ? " row-skip" : ""}${
                   matchAll || checked.has(r.id) ? " checked" : ""
-                }`}
+                }${pair ? " dg-pair" : ""}${isSub ? " dg-sub" : ""}`}
                 onClick={() => select(r.id)}
               >
                 <td>
@@ -1554,10 +1819,32 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
                     onClick={(ev) => {
                       ev.stopPropagation();
                       toggleChecked(r.id);
+                      if (folded && pair) toggleChecked(pair.id);
                     }}
                   />
                 </td>
                 <td class="dg-date">{formatDate(r.entryDate)}</td>
+                <td class="dg-account">
+                  {accountCell(r, routeTo)}
+                  {pair && (
+                    <button
+                      class="dg-pair-toggle"
+                      title={
+                        expanded.has(r.id)
+                          ? "Fold the two sides back into one row"
+                          : `One transfer, two statement entries (${companyName(r.company)} and ${companyName(pair.company)}) — show both`
+                      }
+                      aria-expanded={expanded.has(r.id)}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        toggleExpanded(r.id);
+                      }}
+                    >
+                      ⇄ 2 entries {expanded.has(r.id) ? "▾" : "▸"}
+                    </button>
+                  )}
+                  {isSub && <div class="hints dg-sub-note">other side of the transfer above</div>}
+                </td>
                 <td class="dg-payee" title={r.statementNarration ?? undefined}>
                   <div class="dg-payee-name">
                     {r.counterparty || r.expense?.givenName || r.narration || "—"}
@@ -1569,34 +1856,52 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
                   </div>
                   <div class="dg-raw">{r.statementNarration ?? ""}</div>
                 </td>
+                <td>{folded ? companyCell(r, pair) : companyCell(r, routeTo)}</td>
+                {folded || r.contraStatus === "merged" || r.contraStatus === "cash" ? (
+                  <td class="num amt-tr" title="Moved between your own accounts">⇄ {rupee(r.amount)}</td>
+                ) : (
+                  <td class={`num ${cr ? "amt-cr" : "amt-dr"}`}>{signedRupee(r.amount, cr)}</td>
+                )}
                 <td>
-                  <span class="company-chip" style={`--hue:${companyHue(r.company)}`} title={companyName(r.company)}>
-                    {companyName(r.company)}
-                  </span>
+                  {potentialPair && folded && pair ? (
+                    <button
+                      class="dg-link"
+                      disabled={ro || rowBusy === r.id}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        rowLink(r, pair);
+                      }}
+                      title={`Both sides are imported — link them as one ${
+                        pair.company === r.company ? "contra" : "fund transfer"
+                      }`}
+                    >
+                      Link as {pair.company === r.company ? "contra" : "fund transfer"}
+                    </button>
+                  ) : (
+                    ledgerCell(r, it)
+                  )}
                 </td>
-                <td class={`num ${cr ? "amt-cr" : "amt-dr"}`}>{signedRupee(r.amount, cr)}</td>
-                <td>{ledgerCell(r, it)}</td>
                 <td>{narrCell(r, it)}</td>
                 <td>
-                  <span class={STATUS_CLASS[st]} title={STATUS_TITLE[st]}>
-                    {statusWord(it)}
+                  <span class={STATUS_CLASS[shownIt?.status ?? st]} title={STATUS_TITLE[shownIt?.status ?? st]}>
+                    {statusWord(shownIt)}
                   </span>
                 </td>
                 <td class="dg-act">
-                  {!ro && it && (it.status === "toReview" || it.status === "toAssign" || it.status === "potential") && (
-                    needsOpen(it) ? (
-                      <button class="link-btn" onClick={(ev) => { ev.stopPropagation(); openDrawer(r.id); }} title="Needs a decision — open (Enter)">
+                  {!ro && shownIt && !potentialPair && (shownIt.status === "toReview" || shownIt.status === "toAssign" || shownIt.status === "potential") && (
+                    needsOpen(shownIt) ? (
+                      <button class="link-btn" onClick={(ev) => { ev.stopPropagation(); openDrawer(actRow.id); }} title="Needs a decision — open (Enter)">
                         Open
                       </button>
                     ) : (
                       <button
                         class="dg-accept"
-                        disabled={rowBusy === r.id || !rowAcceptable(it)}
+                        disabled={rowBusy === actRow.id || !rowAcceptable(shownIt)}
                         onClick={(ev) => {
                           ev.stopPropagation();
-                          rowAccept(r);
+                          rowAccept(actRow);
                         }}
-                        title={rowAcceptable(it) ? "Accept (A)" : "Choose the ledger first (L)"}
+                        title={rowAcceptable(shownIt) ? "Accept (A)" : "Choose the ledger first (L)"}
                       >
                         ✓
                       </button>
@@ -1933,10 +2238,36 @@ function TypeChangePanel({
 
 /** The other side of a transfer / the cross-posting's mirror / the merged
  *  contra's other account. */
+/** The entry's account (company + bank ledger), or a transfer's from → to. */
+function AccountLine({ e, partner }: { e: LedgerEntryRow; partner: LedgerEntryRow | null }) {
+  const chip = (c: string) => (
+    <span class="company-chip" style={`--hue:${companyHue(c)}`}>
+      {companyName(c)}
+    </span>
+  );
+  const route = transferRoute(e, partner);
+  if (!route) {
+    return (
+      <span>
+        {chip(e.company)} <strong>{bankName(e)}</strong>
+      </span>
+    );
+  }
+  return (
+    <span>
+      {chip(route.fromCompany)} <strong>{route.from}</strong> → {route.toCompany !== route.fromCompany && <>{chip(route.toCompany)} </>}
+      <strong>{route.to}</strong>
+    </span>
+  );
+}
+
 function PartnerLine({ partner, kind }: { partner: LedgerEntryRow; kind: BankEntryType }) {
   const what =
     kind === "crossPosting" ? "Booked in" : kind === "fundTransfer" ? "Other side" : kind === "contra" ? "Merged with" : "Linked";
-  const ledgers = [partner.debitLedgerName, partner.creditLedgerName].filter(Boolean).join(" ↔ ");
+  // A statement-side partner names its account; a mirror (cross-posting) its ledgers.
+  const ledgers = partner.isMirror
+    ? [partner.debitLedgerName, partner.creditLedgerName].filter(Boolean).join(" ↔ ")
+    : bankName(partner);
   return (
     <p class="hints partner-line">
       {what}:{" "}
@@ -2307,10 +2638,39 @@ function BankSourcePanel({
         </dl>
       </div>
     );
+  const accountBlock = (x: EntryDetail, title: string) =>
+    (x.account || x.statement) && (
+      <div class="detail-block source-account">
+        <h4 class="detail-h">{title}</h4>
+        {x.account && (
+          <p>
+            <span class="company-chip" style={`--hue:${companyHue(x.account.company)}`}>
+              {companyName(x.account.company)}
+            </span>{" "}
+            <strong>{refAccount(x.account)}</strong> ·{" "}
+            <span class={x.account.direction === "cr" ? "amt-cr" : "amt-dr"}>
+              {signedRupee(x.account.amount, x.account.direction === "cr")}
+            </span>{" "}
+            · {formatDate(x.account.entryDate)}
+          </p>
+        )}
+        {x.statement ? (
+          <p class="hints">
+            Statement {x.statement.fileName || "—"}
+            {x.statement.fromDate && x.statement.toDate
+              ? ` · ${formatDate(x.statement.fromDate)} – ${formatDate(x.statement.toDate)}`
+              : ""}
+          </p>
+        ) : (
+          <p class="hints">Generated entry (no statement of its own)</p>
+        )}
+      </div>
+    );
   const body = useMemo(
     () =>
       d && (
         <>
+          {accountBlock(d, "Account")}
           {d.statementNarration && (
             <div class="detail-block">
               <h4 class="detail-h">Original statement narration</h4>
@@ -2360,6 +2720,7 @@ function BankSourcePanel({
                   open
                 </button>
               </h4>
+              {accountBlock(pd, "Its account")}
               {pd.statementNarration && <p class="detail-original">{pd.statementNarration}</p>}
               {grid("Its statement row", pd.statementColumns)}
               {grid("Its expense row", pd.expenseColumns)}

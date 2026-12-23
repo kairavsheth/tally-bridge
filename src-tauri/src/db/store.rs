@@ -1253,7 +1253,7 @@ pub fn entry_detail(conn: &Connection, entry_id: i64) -> Result<Option<crate::mo
         .query_row(
             "SELECT e.metadata, e.running_balance, e.txn_ref, e.occurrence_index,
                     e.dedupe_key, e.override_comment, e.deleted_comment, s.raw_headers,
-                    s.overridden, s.override_comment
+                    s.overridden, s.override_comment, e.is_mirror, s.file_name, s.from_date, s.to_date
              FROM ledger_entries e JOIN statements s ON s.id = e.statement_id
              WHERE e.id = ?1",
             [entry_id],
@@ -1269,6 +1269,10 @@ pub fn entry_detail(conn: &Connection, entry_id: i64) -> Result<Option<crate::mo
                     r.get::<_, Option<String>>(7)?,
                     r.get::<_, i64>(8)? != 0,
                     r.get::<_, Option<String>>(9)?,
+                    r.get::<_, i64>(10)? != 0,
+                    r.get::<_, Option<String>>(11)?,
+                    r.get::<_, Option<String>>(12)?,
+                    r.get::<_, Option<String>>(13)?,
                 ))
             },
         )
@@ -1284,10 +1288,20 @@ pub fn entry_detail(conn: &Connection, entry_id: i64) -> Result<Option<crate::mo
         headers_s,
         statement_overridden,
         statement_override_c,
+        is_mirror,
+        file_name,
+        from_date,
+        to_date,
     )) = row
     else {
         return Ok(None);
     };
+    // The statement the entry came from (a generated mirror has none).
+    let statement = (!is_mirror).then(|| crate::models::EntryStatementInfo {
+        file_name: file_name.unwrap_or_default(),
+        from_date,
+        to_date,
+    });
 
     let meta: serde_json::Value = serde_json::from_str(&meta_s).unwrap_or_else(|_| serde_json::json!({}));
     let headers: Vec<String> = headers_s
@@ -1328,6 +1342,8 @@ pub fn entry_detail(conn: &Connection, entry_id: i64) -> Result<Option<crate::mo
         statement_overridden,
         statement_override_comment: statement_override_c,
         mobile: mobile_detail(conn, &meta)?,
+        account: entry_ref(conn, entry_id)?,
+        statement,
     }))
 }
 

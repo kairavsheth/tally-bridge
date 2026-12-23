@@ -4424,8 +4424,11 @@ button.primary.danger-bg {
 .dg-table col.c-date {
   width: 94px;
 }
+.dg-table col.c-acct {
+  width: 15%;
+}
 .dg-table col.c-payee {
-  width: 19%;
+  width: 16%;
 }
 .dg-table col.c-co {
   width: 96px;
@@ -5122,3 +5125,96 @@ button.push-card.link:disabled {
 .split-check { text-align: center; }
 .split-lines { font-size: 13px; }
 .split-lines tr + tr td { border-top: 1px solid var(--border, #ddd); }
+
+/* Daybook: the account column, and two-sided transfers folded into one row. */
+.dg-account {
+  overflow: hidden;
+}
+.dg-acct {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #2f3a4b;
+}
+.dg-route {
+  display: flex;
+  gap: 4px;
+  align-items: baseline;
+}
+.dg-route > span:not(.dg-arrow) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.dg-arrow {
+  flex: none;
+  color: var(--accent);
+  font-weight: 700;
+}
+.dg-pair-toggle {
+  border: 0;
+  background: #e8eef9;
+  color: #34507d;
+  border-radius: 9px;
+  padding: 0 7px;
+  font-size: 11px;
+  line-height: 17px;
+  cursor: pointer;
+  margin-top: 1px;
+}
+.dg-pair-toggle:hover {
+  background: #d7e2f5;
+}
+.dg-row.dg-sub > td:nth-child(2),
+.dg-row.dg-sub > td:nth-child(3) {
+  padding-left: 18px;
+}
+.dg-row.dg-sub {
+  font-size: 12px;
+}
+.dg-row.dg-pair + .dg-row.dg-sub > td {
+  border-top: 1px dashed #c9d4e6;
+}
+.dg-sub-note {
+  font-size: 11px;
+}
+.dg-co-route {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.dg-table .amt-tr {
+  color: #34507d;
+}
+.dg-link {
+  border: 1px solid var(--accent);
+  background: #fff;
+  color: var(--accent);
+  border-radius: 4px;
+  padding: 2px 8px;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.dg-link:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.ri-account {
+  margin: 2px 0;
+  font-size: 13px;
+}
+.ri-account-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #6b7280;
+  margin-right: 6px;
+}
+.review-item.ri-sub-side {
+  margin-left: 14px;
+  border-left: 2px dashed #c9d4e6;
+}
+.source-account p {
+  margin: 2px 0;
+}
