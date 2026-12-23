@@ -115,7 +115,11 @@ pub(crate) fn narration_templates(conn: &Connection, cache: &mut Cache, l: &Load
 
 /// A link's display: "Loan – B (in A) ↔ Company B".
 pub(crate) fn link_name(conn: &Connection, cache: &mut Cache, l: &dbd::LinkOption) -> Result<String> {
-    let kind = if l.kind == "addonCard" { "add-on card" } else { "family loan" };
+    let kind = match l.kind.as_str() {
+        "addonCard" => "add-on card",
+        "incomeExpense" => "income / expense",
+        _ => "family loan",
+    };
     Ok(format!("{} ↔ {} · {} ({kind})", l.own_name, cache.company_name(conn, &l.other_company)?, l.other_name))
 }
 
