@@ -72,6 +72,25 @@ pub async fn list_statements(state: State<'_, AppState>) -> Result<Vec<crate::mo
     with_db(&state, |conn| store::list_statements(conn))
 }
 
+/// Confirm a gap between a bank account's statements had no transactions:
+/// it then counts as covered (Bank › Statements).
+#[tauri::command]
+pub async fn confirm_statement_gap(
+    state: State<'_, AppState>,
+    bank_ledger_guid: String,
+    after: chrono::NaiveDate,
+    before: chrono::NaiveDate,
+    comment: String,
+) -> Result<i64> {
+    with_db(&state, |conn| store::confirm_statement_gap(conn, &bank_ledger_guid, after, before, &comment))
+}
+
+/// Undo a gap confirmation.
+#[tauri::command]
+pub async fn unconfirm_statement_gap(state: State<'_, AppState>, id: i64) -> Result<()> {
+    with_db(&state, |conn| store::unconfirm_statement_gap(conn, id))
+}
+
 /// Restore a single soft-deleted entry.
 #[tauri::command]
 pub async fn restore_entry(state: State<'_, AppState>, entry_id: i64) -> Result<()> {

@@ -84,6 +84,8 @@ pub fn run() {
             commands::transactions::delete_entry,
             commands::transactions::void_statement,
             commands::transactions::list_statements,
+            commands::transactions::confirm_statement_gap,
+            commands::transactions::unconfirm_statement_gap,
             commands::transactions::restore_entry,
             commands::transactions::entry_detail,
             commands::transactions::narration_field_options,

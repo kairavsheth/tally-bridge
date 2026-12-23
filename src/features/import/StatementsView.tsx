@@ -2,15 +2,17 @@
 // period, rows and push state — with the coverage gaps per account, a way into
 // its entries (the Daybook filtered to it) and voiding a wrong import (moved
 // here from the Daybook's entry panel: it is a statement action, not an entry
-// one).
+// one). A gap known to be empty (a dormant account, a month the bank didn't
+// issue a statement for) can be confirmed as "no transactions" so it stops
+// being reported; the confirmation can be undone.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { PageHeader } from "../../components/PageHeader";
 import { useDialogs } from "../../components/dialogs";
 import { MenuButton } from "../../components/Menu";
 import { companyName } from "../../lib/companies";
-import { formatDate, formatDateTime, formatRange } from "../../lib/format";
-import { listStatements, pushSummary, voidStatement } from "../../lib/ipc";
-import type { PushAccountStatus, StatementSummary } from "../../lib/types";
+import { formatDate, formatDateTime, formatRange, rupee } from "../../lib/format";
+import { confirmStatementGap, listStatements, pushSummary, unconfirmStatementGap, voidStatement } from "../../lib/ipc";
+import type { ConfirmedGap, DateGap, PushAccountStatus, StatementSummary } from "../../lib/types";
 import { companyHue } from "../bank/transactionType";
 
 export function StatementsView({
@@ -62,7 +64,10 @@ export function StatementsView({
       a.count++;
       m.set(r.bankLedgerGuid, a);
     }
-    return [...m.entries()].map(([guid, a]) => ({ guid, ...a, gaps: coverage.find((c) => c.ledgerGuid === guid)?.coverageGaps ?? [] }));
+    return [...m.entries()].map(([guid, a]) => {
+      const c = coverage.find((x) => x.ledgerGuid === guid);
+      return { guid, ...a, gaps: c?.coverageGaps ?? [], confirmed: c?.confirmedGaps ?? [] };
+    });
   }, [shown, coverage]);
 
   const focusRow = (i: number) =>
@@ -92,6 +97,47 @@ export function StatementsView({
     try {
       const n = await voidStatement(s.id, reason);
       setNotice(`Voided ${s.fileName}: ${n} entr${n === 1 ? "y" : "ies"} deleted. The file can be imported again.`);
+      await load();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const confirmGap = async (account: { guid: string; name: string }, g: DateGap) => {
+    const days = gapDays(g);
+    const balances =
+      g.closingBefore !== null && g.openingAfter !== null
+        ? g.closingBefore === g.openingAfter
+          ? `\n\nThe statement before closes at ${rupee(g.closingBefore)} and the next opens at the same balance.`
+          : `\n\n⚠ The statement before closes at ${rupee(g.closingBefore)} but the next opens at ${rupee(g.openingAfter)} — that difference suggests there were transactions.`
+        : "";
+    const note = await dialogs.prompt({
+      title: "No transactions in this gap",
+      message: `${account.name}: confirm there were no transactions from ${formatDate(addDays(g.after, 1))} to ${formatDate(addDays(g.before, -1))} (${days} day${days === 1 ? "" : "s"}). The gap then stops being reported; you can undo this later.${balances}`,
+      placeholder: "Note (optional) — e.g. account dormant, no statement issued",
+      required: false,
+      confirmLabel: "Confirm no transactions",
+    });
+    if (note === null) return;
+    setBusy(true);
+    try {
+      await confirmStatementGap(account.guid, g.after, g.before, note);
+      setNotice(`${account.name}: ${formatDate(addDays(g.after, 1))} → ${formatDate(addDays(g.before, -1))} confirmed as having no transactions.`);
+      await load();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const undoGap = async (account: { name: string }, g: ConfirmedGap) => {
+    setBusy(true);
+    try {
+      await unconfirmStatementGap(g.id);
+      setNotice(`${account.name}: ${formatDate(addDays(g.after, 1))} → ${formatDate(addDays(g.before, -1))} is a gap again.`);
       await load();
     } catch (e) {
       setError(String(e));
@@ -143,7 +189,24 @@ export function StatementsView({
               </div>
               {a.gaps.map((g) => (
                 <div key={g.after} class="coverage-gap">
-                  ⚠ Gap: nothing between {formatDate(g.after)} and {formatDate(g.before)}
+                  ⚠ Gap: nothing between {formatDate(g.after)} and {formatDate(g.before)}{" "}
+                  <button
+                    class="link-btn"
+                    disabled={busy}
+                    title="Confirm the account had no transactions in this period, so it stops being reported as a gap"
+                    onClick={() => confirmGap(a, g)}
+                  >
+                    No transactions…
+                  </button>
+                </div>
+              ))}
+              {a.confirmed.map((g) => (
+                <div key={`c-${g.id}`} class="coverage-gap confirmed" title={`Confirmed ${formatDateTime(g.confirmedAt)}${g.comment ? ` — ${g.comment}` : ""}`}>
+                  ✓ No transactions {formatRange(addDays(g.after, 1), addDays(g.before, -1))}
+                  {g.comment && <span class="hints"> · {g.comment}</span>}{" "}
+                  <button class="link-btn" disabled={busy} title="Report this period as a gap again" onClick={() => undoGap(a, g)}>
+                    Undo
+                  </button>
                 </div>
               ))}
             </div>
@@ -253,4 +316,16 @@ export function StatementsView({
       )}
     </div>
   );
+}
+
+/** ISO date `iso` moved by `n` days (UTC arithmetic, no time zone drift). */
+function addDays(iso: string, n: number): string {
+  const d = new Date(`${iso}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+
+/** Days strictly between the gap's ends — the days no statement covers. */
+function gapDays(g: { after: string; before: string }): number {
+  return Math.round((Date.parse(`${g.before}T00:00:00Z`) - Date.parse(`${g.after}T00:00:00Z`)) / 86_400_000) - 1;
 }
