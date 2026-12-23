@@ -98,7 +98,8 @@ pub fn render_split_message(entry: &LedgerEntryRow, bank_money: bool, lines: &[S
     }
     let mut vl = vec![xml::VoucherLine { ledger: bank, debit: bank_debit, amount_paise: entry.amount }];
     for l in lines {
-        vl.push(xml::VoucherLine { ledger: &l.ledger_name, debit: !bank_debit, amount_paise: l.amount });
+        // A negative line is a deduction: it sits on the bank's own side.
+        vl.push(xml::VoucherLine { ledger: &l.ledger_name, debit: bank_debit == (l.amount < 0), amount_paise: l.amount.abs() });
     }
     let (dm, cm) = if bank_debit { (bank_money, false) } else { (false, bank_money) };
     let vtype = xml::voucher_type(dm, cm);
@@ -245,6 +246,25 @@ mod tests {
         assert!(render_split_message(&w, false, &lines).unwrap().message.contains("<VOUCHERTYPENAME>Journal</VOUCHERTYPENAME>"));
         // Lines that don't add up never render.
         assert!(render_split_message(&e, true, &[line(1, "Rent Income", 30000), line(2, "Deposit", 1)]).is_err());
+    }
+
+    #[test]
+    fn a_negative_split_line_is_a_deduction_on_the_banks_side() {
+        // A redemption of 500.25 net of 0.25 stamp duty: 500.25 = 450 + 50.50 − 0.25.
+        let mut e = base_entry();
+        e.debit_locked = true;
+        e.credit_ledger_guid = None;
+        e.credit_ledger_name = None;
+        e.amount = 50025;
+        let lines = [line(1, "MF Units", 45000), line(2, "STCG", 5050), line(3, "Stamp Duty", -25)];
+        let msg = render_split_message(&e, true, &lines).unwrap().message;
+        assert!(msg.contains("<VOUCHERTYPENAME>Receipt</VOUCHERTYPENAME>"));
+        // Debits first: the bank and the deduction; then the credits.
+        let (bank, duty, units) = (msg.find("HDFC Bank A/c").unwrap(), msg.find("Stamp Duty").unwrap(), msg.find("MF Units").unwrap());
+        assert!(bank < duty && duty < units);
+        assert!(msg.contains("<AMOUNT>-0.25</AMOUNT>"));
+        assert!(msg.contains("<AMOUNT>-500.25</AMOUNT>"));
+        assert!(msg.contains("<AMOUNT>450.00</AMOUNT>") && msg.contains("<AMOUNT>50.50</AMOUNT>"));
     }
 
     #[test]

@@ -5,7 +5,9 @@
 //! A link couples company A's Family-Loan / Add-on-Card ledger for B with B's
 //! ledger for A. Whatever A is owed by B, B owes A — so in Tally's sign
 //! convention (negative = debit, positive = credit) the two closing balances
-//! must **sum to zero**. DB/Tally context is wired in `commands/intercompany`.
+//! must **sum to zero**. The same holds for an **income / expense** link
+//! (e.g. pocket money: the parent books an expense, the child the same amount
+//! as income), so both kinds are checked alike. DB/Tally context is wired in `commands/intercompany`.
 
 use crate::models::{BalanceStatus, LinkGroupKind, TallyLedger};
 
@@ -21,15 +23,27 @@ pub struct FoundLink {
     pub kind: LinkGroupKind,
 }
 
+/// The kind of link a ledger can be on: its group's Family-Loan / Add-on-Card
+/// kind, else (an ordinary head — not bank, not cash) income / expense.
+pub fn link_kind(l: &TallyLedger) -> Option<LinkGroupKind> {
+    match l.link_group {
+        Some(k) => Some(k),
+        None if !l.is_bank && !l.is_cash => Some(LinkGroupKind::IncomeExpense),
+        None => None,
+    }
+}
+
 /// Every link already recorded in Tally across all company combinations:
 /// each linkable ledger whose UDFs point at a ledger (by GUID) in another
-/// company, of the same group kind, which points straight back. A one-sided
-/// UDF is never guessed at. Each pair is reported once (in input order).
+/// company, of the same kind (`link_kind`), which points straight back. A
+/// one-sided UDF is never guessed at. Each pair is reported once (in input
+/// order).
 pub fn reciprocal_links(companies: &[(String, Vec<TallyLedger>)]) -> Vec<FoundLink> {
     let mut found = Vec::new();
     for (i, (company_a, ledgers_a)) in companies.iter().enumerate() {
         for (company_b, ledgers_b) in companies.iter().skip(i + 1) {
-            for a in ledgers_a.iter().filter(|l| l.link_group.is_some()) {
+            for a in ledgers_a.iter() {
+                let Some(kind) = link_kind(a) else { continue };
                 let (Some(lc), Some(ll)) = (&a.linked_company_guid, &a.linked_ledger_guid) else {
                     continue;
                 };
@@ -38,7 +52,7 @@ pub fn reciprocal_links(companies: &[(String, Vec<TallyLedger>)]) -> Vec<FoundLi
                 }
                 let Some(b) = ledgers_b
                     .iter()
-                    .find(|b| b.link_group == a.link_group && b.guid == ll.trim())
+                    .find(|b| link_kind(b) == Some(kind) && b.guid == ll.trim())
                 else {
                     continue;
                 };
@@ -52,7 +66,7 @@ pub fn reciprocal_links(companies: &[(String, Vec<TallyLedger>)]) -> Vec<FoundLi
                         company_b: company_b.clone(),
                         ledger_b_guid: b.guid.clone(),
                         ledger_b_name: b.name.clone(),
-                        kind: a.link_group.unwrap(),
+                        kind,
                     });
                 }
             }
@@ -144,6 +158,35 @@ mod tests {
             ),
         ];
         assert!(reciprocal_links(&companies).is_empty());
+    }
+
+    #[test]
+    fn finds_income_expense_pairs_but_never_mixes_them_with_loans() {
+        let mut bank = ledger("bank", None, Some(("B", "b9")));
+        bank.is_bank = true;
+        let companies = vec![
+            (
+                "A".to_string(),
+                vec![
+                    // The parent's pocket-money expense ↔ the child's income.
+                    ledger("a1", None, Some(("B", "b1"))),
+                    // An expense head pointing at a family-loan ledger.
+                    ledger("a2", None, Some(("B", "b2"))),
+                    bank,
+                ],
+            ),
+            (
+                "B".to_string(),
+                vec![
+                    ledger("b1", Some(LinkGroupKind::IncomeExpense), Some(("A", "a1"))),
+                    ledger("b2", Some(LinkGroupKind::FamilyLoan), Some(("A", "a2"))),
+                    ledger("b9", None, Some(("A", "bank"))),
+                ],
+            ),
+        ];
+        let found = reciprocal_links(&companies);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].ledger_a_guid.as_str(), found[0].kind), ("a1", LinkGroupKind::IncomeExpense));
     }
 
     #[test]

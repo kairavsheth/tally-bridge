@@ -12,6 +12,8 @@ export function Modal(props: {
   onCancel: () => void;
   children: ComponentChildren;
   footer: ComponentChildren;
+  /** A wider card (forms with a table, e.g. the split editor). */
+  wide?: boolean;
 }) {
   const cardRef = useRef<HTMLDivElement>(null);
 
@@ -31,7 +33,7 @@ export function Modal(props: {
   return (
     <div class="modal-overlay" onMouseDown={props.onCancel}>
       <div
-        class="modal-card"
+        class={`modal-card${props.wide ? " modal-wide" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-label={props.title}

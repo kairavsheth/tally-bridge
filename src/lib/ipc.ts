@@ -405,6 +405,16 @@ export function voidStatement(statementId: number, comment: string): Promise<num
   return invoke("void_statement", { statementId, comment });
 }
 
+/** Confirm a gap between an account's statements had no transactions. */
+export function confirmStatementGap(bankLedgerGuid: string, after: string, before: string, comment: string): Promise<number> {
+  return invoke("confirm_statement_gap", { bankLedgerGuid, after, before, comment });
+}
+
+/** Undo a gap confirmation: the span is a gap again. */
+export function unconfirmStatementGap(id: number): Promise<void> {
+  return invoke("unconfirm_statement_gap", { id });
+}
+
 // --- Transaction-type conversion (Day Book) --------------------------------
 
 // --- Bulk actions (Day Book multi-select) ----------------------------------

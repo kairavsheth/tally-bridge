@@ -3006,6 +3006,7 @@ pub fn push_summary(conn: &Connection, cutoff: Option<chrono::NaiveDate>) -> Res
 
         // Coverage: ranges across this account's imported statements.
         let (statement_from, statement_to, coverage_gaps) = account_coverage(conn, &guid)?;
+        let confirmed_gaps = confirmed_gaps(conn, &guid)?;
 
         // Readiness counts over active, non-mirror, in-scope entries.
         let (total, already_pushed, potential, ready, incomplete) = conn.query_row(
@@ -3077,6 +3078,7 @@ pub fn push_summary(conn: &Connection, cutoff: Option<chrono::NaiveDate>) -> Res
             statement_from,
             statement_to,
             coverage_gaps,
+            confirmed_gaps,
             covered_to_cutoff,
             computed_closing,
             // Negate the book balance into the statement's sign convention.
@@ -3200,43 +3202,156 @@ pub fn unreviewed_in_scope(
     Ok(rows.into_iter().filter(|r| pending.contains(&r.0)).collect())
 }
 
+/// A statement's coverage: (from, to, opening balance, closing balance).
+type StatementSpan = (chrono::NaiveDate, chrono::NaiveDate, Option<i64>, Option<i64>);
+
 /// Coverage span + interior gaps for one bank account's imported statements.
+/// A span the user confirmed had no transactions
+/// (`statement_gap_confirmations`) counts as covered, so it is not a gap; it
+/// never widens the span itself (from / to are the statements' own).
 fn account_coverage(
     conn: &Connection,
     bank_guid: &str,
 ) -> Result<(Option<chrono::NaiveDate>, Option<chrono::NaiveDate>, Vec<DateGap>)> {
+    use chrono::Duration;
     let mut stmt = conn.prepare(
-        "SELECT from_date, to_date FROM statements
+        "SELECT from_date, to_date, opening_balance, closing_balance FROM statements
          WHERE bank_ledger_guid = ?1 AND file_hash NOT LIKE '__generated__:%' AND voided = 0
            AND from_date IS NOT NULL AND to_date IS NOT NULL
-         ORDER BY from_date",
+         ORDER BY from_date, to_date",
     )?;
-    let ranges: Vec<(chrono::NaiveDate, chrono::NaiveDate)> = stmt
-        .query_map([bank_guid], |r| {
-            Ok((r.get::<_, chrono::NaiveDate>(0)?, r.get::<_, chrono::NaiveDate>(1)?))
-        })?
+    let statements: Vec<StatementSpan> = stmt
+        .query_map([bank_guid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
-    if ranges.is_empty() {
+    if statements.is_empty() {
         return Ok((None, None, Vec::new()));
     }
 
-    let from = ranges.iter().map(|(f, _)| *f).min();
-    let to = ranges.iter().map(|(_, t)| *t).max();
+    let from = statements.iter().map(|r| r.0).min();
+    let to = statements.iter().map(|r| r.1).max();
+
+    // Confirmed-empty spans: the days strictly between `after` and `before`.
+    let confirmed: Vec<(chrono::NaiveDate, chrono::NaiveDate)> = confirmed_gaps(conn, bank_guid)?
+        .into_iter()
+        .filter_map(|g| {
+            let (f, t) = (g.after + Duration::days(1), g.before - Duration::days(1));
+            (f <= t).then_some((f, t))
+        })
+        .collect();
+
+    Ok((from, to, coverage_gaps(&statements, &confirmed)))
+}
+
+/// Interior gaps of `statements` (sorted by from date) once the `confirmed`
+/// spans count as covered. Pure, for testing.
+fn coverage_gaps(
+    statements: &[StatementSpan],
+    confirmed: &[(chrono::NaiveDate, chrono::NaiveDate)],
+) -> Vec<DateGap> {
+    // Each span + whether it is a statement (a confirmed span has no balances).
+    let mut ranges: Vec<(StatementSpan, bool)> = statements
+        .iter()
+        .map(|r| (*r, true))
+        .chain(confirmed.iter().map(|c| ((c.0, c.1, None, None), false)))
+        .collect();
+    ranges.sort_by_key(|r| (r.0 .0, r.0 .1));
 
     // Walk the sorted ranges tracking the furthest covered date; a later
-    // statement starting more than a day after that leaves a gap.
+    // range starting more than a day after that leaves a gap. Gaps before the
+    // first statement or after the last one aren't interior.
+    let first_statement = statements.iter().map(|r| r.0).min();
+    let last_statement = statements.iter().map(|r| r.1).max();
     let mut gaps = Vec::new();
-    let mut covered_to = ranges[0].1;
-    for (f, t) in ranges.iter().skip(1) {
-        if *f > covered_to + chrono::Duration::days(1) {
-            gaps.push(DateGap { after: covered_to, before: *f });
+    let mut covered_to: Option<chrono::NaiveDate> = None;
+    let mut closing: Option<i64> = None;
+    for ((f, t, opening, close), is_statement) in ranges {
+        if Some(f) > last_statement || Some(t) < first_statement {
+            continue;
         }
-        if *t > covered_to {
-            covered_to = *t;
+        if let Some(c) = covered_to {
+            if f > c + chrono::Duration::days(1) {
+                gaps.push(DateGap {
+                    after: c,
+                    before: f,
+                    closing_before: closing,
+                    opening_after: if is_statement { opening } else { None },
+                });
+            }
+        }
+        if covered_to.map_or(true, |c| t >= c) {
+            covered_to = Some(t);
+            closing = if is_statement { close } else { None };
         }
     }
-    Ok((from, to, gaps))
+    gaps
+}
+
+/// The gaps of one bank account the user confirmed had no transactions.
+pub fn confirmed_gaps(conn: &Connection, bank_guid: &str) -> Result<Vec<crate::models::ConfirmedGap>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, after_date, before_date, comment, confirmed_at FROM statement_gap_confirmations
+         WHERE bank_ledger_guid = ?1 ORDER BY after_date",
+    )?;
+    let rows = stmt
+        .query_map([bank_guid], |r| {
+            Ok(crate::models::ConfirmedGap {
+                id: r.get(0)?,
+                after: r.get(1)?,
+                before: r.get(2)?,
+                comment: r.get(3)?,
+                confirmed_at: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Confirm that a current coverage gap of a bank account had no
+/// transactions: it then counts as covered. Refused unless `after..before` is
+/// exactly one of the account's gaps right now, or when an active entry of the
+/// account is dated inside it.
+pub fn confirm_statement_gap(
+    conn: &Connection,
+    bank_guid: &str,
+    after: chrono::NaiveDate,
+    before: chrono::NaiveDate,
+    comment: &str,
+) -> Result<i64> {
+    let (_, _, gaps) = account_coverage(conn, bank_guid)?;
+    if !gaps.iter().any(|g| g.after == after && g.before == before) {
+        return Err(Error::InvalidInput(format!(
+            "{after} → {before} is not a gap between this account's statements (any more) — reload and try again"
+        )));
+    }
+    let inside: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM ledger_entries e JOIN statements s ON s.id = e.statement_id
+         WHERE s.bank_ledger_guid = ?1 AND e.deleted = 0 AND e.is_mirror = 0
+           AND e.entry_date > ?2 AND e.entry_date < ?3",
+        params![bank_guid, after, before],
+        |r| r.get(0),
+    )?;
+    if inside > 0 {
+        return Err(Error::InvalidInput(format!(
+            "{inside} entr{} of this account fall inside the gap — it isn't empty",
+            if inside == 1 { "y" } else { "ies" }
+        )));
+    }
+    conn.execute(
+        "INSERT INTO statement_gap_confirmations (bank_ledger_guid, after_date, before_date, comment)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![bank_guid, after, before, comment.trim()],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Undo a gap confirmation: the span is a gap again (if still uncovered).
+pub fn unconfirm_statement_gap(conn: &Connection, id: i64) -> Result<()> {
+    let n = conn.execute("DELETE FROM statement_gap_confirmations WHERE id = ?1", [id])?;
+    if n == 0 {
+        return Err(Error::InvalidInput("That gap confirmation no longer exists".into()));
+    }
+    Ok(())
 }
 
 /// Active, in-scope entries blocking a push (open side unset — cross-posting
@@ -3473,6 +3588,54 @@ pub(crate) mod tests {
         let (from, to, gaps) = account_coverage(&conn, "bank-guid-1").unwrap();
         assert_eq!((from, to), (Some(d(4, 1)), Some(d(5, 1))));
         assert!(gaps.is_empty());
+    }
+
+    #[test]
+    fn confirmed_gap_counts_as_covered() {
+        let d = |m, day| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
+        let stmts = vec![(d(4, 1), d(4, 30), Some(1_000), Some(5_000)), (d(6, 1), d(6, 30), Some(5_000), Some(9_000))];
+        let gaps = coverage_gaps(&stmts, &[]);
+        assert_eq!(gaps.len(), 1);
+        assert_eq!((gaps[0].after, gaps[0].before), (d(4, 30), d(6, 1)));
+        assert_eq!((gaps[0].closing_before, gaps[0].opening_after), (Some(5_000), Some(5_000)));
+        // Confirmed May: no gap.
+        assert!(coverage_gaps(&stmts, &[(d(5, 1), d(5, 31))]).is_empty());
+        // A confirmation covering only part of it leaves the rest a gap.
+        let rest = coverage_gaps(&stmts, &[(d(5, 1), d(5, 15))]);
+        assert_eq!((rest[0].after, rest[0].before, rest[0].closing_before), (d(5, 15), d(6, 1), None));
+        // A confirmation outside the statements doesn't widen anything.
+        assert_eq!(coverage_gaps(&stmts, &[(d(8, 1), d(8, 31))]).len(), 1);
+    }
+
+    #[test]
+    fn confirm_and_undo_a_statement_gap() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        let d = |m, day| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
+        let mut a = args(vec![row(100, "X", "k1")]); // dated 2026-05-01
+        a.period_from = Some(d(4, 1));
+        a.period_to = Some(d(5, 1));
+        save_import(&mut conn, &a, &[]).unwrap();
+        let mut b = args(vec![row(200, "Y", "k2")]);
+        b.file_hash = "hash-2".into();
+        b.period_from = Some(d(7, 1));
+        b.period_to = Some(d(7, 31));
+        b.rows[0].txn_date = d(7, 3);
+        save_import(&mut conn, &b, &[]).unwrap();
+        let (_, _, gaps) = account_coverage(&conn, "bank-guid-1").unwrap();
+        assert_eq!((gaps[0].after, gaps[0].before), (d(5, 1), d(7, 1)));
+
+        // Not exactly a current gap: refused.
+        assert!(confirm_statement_gap(&conn, "bank-guid-1", d(5, 2), d(7, 1), "").is_err());
+        let id = confirm_statement_gap(&conn, "bank-guid-1", d(5, 1), d(7, 1), "dormant").unwrap();
+        assert!(account_coverage(&conn, "bank-guid-1").unwrap().2.is_empty());
+        let summary = push_summary(&conn, None).unwrap();
+        assert!(summary.accounts[0].coverage_gaps.is_empty());
+        assert_eq!(summary.accounts[0].confirmed_gaps[0].comment, "dormant");
+        // Already confirmed: no longer a gap to confirm.
+        assert!(confirm_statement_gap(&conn, "bank-guid-1", d(5, 1), d(7, 1), "").is_err());
+
+        unconfirm_statement_gap(&conn, id).unwrap();
+        assert_eq!(account_coverage(&conn, "bank-guid-1").unwrap().2.len(), 1);
     }
 
     #[test]
@@ -4246,6 +4409,96 @@ pub(crate) mod tests {
         clear_transfer_tag(&mut conn, a).unwrap();
         assert_eq!(get_entry(&conn, a).unwrap().unwrap().entry_type, "normal");
         assert_eq!(query_entries(&conn, &q(vec![fc("type", "eq", "crossPosting")])).unwrap().total, 0);
+    }
+
+    /// Pocket money: the parent's company books it as an expense, the
+    /// child's as income. Linking the two heads makes them a pair, exactly
+    /// like a family loan: a fund transfer books through it, a cross-posting
+    /// mirrors through it, and neither head is an external head any more.
+    #[test]
+    fn linked_income_and_expense_heads_book_transfers_and_cross_postings() {
+        use crate::models::LinkGroupKind;
+        let mut conn = crate::db::open_in_memory().unwrap();
+        crate::db::cache::upsert_ledgers(
+            &conn,
+            "Demo Co",
+            &[ledger("bank-guid-1", "A Bank", "Bank Accounts"), ledger("pm-exp", "Pocket Money", "Indirect Expenses")],
+        )
+        .unwrap();
+        crate::db::cache::upsert_ledgers(
+            &conn,
+            "Company B",
+            &[
+                ledger("co-b-bank", "B Bank", "Bank Accounts"),
+                ledger("pm-inc", "Pocket Money Received", "Indirect Incomes"),
+                ledger("phone-b", "Phone", "Indirect Expenses"),
+            ],
+        )
+        .unwrap();
+        assert!(ledger_is_external(&conn, "pm-exp", "Demo Co").unwrap());
+        let link = crate::db::intercompany::insert(
+            &conn,
+            &crate::models::IntercompanyLinkInput {
+                company_a: "Demo Co".into(),
+                ledger_a_guid: "pm-exp".into(),
+                ledger_a_name: "Pocket Money".into(),
+                company_b: "Company B".into(),
+                ledger_b_guid: "pm-inc".into(),
+                ledger_b_name: "Pocket Money Received".into(),
+            },
+            LinkGroupKind::IncomeExpense,
+            LinkGroupKind::IncomeExpense,
+            false,
+        )
+        .unwrap()
+        .id;
+        crate::db::cache::mark_linked_heads(&conn).unwrap();
+        fn lg(conn: &Connection, g: &str) -> Option<crate::models::LinkGroupKind> {
+            crate::db::cache::ledger_by_guid(conn, g).unwrap().unwrap().link_group
+        }
+        assert_eq!(lg(&conn, "pm-exp"), Some(LinkGroupKind::IncomeExpense));
+        assert_eq!(lg(&conn, "pm-inc"), Some(LinkGroupKind::IncomeExpense));
+        assert_eq!(lg(&conn, "phone-b"), None);
+        assert!(!ledger_is_external(&conn, "pm-exp", "Demo Co").unwrap());
+        // A re-fetch of the ledgers from Tally keeps the mark.
+        crate::db::cache::upsert_ledgers(
+            &conn,
+            "Demo Co",
+            &[ledger("bank-guid-1", "A Bank", "Bank Accounts"), ledger("pm-exp", "Pocket Money", "Indirect Expenses")],
+        )
+        .unwrap();
+        assert_eq!(lg(&conn, "pm-exp"), Some(LinkGroupKind::IncomeExpense));
+
+        // The monthly transfer: parent's bank → child's bank.
+        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "ha", vec![row(-500_000, "NEFT TO CHILD", "ka")]), &[]).unwrap();
+        save_import(&mut conn, &co_args("Company B", "co-b-bank", "B Bank", "hb", vec![row(500_000, "NEFT FROM PARENT", "kb")]), &[]).unwrap();
+        let a = id_of(&conn, "NEFT TO CHILD");
+        let b = id_of(&conn, "NEFT FROM PARENT");
+        convert_to_transfer(&mut conn, a, b, link).unwrap();
+        assert_eq!(get_entry(&conn, a).unwrap().unwrap().debit_ledger_guid.as_deref(), Some("pm-exp"));
+        assert_eq!(get_entry(&conn, b).unwrap().unwrap().credit_ledger_guid.as_deref(), Some("pm-inc"));
+        // Unlinking would strand the transfer's pair side.
+        assert_eq!(crate::db::intercompany::unpushed_pair_uses(&conn, &["pm-exp", "pm-inc"]).unwrap(), 2);
+        clear_transfer_tag(&mut conn, a).unwrap();
+
+        // The parent pays the child's phone bill as pocket money.
+        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "hc", vec![row(-60_000, "PHONE BILL", "kc")]), &[]).unwrap();
+        let c = id_of(&conn, "PHONE BILL");
+        convert_to_cross_posting(&mut conn, c, link, "phone-b", "Phone").unwrap();
+        assert_eq!(get_entry(&conn, c).unwrap().unwrap().debit_ledger_guid.as_deref(), Some("pm-exp"));
+        let mid = get_entry(&conn, c).unwrap().unwrap().cross_post_partner.unwrap().id;
+        // The mirror's pair half is found by its link mark: editing the head
+        // leaves the income side alone.
+        set_counterpart(&conn, mid, "phone-b", "Phone").unwrap();
+        let m = get_entry(&conn, mid).unwrap().unwrap();
+        assert_eq!((m.debit_ledger_guid.as_deref(), m.credit_ledger_guid.as_deref()), (Some("phone-b"), Some("pm-inc")));
+        clear_transfer_tag(&mut conn, c).unwrap();
+
+        // Unlinked, the heads are ordinary heads again.
+        crate::db::intercompany::delete(&conn, link).unwrap();
+        crate::db::cache::mark_linked_heads(&conn).unwrap();
+        assert_eq!(lg(&conn, "pm-exp"), None);
+        assert!(ledger_is_external(&conn, "pm-exp", "Demo Co").unwrap());
     }
 
     #[test]

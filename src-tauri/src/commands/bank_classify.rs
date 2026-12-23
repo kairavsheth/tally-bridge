@@ -1301,6 +1301,23 @@ mod tests {
         assert!(store::get_entry(&conn, mirror).unwrap().unwrap().deleted);
         assert_eq!(crate::db::intercompany::pending_net(&conn, "fam-a").unwrap(), 0);
 
+        // A negative line is a deduction (e.g. stamp duty withheld): allowed,
+        // as long as the lines still add up; a zero line is not.
+        assert!(save_split(&mut conn, &mut cache, id, &[line(Some("rent-a"), 50_000, None), line(Some("food-a"), 0, None)]).is_err());
+        save_split(
+            &mut conn,
+            &mut cache,
+            id,
+            &[line(Some("rent-a"), 51_000, None), line(Some("food-a"), 1_500, None), line(None, -2_500, Some(("fam-a", "exp-b")))],
+        )
+        .unwrap();
+        let r = review(&conn, id);
+        assert_eq!(r.split_lines.iter().map(|l| l.amount).collect::<Vec<_>>(), [51_000, 1_500, -2_500]);
+        // Its mirror books the other way round: the head debited, the loan credited.
+        let m = store::get_entry(&conn, r.split_lines[2].mirror_entry_id.unwrap()).unwrap().unwrap();
+        assert_eq!((m.amount, m.debit_ledger_guid.as_deref(), m.credit_ledger_guid.as_deref()), (2_500, Some("exp-b"), Some("fam-b")));
+        assert_eq!(crate::db::intercompany::pending_net(&conn, "fam-a").unwrap(), -2_500);
+
         // Change type → Normal removes the split: a normal entry to classify
         // again (the classifier may propose a counterpart — never reviewed).
         convert(&mut conn, &mut cache, id, "normal", &[], false).unwrap();

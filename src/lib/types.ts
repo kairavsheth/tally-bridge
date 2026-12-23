@@ -22,7 +22,9 @@ export interface TallyConnection {
 }
 
 /** Eligible parent group for intercompany linking. */
-export type LinkGroupKind = "familyLoan" | "addonCard";
+/** A pair ledger: Family Loans / Add-on Cards by group, or an income /
+ *  expense head that is on a link (e.g. pocket money). */
+export type LinkGroupKind = "familyLoan" | "addonCard" | "incomeExpense";
 
 export interface TallyLedger {
   guid: string;
@@ -38,7 +40,8 @@ export interface TallyLedger {
   bankAccountNo: string | null;
   openingBalance: number | null;
   closingBalance: number | null;
-  /** In a "Family Loans" or "Add-on Cards" group; null if not linkable. */
+  /** In a "Family Loans" or "Add-on Cards" group, or an income / expense
+   *  head on a link; null otherwise. */
   linkGroup: LinkGroupKind | null;
   /** LINKEDCOMPANY/LINKEDLEDGER UDF values read from Tally, if any: the
    *  linked company's and ledger's GUIDs. */
@@ -945,6 +948,19 @@ export interface VoucherResult {
 export interface DateGap {
   after: string; // ISO date — coverage stops here
   before: string; // ISO date — coverage resumes here
+  /** Closing balance of the statement ending on `after`, when printed (paise). */
+  closingBefore: number | null;
+  /** Opening balance of the statement starting on `before`, when printed (paise). */
+  openingAfter: number | null;
+}
+
+/** A gap the user confirmed had no transactions (counts as covered). */
+export interface ConfirmedGap {
+  id: number;
+  after: string;
+  before: string;
+  comment: string;
+  confirmedAt: string;
 }
 
 export interface PushAccountStatus {
@@ -955,6 +971,8 @@ export interface PushAccountStatus {
   statementFrom: string | null;
   statementTo: string | null;
   coverageGaps: DateGap[];
+  /** Gaps confirmed to have had no transactions (can be undone). */
+  confirmedGaps: ConfirmedGap[];
   coveredToCutoff: boolean;
   /** Closing per imported statements as of the cutoff (paise, statement sign). */
   computedClosing: number | null;
