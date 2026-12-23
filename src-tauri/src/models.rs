@@ -100,12 +100,19 @@ pub struct TallyLedger {
     pub roles: Vec<String>,
 }
 
-/// Which eligible parent group a linkable ledger belongs to.
+/// What kind of intercompany pair a linkable ledger is on: a Family-Loan or
+/// Add-on-Card ledger (from its group's role), or an ordinary income /
+/// expense head linked to its counterpart in another company (e.g. pocket
+/// money: the parent's expense ↔ the child's income). An `IncomeExpense`
+/// head isn't linkable by its group — it becomes one by being on a link
+/// (`db::cache::mark_linked_heads`), and from then on it is a pair ledger,
+/// no longer an external head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LinkGroupKind {
     FamilyLoan,
     AddonCard,
+    IncomeExpense,
 }
 
 impl LinkGroupKind {
@@ -113,6 +120,7 @@ impl LinkGroupKind {
         match self {
             LinkGroupKind::FamilyLoan => "familyLoan",
             LinkGroupKind::AddonCard => "addonCard",
+            LinkGroupKind::IncomeExpense => "incomeExpense",
         }
     }
 }
@@ -124,6 +132,7 @@ impl std::str::FromStr for LinkGroupKind {
         match s {
             "familyLoan" => Ok(LinkGroupKind::FamilyLoan),
             "addonCard" => Ok(LinkGroupKind::AddonCard),
+            "incomeExpense" => Ok(LinkGroupKind::IncomeExpense),
             _ => Err(()),
         }
     }
@@ -1974,7 +1983,8 @@ pub struct DeleteAllDataArgs {
 // --- Intercompany account linking -------------------------------------
 
 /// A two-way mapping between one company's Family Loans / Add-on Cards
-/// ledger and its counterpart in another company. Saving pushes
+/// ledger (or an income / expense head) and its counterpart in another
+/// company. Saving pushes
 /// LINKEDCOMPANY/LINKEDLEDGER onto both ledgers in Tally; this row is the
 /// local cache/source of truth for the Settings UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2102,6 +2112,24 @@ pub struct DateGap {
     pub after: NaiveDate,
     /// Start of the next statement (coverage resumes here).
     pub before: NaiveDate,
+    /// Closing balance of the statement that ends on `after`, when printed
+    /// (paise, statement sign) — a hint for confirming the gap was empty.
+    #[serde(default)]
+    pub closing_before: Option<i64>,
+    /// Opening balance of the statement that starts on `before`, when printed.
+    #[serde(default)]
+    pub opening_after: Option<i64>,
+}
+
+/// A gap the user confirmed had no transactions: it counts as covered.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmedGap {
+    pub id: i64,
+    pub after: NaiveDate,
+    pub before: NaiveDate,
+    pub comment: String,
+    pub confirmed_at: String,
 }
 
 /// Per bank-account readiness for the push-to-Tally summary, evaluated up to
@@ -2117,8 +2145,12 @@ pub struct PushAccountStatus {
     /// Earliest / latest statement coverage dates across imported statements.
     pub statement_from: Option<NaiveDate>,
     pub statement_to: Option<NaiveDate>,
-    /// Interior gaps between adjacent imported statements.
+    /// Interior gaps between adjacent imported statements (confirmed-empty
+    /// spans excluded).
     pub coverage_gaps: Vec<DateGap>,
+    /// Gaps the user confirmed had no transactions (can be undone).
+    #[serde(default)]
+    pub confirmed_gaps: Vec<ConfirmedGap>,
     /// The latest imported statement reaches at least the cutoff date.
     pub covered_to_cutoff: bool,
     /// Closing balance per the imported statements as of the cutoff: the

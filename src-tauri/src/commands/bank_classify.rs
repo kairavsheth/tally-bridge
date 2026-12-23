@@ -38,6 +38,12 @@ fn with_db<T>(state: &State<'_, AppState>, f: impl FnOnce(&mut Connection) -> Re
     f(conn)
 }
 
+/// `with_db` for a Daybook action the user can undo with Ctrl+Z
+/// (`db::undo`): everything it writes is one undo step.
+fn with_undo<T>(state: &State<'_, AppState>, label: &str, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+    with_db(state, |conn| db::undo::record(conn, label, f))
+}
+
 // --- Review items ---------------------------------------------------------------
 
 /// The review item of a loaded entry with display names resolved, and every
@@ -265,21 +271,29 @@ pub async fn classify_bank_entries(
     entry_ids: Option<Vec<i64>>,
     rerun: bool,
 ) -> Result<TradeClassifyResult> {
+    // A user's Re-classify can be undone; classifying new entries can't.
+    let label = (rerun && entry_ids.is_some()).then_some("Re-classify");
     with_db(&state, |conn| {
-        let ids: Vec<i64> = match entry_ids {
-            Some(ids) => ids,
-            None => {
-                let done: std::collections::HashSet<i64> =
-                    db::learn::classified_entities(conn, DOMAIN)?.into_iter().collect();
-                let mut stmt = conn.prepare(
-                    "SELECT id FROM ledger_entries
-                     WHERE deleted = 0 AND is_mirror = 0 AND tally_voucher_id IS NULL ORDER BY entry_date, id",
-                )?;
-                let all: Vec<i64> = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-                all.into_iter().filter(|id| rerun || !done.contains(id)).collect()
-            }
+        let run = |conn: &mut Connection| -> Result<TradeClassifyResult> {
+            let ids: Vec<i64> = match entry_ids {
+                Some(ids) => ids,
+                None => {
+                    let done: std::collections::HashSet<i64> =
+                        db::learn::classified_entities(conn, DOMAIN)?.into_iter().collect();
+                    let mut stmt = conn.prepare(
+                        "SELECT id FROM ledger_entries
+                         WHERE deleted = 0 AND is_mirror = 0 AND tally_voucher_id IS NULL ORDER BY entry_date, id",
+                    )?;
+                    let all: Vec<i64> = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                    all.into_iter().filter(|id| rerun || !done.contains(id)).collect()
+                }
+            };
+            db::bank_classify::classify_entries(conn, &ids, rerun)
         };
-        db::bank_classify::classify_entries(conn, &ids, rerun)
+        match label {
+            Some(l) => db::undo::record(conn, l, run),
+            None => run(conn),
+        }
     })
 }
 
@@ -362,7 +376,8 @@ pub async fn record_bank_decisions(
     entry_id: i64,
     decisions: Vec<SlotDecision>,
 ) -> Result<BankEntryReview> {
-    with_db(&state, |conn| {
+    let label = decision_label(&decisions);
+    with_undo(&state, &label, |conn| {
         let mut cache = Cache::default();
         record_decisions(conn, &mut cache, entry_id, decisions)?;
         entry_review(conn, &mut cache, entry_id)
@@ -457,7 +472,8 @@ fn bulk_decisions(conn: &Connection, cache: &mut Cache, id: i64, action: &BankBu
 /// the learner learns from, exactly as on the entry panel.
 #[tauri::command]
 pub async fn bulk_bank_review(state: State<'_, AppState>, entry_ids: Vec<i64>, action: BankBulkAction) -> Result<BankBulkResult> {
-    with_db(&state, |conn| bulk_review(conn, &entry_ids, &action))
+    let label = format!("{} on {} entr{}", bulk_label(&action), entry_ids.len(), if entry_ids.len() == 1 { "y" } else { "ies" });
+    with_undo(&state, &label, |conn| bulk_review(conn, &entry_ids, &action))
 }
 
 fn bulk_review(conn: &mut Connection, ids: &[i64], action: &BankBulkAction) -> Result<BankBulkResult> {
@@ -808,7 +824,8 @@ pub async fn convert_bank_entry(
     decisions: Vec<SlotDecision>,
     via_chip: bool,
 ) -> Result<BankEntryReview> {
-    with_db(&state, |conn| {
+    let label = format!("Change to {}", dc::type_label(&target_type));
+    with_undo(&state, &label, |conn| {
         let mut cache = Cache::default();
         convert(conn, &mut cache, entry_id, &target_type, &decisions, via_chip)?;
         entry_review(conn, &mut cache, entry_id)
@@ -1014,7 +1031,7 @@ pub(crate) fn link_entries(
 /// user's own entry), the narration keeps its own review.
 #[tauri::command]
 pub async fn set_bank_entry_split(state: State<'_, AppState>, entry_id: i64, lines: Vec<SplitLineInput>) -> Result<BankEntryReview> {
-    with_db(&state, |conn| {
+    with_undo(&state, "Split across ledgers", |conn| {
         let mut cache = Cache::default();
         save_split(conn, &mut cache, entry_id, &lines)?;
         entry_review(conn, &mut cache, entry_id)
@@ -1043,7 +1060,7 @@ fn save_split(conn: &mut Connection, cache: &mut Cache, id: i64, lines: &[SplitL
 /// Undo a split: the entry is a normal one again, to classify.
 #[tauri::command]
 pub async fn clear_bank_entry_split(state: State<'_, AppState>, entry_id: i64) -> Result<BankEntryReview> {
-    with_db(&state, |conn| {
+    with_undo(&state, "Remove split", |conn| {
         let mut cache = Cache::default();
         let l = load(conn, entry_id)?;
         if read_only(&l) {
@@ -1069,7 +1086,7 @@ pub async fn unreview_bank_slots(
     entry_id: i64,
     slots: Vec<String>,
 ) -> Result<BankEntryReview> {
-    with_db(&state, |conn| {
+    with_undo(&state, "Un-review", |conn| {
         let l = load(conn, entry_id)?;
         if read_only(&l) {
             return Err(Error::InvalidInput("this entry is read-only (pushed or deleted)".into()));
@@ -1101,6 +1118,41 @@ pub async fn unreview_bank_slots(
         classify_entry(conn, &mut cache, entry_id, false, &mut out)?;
         entry_review(conn, &mut cache, entry_id)
     })
+}
+
+/// Ctrl+Z: revert the latest Daybook action (see `db::undo`).
+#[tauri::command]
+pub async fn undo_bank_action(state: State<'_, AppState>) -> Result<Option<db::undo::UndoResult>> {
+    with_db(&state, db::undo::undo_last)
+}
+
+/// What Ctrl+Z would undo now, if anything.
+#[tauri::command]
+pub async fn bank_undo_label(state: State<'_, AppState>) -> Result<Option<String>> {
+    with_db(&state, |conn| db::undo::peek(conn))
+}
+
+/// A short name for a set of review decisions (the undo label).
+fn decision_label(decisions: &[SlotDecision]) -> String {
+    let field = |d: &SlotDecision| d.slot.split(':').next().unwrap_or("").to_string();
+    match decisions {
+        [d] if field(d) == "narration" => "Narration".into(),
+        [d] if matches!(field(d).as_str(), "counterLedger" | "cashLedger") => "Ledger".into(),
+        [d] if field(d) == "opposite" => "Link the opposite entry".into(),
+        _ => "Review".into(),
+    }
+}
+
+fn bulk_label(a: &BankBulkAction) -> &'static str {
+    match a {
+        BankBulkAction::AcceptAll => "Accept all",
+        BankBulkAction::SetLedger { .. } => "Set ledger",
+        BankBulkAction::SetNarration { .. } => "Set narration",
+        BankBulkAction::CrossPost { .. } => "Cross-post",
+        BankBulkAction::ConvertRegular => "Convert to regular",
+        BankBulkAction::Delete { .. } => "Delete",
+        BankBulkAction::Restore => "Restore",
+    }
 }
 
 // --- Seed (starting knowledge) ------------------------------------------------
@@ -1347,6 +1399,23 @@ mod tests {
         assert!(store::get_entry(&conn, mirror).unwrap().unwrap().deleted);
         assert_eq!(crate::db::intercompany::pending_net(&conn, "fam-a").unwrap(), 0);
 
+        // A negative line is a deduction (e.g. stamp duty withheld): allowed,
+        // as long as the lines still add up; a zero line is not.
+        assert!(save_split(&mut conn, &mut cache, id, &[line(Some("rent-a"), 50_000, None), line(Some("food-a"), 0, None)]).is_err());
+        save_split(
+            &mut conn,
+            &mut cache,
+            id,
+            &[line(Some("rent-a"), 51_000, None), line(Some("food-a"), 1_500, None), line(None, -2_500, Some(("fam-a", "exp-b")))],
+        )
+        .unwrap();
+        let r = review(&conn, id);
+        assert_eq!(r.split_lines.iter().map(|l| l.amount).collect::<Vec<_>>(), [51_000, 1_500, -2_500]);
+        // Its mirror books the other way round: the head debited, the loan credited.
+        let m = store::get_entry(&conn, r.split_lines[2].mirror_entry_id.unwrap()).unwrap().unwrap();
+        assert_eq!((m.amount, m.debit_ledger_guid.as_deref(), m.credit_ledger_guid.as_deref()), (2_500, Some("exp-b"), Some("fam-b")));
+        assert_eq!(crate::db::intercompany::pending_net(&conn, "fam-a").unwrap(), -2_500);
+
         // Change type → Normal removes the split: a normal entry to classify
         // again (the classifier may propose a counterpart — never reviewed).
         convert(&mut conn, &mut cache, id, "normal", &[], false).unwrap();
@@ -1489,6 +1558,57 @@ mod tests {
         assert_eq!(review(&conn, ids[0]).item.status, "deleted");
         assert_eq!(bulk_review(&mut conn, &ids, &BankBulkAction::Restore).unwrap().applied, 2);
         assert_ne!(review(&conn, ids[0]).item.status, "deleted");
+    }
+
+    /// Ctrl+Z: a bulk cross-posting (mirrors, links, what it taught) and a
+    /// single decision revert exactly, one action at a time.
+    #[test]
+    fn undo_reverts_daybook_actions_exactly() {
+        let mut conn = setup();
+        let ps = ["POS 1111 OFFICE MART", "POS 2222 OFFICE MART"];
+        import(&mut conn, "h1", &[(ps[0], -10_000), (ps[1], -20_000)]);
+        classify_all(&mut conn);
+        let ids: Vec<i64> = ps.iter().map(|p| id_of(&conn, p)).collect();
+        // Everything a Daybook action can touch, as text.
+        let snap = |c: &Connection| -> String {
+            let mut out = String::new();
+            for t in ["ledger_entries", "statements", "learn_examples", "learn_assignments", "transfer_signatures", "entry_splits"] {
+                let mut st = c.prepare(&format!("SELECT * FROM {t} ORDER BY rowid")).unwrap();
+                let n = st.column_count();
+                let rows = st
+                    .query_map([], |r| {
+                        Ok((0..n).map(|i| format!("{:?}", r.get_ref(i).unwrap())).collect::<Vec<_>>().join("|"))
+                    })
+                    .unwrap();
+                for r in rows {
+                    out.push_str(&format!("{t}: {}\n", r.unwrap()));
+                }
+            }
+            out
+        };
+        let s0 = snap(&conn);
+
+        let xp = BankBulkAction::CrossPost { company: "Company B".into(), pair: "fam-a".into(), head: "exp-b".into() };
+        let r = db::undo::record(&mut conn, "Cross-post", |c| bulk_review(c, &ids, &xp)).unwrap();
+        assert_eq!(r.applied, 2, "{:?}", r.skipped);
+        let s1 = snap(&conn);
+        assert_ne!(s1, s0);
+        // Reading the review afterwards writes nothing that blocks the undo.
+        let _ = review(&conn, ids[0]);
+
+        let d = SlotDecision { slot: "narration".into(), label_id: Some("n:Office supplies".into()), label_name: None, via_chip: false };
+        db::undo::record(&mut conn, "Narration", |c| record_decisions(c, &mut Cache::default(), ids[0], vec![d])).unwrap();
+        assert_eq!(review(&conn, ids[0]).entry.narration, "Office supplies");
+
+        let u = db::undo::undo_last(&mut conn).unwrap().unwrap();
+        assert_eq!((u.label.as_str(), u.remaining), ("Narration", 1));
+        assert_eq!(snap(&conn), s1);
+        let u = db::undo::undo_last(&mut conn).unwrap().unwrap();
+        assert_eq!(u.label, "Cross-post");
+        assert!(ids.iter().all(|id| u.entry_ids.contains(id)), "{:?}", u.entry_ids);
+        assert_eq!(snap(&conn), s0);
+        assert_eq!(review(&conn, ids[0]).item.entry_type, "normal");
+        assert!(db::undo::undo_last(&mut conn).unwrap().is_none());
     }
 
     /// `unreview_bank_slots` minus the Tauri state.

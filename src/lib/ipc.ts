@@ -7,6 +7,7 @@ import type {
   StatementAccountGuess,
   BankBulkAction,
   BankBulkResult,
+  UndoResult,
   SlotNeighbours,
   AuthStatus,
   BackupResult,
@@ -402,6 +403,16 @@ export function listStatements(): Promise<StatementSummary[]> {
 
 export function voidStatement(statementId: number, comment: string): Promise<number> {
   return invoke("void_statement", { statementId, comment });
+}
+
+/** Confirm a gap between an account's statements had no transactions. */
+export function confirmStatementGap(bankLedgerGuid: string, after: string, before: string, comment: string): Promise<number> {
+  return invoke("confirm_statement_gap", { bankLedgerGuid, after, before, comment });
+}
+
+/** Undo a gap confirmation: the span is a gap again. */
+export function unconfirmStatementGap(id: number): Promise<void> {
+  return invoke("unconfirm_statement_gap", { id });
 }
 
 // --- Transaction-type conversion (Day Book) --------------------------------
@@ -867,6 +878,16 @@ export function setBankEntrySplit(entryId: number, lines: SplitLineInput[]): Pro
 /** Undo a split: a normal entry to classify again. */
 export function clearBankEntrySplit(entryId: number): Promise<BankEntryReview> {
   return invoke("clear_bank_entry_split", { entryId });
+}
+
+/** Ctrl+Z on the Daybook: revert the latest action (null = nothing to undo). */
+export function undoBankAction(): Promise<UndoResult | null> {
+  return invoke("undo_bank_action");
+}
+
+/** What Ctrl+Z would undo on the Daybook now, if anything. */
+export function bankUndoLabel(): Promise<string | null> {
+  return invoke("bank_undo_label");
 }
 
 export function unreviewBankSlots(entryId: number, slots: string[]): Promise<BankEntryReview> {

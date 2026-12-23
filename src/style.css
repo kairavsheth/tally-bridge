@@ -4460,6 +4460,40 @@ button.primary.danger-bg {
   padding: 6px 6px;
   border-bottom: 1px solid var(--line);
 }
+/* Drag a column header's right edge to resize it (Daybook grid). */
+.dg-col-resize {
+  position: absolute;
+  top: 0;
+  right: -3px;
+  width: 7px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 3;
+  touch-action: none;
+}
+.dg-col-resize::after {
+  content: "";
+  position: absolute;
+  top: 25%;
+  bottom: 25%;
+  left: 3px;
+  width: 1px;
+  background: transparent;
+}
+.dg-table th:hover .dg-col-resize::after,
+.dg-col-resize:hover::after {
+  background: #c7c4b2;
+}
+.dg-col-resize:hover::after {
+  background: #6b7a90;
+  top: 0;
+  bottom: 0;
+}
+body.col-resizing,
+body.col-resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
 .dg-table td {
   padding: 3px 6px;
   border-bottom: 1px solid #efede2;
@@ -4649,6 +4683,19 @@ button.primary.danger-bg {
   border: 1px solid #b7e2c7;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12);
   pointer-events: auto;
+}
+.dg-toast .dg-undo {
+  flex: none;
+  border: 1px solid #9fd3b3;
+  background: #fff;
+  color: #166534;
+  border-radius: 4px;
+  padding: 2px 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.dg-toast .dg-undo:hover {
+  background: #f3fbf6;
 }
 .dg-toast.err {
   background: #fdecec;
@@ -4871,6 +4918,9 @@ button.primary.danger-bg {
   color: #9a3412;
   font-size: 12px;
   margin-top: 2px;
+}
+.coverage-gap.confirmed {
+  color: #3f6212;
 }
 .toolbar-row {
   display: flex;
@@ -5113,14 +5163,18 @@ button.push-card.link:disabled {
 .pb-totals { font-variant-numeric: tabular-nums; }
 
 /* Split across ledgers (SplitEditor + the entry panel's line list). */
-.split-editor { min-width: 640px; }
+.modal-card.modal-wide { width: min(900px, 96vw); max-height: 92vh; }
+.modal-wide .modal-body { overflow: auto; }
+.split-editor { min-width: 0; }
 .split-table, .split-lines { width: 100%; border-collapse: collapse; margin: 6px 0; }
 .split-table th { text-align: left; font-weight: 600; font-size: 12px; padding: 4px 6px; }
 .split-table td, .split-lines td { padding: 3px 6px; vertical-align: top; }
 .split-table .num, .split-lines .num { text-align: right; white-space: nowrap; }
-.split-ledger { min-width: 240px; }
+.split-ledger { min-width: 200px; width: 45%; }
+.split-table input.slot-text { width: 100%; box-sizing: border-box; }
 .split-xpost { display: flex; flex-direction: column; gap: 4px; }
-.split-amount { width: 110px; text-align: right; }
+.split-amount { text-align: right; }
+.split-table td.num, .split-table th.num { width: 120px; }
 .split-amount.invalid { border-color: var(--danger, #c33); }
 .split-check { text-align: center; }
 .split-lines { font-size: 13px; }
