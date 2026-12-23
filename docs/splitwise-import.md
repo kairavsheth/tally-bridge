@@ -38,14 +38,21 @@ balance ("you are owed ₹X" = X Dr in Tally).
 
 ## The export format
 
-No official spec; this matches the exports seen in the wild
-([sample](splitwise-import/sample-export.csv)):
+No official spec; this matches the exports seen in the wild. The dummy
+example used in the screenshots:
 
 ```
 Date,Description,Category,Cost,Currency,Kishan Desai,Arjun Mehta,Priya Nair
 
 2026-12-01,Villa booking,Hotel,36000.00,INR,24000.00,-12000.00,-12000.00
+2026-12-02,Dinner at the wharf,Dining out,5400.00,INR,-1800.00,3600.00,-1800.00
+2026-12-02,Scooter rental,Car,2400.00,INR,1600.00,-800.00,-800.00
+2026-12-03,Groceries,Groceries,1850.00,INR,0.00,-925.00,925.00
+2026-12-03,Cruise tickets,Entertainment,6000.00,INR,1000.00,1000.00,-2000.00
+2026-12-04,Beach shack lunch,Dining out,3150.00,INR,-1050.00,-1050.00,2100.00
+2026-12-05,Airport cab,Taxi,1800.00,INR,1800.00,-900.00,-900.00
 2026-12-08,Arjun Mehta paid Kishan Desai,Payment,10000.00,INR,-10000.00,10000.00,0.00
+2026-12-10,Priya Nair paid Kishan Desai,Payment,9000.00,INR,-9000.00,0.00,9000.00
 
 2026-12-23,Total balance, , ,INR,6550.00,-1075.00,-5475.00
 ```
