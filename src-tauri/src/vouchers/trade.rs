@@ -2674,3 +2674,7 @@ mod tests {
         assert_eq!(rupees(5), "0.05");
     }
 }
+
+#[cfg(test)]
+#[path = "trade_cg_after_ca_tests.rs"]
+mod cg_after_ca_tests;
