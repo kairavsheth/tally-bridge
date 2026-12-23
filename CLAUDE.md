@@ -127,7 +127,7 @@ per-file queue, each previewed / saved in turn, then the Daybook opens on all
 of them; the **Import Expense screen was removed** 2026-11-18 — expenses arrive
 from the paired Kharcha phones), **Alt+E** Statements (`StatementsView`:
 every imported statement — `list_statements` → `StatementSummary` — with
-per-account coverage + gaps, Open entries → Daybook, and **Void statement…**,
+per-account coverage + gaps — a gap can be confirmed as **no transactions** (`confirm_statement_gap`, optional note, undoable; table `statement_gap_confirmations`, migration `0007`), after which `account_coverage` counts it as covered on Statements / Home / Push —, Open entries → Daybook, and **Void statement…**,
 moved here from the Daybook entry panel), **Alt+K** Passbook entry
 (`PassbookEntryView`, `docs/manual-passbook-entry.md`: for passbook-only
 accounts — company · bank ledger · optional page label · opening prefilled by
@@ -1603,7 +1603,7 @@ own parent groups are offered too, so the picker works regardless).
 A baseline migration, `db/sql/0001_schema.sql`, plus `0002_learn_origin.sql`
 (seed vs user learner examples) and `0003_addon_parent_card.sql`
 (`tally_ledgers.parent_card_ledger_guid`; `intercompany_links.child_company /
-parent_card_guid / parent_card_name`), `0004_mobile_sync.sql` (mobile sync: devices, pairing tokens, `mobile_txns`, account bindings) and `0005_trade_counterparty.sql` (`trade_groups.counterparty`) (applied by `db/migrations.rs`). The history was flattened on 2026-10-15 (and again on
+parent_card_guid / parent_card_name`), `0004_mobile_sync.sql` (mobile sync: devices, pairing tokens, `mobile_txns`, account bindings) and `0005_trade_counterparty.sql` (`trade_groups.counterparty`), `0006_entry_splits.sql` and `0007_statement_gap_confirmations.sql` (gaps confirmed to have had no transactions) (applied by `db/migrations.rs`). The history was flattened on 2026-10-15 (and again on
 2026-10-17, folding in the trade-push tables, then statement voiding and the
 holdings-report sections) while still building v0 (all data was test data,
 wiped). From the first real release on migrations are **forward-only — never
@@ -2104,7 +2104,8 @@ clears it.
 - **Split across ledgers** (`db::split`, migration `0006_entry_splits.sql`,
   `SplitEditor.tsx`; entry ⋯ More → *Split across ledgers…*): a normal entry's
   amount is booked to ≥ 2 lines (`entry_splits`: ledger GUID, amount in paise,
-  note), summing exactly to the entry; the open side stays NULL and the entry
+  note; a **negative** line is a deduction booked on the bank's own side —
+  migration `0008` allows it), summing exactly to the entry; the open side stays NULL and the entry
   type is `split` (`type:split` filter, `ledger:` also matches split lines).
   A line can be **cross-posted**: its ledger is our half of an intercompany
   link and it gets its own mirror entry (dedupe `XSPLIT|{entry}|{line}`) in

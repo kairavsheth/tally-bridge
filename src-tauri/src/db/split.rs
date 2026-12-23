@@ -102,8 +102,8 @@ fn resolve(conn: &Connection, f: &EntryFacts, lines: &[SplitLineInput]) -> Resul
         ));
     }
     let total: i64 = lines.iter().map(|l| l.amount).sum();
-    if lines.iter().any(|l| l.amount <= 0) {
-        return Err(Error::InvalidInput("every split line needs a positive amount".into()));
+    if let Some(i) = lines.iter().position(|l| l.amount == 0) {
+        return Err(Error::InvalidInput(format!("line {}: enter an amount (a deduction can be negative)", i + 1)));
     }
     if total != f.amount {
         return Err(Error::InvalidInput(format!(
@@ -237,7 +237,8 @@ pub fn set_split(conn: &mut Connection, entry_id: i64, lines: &[SplitLineInput])
             // As a whole-entry cross-posting: the loan (pair) side sits on the
             // bank's side, the external head on the other.
             let stmt_id = store::get_or_create_generated_statement(&tx, company)?;
-            let (dg, dn, cg, cn) = if f.debit_locked {
+            // A negative line (a deduction) books the other way round.
+            let (dg, dn, cg, cn) = if f.debit_locked == (l.amount > 0) {
                 (&pair.0, &pair.1, &head.0, &head.1)
             } else {
                 (&head.0, &head.1, &pair.0, &pair.1)
@@ -258,7 +259,7 @@ pub fn set_split(conn: &mut Connection, entry_id: i64, lines: &[SplitLineInput])
                     cg,
                     dn,
                     cn,
-                    l.amount,
+                    l.amount.abs(),
                     mirror_narration,
                     format!("XSPLIT|{entry_id}|{line_no}"),
                     entry_id,
@@ -338,7 +339,9 @@ pub fn summary(lines: &[SplitLine]) -> String {
         .iter()
         .map(|l| {
             let who = l.head_name.as_deref().map(|h| format!("{h} (cross-posted)")).unwrap_or_else(|| l.ledger_name.clone());
-            format!("{who} ₹{}.{:02}", l.amount / 100, l.amount % 100)
+            let sign = if l.amount < 0 { "−" } else { "" };
+            let a = l.amount.abs();
+            format!("{who} {sign}₹{}.{:02}", a / 100, a % 100)
         })
         .collect::<Vec<_>>()
         .join(" · ")

@@ -2112,6 +2112,24 @@ pub struct DateGap {
     pub after: NaiveDate,
     /// Start of the next statement (coverage resumes here).
     pub before: NaiveDate,
+    /// Closing balance of the statement that ends on `after`, when printed
+    /// (paise, statement sign) — a hint for confirming the gap was empty.
+    #[serde(default)]
+    pub closing_before: Option<i64>,
+    /// Opening balance of the statement that starts on `before`, when printed.
+    #[serde(default)]
+    pub opening_after: Option<i64>,
+}
+
+/// A gap the user confirmed had no transactions: it counts as covered.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmedGap {
+    pub id: i64,
+    pub after: NaiveDate,
+    pub before: NaiveDate,
+    pub comment: String,
+    pub confirmed_at: String,
 }
 
 /// Per bank-account readiness for the push-to-Tally summary, evaluated up to
@@ -2127,8 +2145,12 @@ pub struct PushAccountStatus {
     /// Earliest / latest statement coverage dates across imported statements.
     pub statement_from: Option<NaiveDate>,
     pub statement_to: Option<NaiveDate>,
-    /// Interior gaps between adjacent imported statements.
+    /// Interior gaps between adjacent imported statements (confirmed-empty
+    /// spans excluded).
     pub coverage_gaps: Vec<DateGap>,
+    /// Gaps the user confirmed had no transactions (can be undone).
+    #[serde(default)]
+    pub confirmed_gaps: Vec<ConfirmedGap>,
     /// The latest imported statement reaches at least the cutoff date.
     pub covered_to_cutoff: bool,
     /// Closing balance per the imported statements as of the cutoff: the
