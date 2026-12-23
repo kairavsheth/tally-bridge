@@ -4872,6 +4872,9 @@ button.primary.danger-bg {
   font-size: 12px;
   margin-top: 2px;
 }
+.coverage-gap.confirmed {
+  color: #3f6212;
+}
 .toolbar-row {
   display: flex;
   align-items: center;
