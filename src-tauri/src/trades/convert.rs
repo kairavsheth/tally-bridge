@@ -22,7 +22,7 @@
 //! file appears there, the command's stdout is read instead (for converters
 //! that print Markdown rather than writing a file).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 
@@ -68,8 +68,7 @@ pub async fn pdf_to_markdown(
 }
 
 fn run_blocking(command: &str, args_template: &str, pdf_bytes: &[u8], safe: &str) -> Result<String> {
-    let dir = std::env::temp_dir();
-    let input = dir.join(format!("tally-trade-{}-{}.pdf", std::process::id(), safe));
+    let (input, dir) = staged_input(safe);
     // Matches docling's own default: same location, extension changed to .md.
     let expected_output = input.with_extension("md");
 
@@ -80,6 +79,28 @@ fn run_blocking(command: &str, args_template: &str, pdf_bytes: &[u8], safe: &str
     let _ = std::fs::remove_file(&input);
     let _ = std::fs::remove_file(&expected_output);
     result
+}
+
+/// The arguments the converter is run with: `{input}` = the staged PDF,
+/// `{output}` = its directory (docling's `--output` takes a directory). An
+/// empty template still passes the input path. Arguments split on
+/// whitespace — no shell. Shared with Settings' resolved command line.
+pub fn build_args(args_template: &str, input: &Path, work_dir: &Path) -> Vec<String> {
+    let args_template = args_template.trim();
+    if args_template.is_empty() {
+        return vec![input.to_string_lossy().into_owned()];
+    }
+    args_template
+        .split_whitespace()
+        .map(|t| t.replace("{input}", &input.to_string_lossy()).replace("{output}", &work_dir.to_string_lossy()))
+        .collect()
+}
+
+/// Where an import stages the PDF (`{input}`) for file `tag`, and the
+/// directory `{output}` resolves to.
+pub fn staged_input(tag: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir();
+    (dir.join(format!("tally-trade-{}-{}.pdf", std::process::id(), tag)), dir)
 }
 
 fn run_converter(
@@ -93,17 +114,7 @@ fn run_converter(
     // is the *directory* to write into (docling's `--output` flag semantics),
     // not the expected file — that directory is always the input's own, the
     // same place `expected_output` is read back from below.
-    let args: Vec<String> = if args_template.is_empty() {
-        vec![input.to_string_lossy().into_owned()]
-    } else {
-        args_template
-            .split_whitespace()
-            .map(|t| {
-                t.replace("{input}", &input.to_string_lossy())
-                    .replace("{output}", &work_dir.to_string_lossy())
-            })
-            .collect()
-    };
+    let args = build_args(args_template, input, work_dir);
 
     // Run with cwd = the input's own directory. docling's default output
     // location is relative to where it runs, so this makes "writes next to

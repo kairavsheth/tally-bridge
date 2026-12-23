@@ -28,6 +28,7 @@ import {
   removeEnrolledKey,
   saveIntercompanyLink,
   setSetting,
+  checkTradeTool,
 } from "../../lib/ipc";
 import type {
   AuthStatus,
@@ -38,6 +39,8 @@ import type {
   SeedInfo,
   TallyCompany,
   TallyLedger,
+  TradeTool,
+  TradeToolCheck,
 } from "../../lib/types";
 import { companyName } from "../../lib/companies";
 import { useDialogs } from "../../components/dialogs";
@@ -346,6 +349,68 @@ const PDF_CONVERTER_ARGS_KEY = "trades.pdfConverterArgs";
 const DEFAULT_CONVERTER_COMMAND = "docling";
 const DEFAULT_CONVERTER_ARGS = "{input} --output {output}";
 
+/** The fully resolved command line an import runs (live, as typed) and a
+ *  **Test** button that runs the tool with `--version`: found / version /
+ *  error. Tests what is typed, saved or not. */
+function ToolCheck({ tool, command, args, loaded }: { tool: TradeTool; command: string; args: string | null; loaded: boolean }) {
+  const [line, setLine] = useState<TradeToolCheck | null>(null);
+  const [test, setTest] = useState<TradeToolCheck | null>(null);
+  const [testing, setTesting] = useState(false);
+
+  useEffect(() => {
+    if (!loaded) return;
+    setTest(null);
+    let live = true;
+    const t = setTimeout(() => {
+      checkTradeTool(tool, command, args, false)
+        .then((c) => live && setLine(c))
+        .catch(() => live && setLine(null));
+    }, 200);
+    return () => {
+      live = false;
+      clearTimeout(t);
+    };
+  }, [tool, command, args, loaded]);
+
+  const run = async () => {
+    setTesting(true);
+    setTest(null);
+    try {
+      setTest(await checkTradeTool(tool, command, args, true));
+    } catch (e) {
+      setTest({ commandLine: "", resolvedPath: null, found: false, version: null, error: String(e), tested: true });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  return (
+    <div class="tool-check">
+      <div class="field">
+        <label>Runs as</label>
+        <code class="tool-check-line">{line?.commandLine || "— (disabled)"}</code>
+        {line && line.commandLine && (
+          <span class="hints small">
+            {line.resolvedPath ? <>Found on PATH: <code>{line.resolvedPath}</code></> : "Not found on PATH — use the full path if the test fails."}
+          </span>
+        )}
+      </div>
+      <div class="btn-row">
+        <button type="button" class="ghost" disabled={!loaded || testing || !command.trim()} onClick={run}>
+          {testing ? "Testing…" : tool === "converter" ? "Test converter" : "Test Claude Code"}
+        </button>
+        {test && (
+          <span class={test.error ? "error" : "cache-note"} role="status">
+            {test.error
+              ? `${test.found ? "Found, but: " : "Not found: "}${test.error}`
+              : `✓ Found${test.version ? ` — ${test.version}` : ""}`}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /** The command + arguments run to turn a PDF contract note into Markdown.
  *  `{input}` is the source PDF; `{output}` (optional) is where the Markdown
  *  is expected — it defaults to the input's own location with the extension
@@ -442,6 +507,7 @@ function TradeConverterSection() {
           />
         </div>
       </div>
+      <ToolCheck tool="converter" command={command} args={args} loaded={loaded} />
       <div class="btn-row">
         <button class="primary" disabled={busy || !loaded} onClick={save}>
           {busy ? "Saving…" : "Save"}
@@ -516,6 +582,7 @@ function TradeAiFixSection() {
           />
         </div>
       </div>
+      <ToolCheck tool="aiFix" command={command} args={null} loaded={loaded} />
       <div class="btn-row">
         <button class="primary" disabled={busy || !loaded} onClick={save}>
           {busy ? "Saving…" : "Save"}

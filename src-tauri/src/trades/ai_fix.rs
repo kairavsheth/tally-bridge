@@ -278,16 +278,19 @@ fn stage(dir: &Path, req: &FixRequest) -> Result<()> {
 
 /// Spawn `command -p --output-format json …` in `dir`, feed the prompt on
 /// stdin, and wait (bounded by `TIMEOUT`). Returns stdout.
+/// The fixed arguments the CLI is run with (the prompt goes on stdin).
+pub const CLI_ARGS: [&str; 7] = [
+    "-p",
+    "--output-format",
+    "json",
+    "--allowedTools",
+    "Read,Glob,Grep",
+    "--disallowedTools",
+    "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Agent",
+];
+
 fn run_cli(command: &str, dir: &Path, prompt: &str) -> Result<String> {
-    let args = [
-        "-p",
-        "--output-format",
-        "json",
-        "--allowedTools",
-        "Read,Glob,Grep",
-        "--disallowedTools",
-        "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Agent",
-    ];
+    let args = CLI_ARGS;
     let spawn = |cmd: &str| {
         Command::new(cmd)
             .args(args)

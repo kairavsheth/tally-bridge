@@ -622,6 +622,45 @@ export function ImportView({
     await doSave(overrideComment);
   };
 
+  // Ctrl+Enter saves a *clean* import straight from the preview: no flagged
+  // running balance, no missing reason, no severe mismatch, the account
+  // matched (so no confirmation or override prompt is skipped). Anything
+  // else keeps the button and its friction.
+  const flaggedCount = recon?.flagged.size ?? 0;
+  const cleanBlocker: string | null = !preview
+    ? "no preview"
+    : preview.alreadyImported
+      ? "this file is already imported"
+      : accountUnverified
+        ? "the account isn't matched"
+        : severe
+          ? "the balances don't reconcile"
+          : flaggedCount > 0
+            ? "some rows' running balance doesn't tally"
+            : commentMissing
+              ? "a flagged row needs a reason"
+              : null;
+  const saveRef = useRef<() => void>(() => {});
+  saveRef.current = () => {
+    if (!preview || saved || busy) return;
+    if (cleanBlocker) {
+      setError(`Ctrl+Enter saves only a clean import — ${cleanBlocker}. Use the save button.`);
+      return;
+    }
+    doSave(null);
+  };
+  useEffect(() => {
+    if (!preview || saved) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Enter" || !(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      if (document.querySelector(".modal-overlay")) return; // a dialog owns the keys
+      e.preventDefault();
+      saveRef.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [preview, saved]);
+
   const fileName = filePath ? filePath.split(/[\\/]/).pop() : null;
   const companyOptions = companies.map((c) => ({ value: c.guid, label: c.name }));
   const ledgerOptions = ledgers.map((l) => ({
@@ -834,7 +873,10 @@ export function ImportView({
           {/* Bottom bar: legend (key), keyboard hints, warnings, save. */}
           <div class="import-footer">
             <Legend />
-            <span class="hints">↑/↓ move · Space skip · Enter reason · O view link · Tab leaves grid</span>
+            <span class="hints">
+              ↑/↓ move · Space skip · Enter reason · O view link · Tab leaves grid
+              {!saved && !cleanBlocker && " · Ctrl+Enter save"}
+            </span>
             <span class="footer-spacer" />
             {preset && !saved && (
               <button type="button" disabled={busy} onClick={preset.onBack}>
@@ -865,6 +907,7 @@ export function ImportView({
                   class={severe ? "primary danger" : "primary"}
                   disabled={busy || commentMissing || preview.alreadyImported}
                   onClick={handleSave}
+                  title={cleanBlocker ? undefined : "Ctrl+Enter"}
                 >
                   {busy ? "Saving…" : severe ? "Override & Save" : "Confirm & Save"}
                 </button>

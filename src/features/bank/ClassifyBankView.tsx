@@ -414,6 +414,16 @@ function bulkSummary(r: BankBulkResult): string {
   );
 }
 
+function unreviewSummary(r: BankBulkResult): string {
+  const by = new Map<string, number>();
+  for (const s of r.skipped) by.set(s.reason, (by.get(s.reason) ?? 0) + 1);
+  const skipped = [...by].map(([reason, n]) => `${n} ${reason}`).join("; ");
+  return (
+    `Un-reviewed ${r.applied} entr${r.applied === 1 ? "y" : "ies"} (${r.decisions} row${r.decisions === 1 ? "" : "s"} back to review — what they taught is taken back)` +
+    (r.skipped.length ? ` · ${r.skipped.length} skipped: ${skipped}` : "")
+  );
+}
+
 /** The draft of a type change: the target type, the pre-decided rows, and
  *  the user's picks. */
 interface TypeChange {
@@ -1043,7 +1053,10 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
     if (!ids.length) return false;
     const ok = await dialogs.confirm({
       title: what,
-      message: `${what} on ${ids.length} entr${ids.length === 1 ? "y" : "ies"}? Each value applied is a decision the classifier learns from (Ctrl+Z undoes the whole action). Entries it doesn't fit are skipped.`,
+      message:
+        action.kind === "unreview"
+          ? `Un-review ${ids.length} entr${ids.length === 1 ? "y" : "ies"}? Every reviewed row goes back to review and what those reviews taught the classifier is taken back exactly (Ctrl+Z undoes the whole action). Pushed or deleted entries are skipped.`
+          : `${what} on ${ids.length} entr${ids.length === 1 ? "y" : "ies"}? Each value applied is a decision the classifier learns from (Ctrl+Z undoes the whole action). Entries it doesn't fit are skipped.`,
       confirmLabel: "Apply",
       danger,
     });
@@ -1065,7 +1078,7 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
         setDetail(d);
       }
       setLearnVersion((v) => v + 1);
-      setNotice(bulkSummary(r));
+      setNotice(action.kind === "unreview" ? unreviewSummary(r) : bulkSummary(r));
       return true;
     } catch (err) {
       setError(String(err));
@@ -1465,6 +1478,7 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
         onRegular={() => runBulk({ kind: "convertRegular" }, "Convert to regular")}
         onDelete={bulkDelete}
         onRestore={() => runBulk({ kind: "restore" }, "Restore")}
+        onUnreview={() => runBulk({ kind: "unreview" }, "Un-review")}
         onLink={linkPair ? () => setBulkModal("link") : null}
       />
     ) : null;
@@ -2477,6 +2491,9 @@ function BulkBar(p: {
   onRegular: () => void;
   onDelete: () => void;
   onRestore: () => void;
+  /** Take back the reviews of the ticked entries (an older selection; Ctrl+Z
+   *  covers only the latest action). */
+  onUnreview: () => void;
   /** Set with exactly two entries ticked: link them as one transfer. */
   onLink: (() => void) | null;
 }) {
@@ -2522,6 +2539,7 @@ function BulkBar(p: {
             items={[
               { label: "Cross-post…", onSelect: p.onCrossPost },
               { label: "Convert to regular", onSelect: p.onRegular },
+              { label: "↺ Un-review", onSelect: p.onUnreview },
               { label: "Restore", onSelect: p.onRestore },
               { label: "Delete…", onSelect: p.onDelete, danger: true, separator: true },
             ]}

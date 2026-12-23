@@ -457,7 +457,8 @@ fn bulk_decisions(conn: &Connection, cache: &mut Cache, id: i64, action: &BankBu
         BankBulkAction::ConvertRegular
         | BankBulkAction::CrossPost { .. }
         | BankBulkAction::Delete { .. }
-        | BankBulkAction::Restore => unreachable!("applied by bulk_change"),
+        | BankBulkAction::Restore
+        | BankBulkAction::Unreview => unreachable!("applied by bulk_change"),
         BankBulkAction::SetNarration { segments } => {
             let def = defs.iter().find(|d| d.master == Master::Narration).ok_or("no narration row")?;
             let text = narration::render(segments, &l.fields).ok_or("a merged field is empty for this entry")?;
@@ -484,7 +485,8 @@ fn bulk_review(conn: &mut Connection, ids: &[i64], action: &BankBulkAction) -> R
             BankBulkAction::ConvertRegular
             | BankBulkAction::CrossPost { .. }
             | BankBulkAction::Delete { .. }
-            | BankBulkAction::Restore => bulk_change(conn, &mut cache, id, action),
+            | BankBulkAction::Restore
+            | BankBulkAction::Unreview => bulk_change(conn, &mut cache, id, action),
             _ => bulk_decisions(conn, &mut cache, id, action).and_then(|d| {
                 let n = d.len();
                 record_decisions(conn, &mut cache, id, d).map(|_| n).map_err(|e| e.to_string())
@@ -530,6 +532,16 @@ fn bulk_change(conn: &mut Connection, cache: &mut Cache, id: i64, action: &BankB
             let mut out = TradeClassifyResult::default();
             classify_entry(conn, cache, id, false, &mut out).map_err(s)?;
             Ok(0)
+        }
+        BankBulkAction::Unreview => {
+            let l = load(conn, id).map_err(s)?;
+            if read_only(&l) {
+                return Err("pushed or deleted — read-only".into());
+            }
+            match unreview_entry(conn, cache, id, &[]).map_err(s)? {
+                0 => Err("nothing reviewed".into()),
+                n => Ok(n),
+            }
         }
         BankBulkAction::ConvertRegular => {
             let l = load(conn, id).map_err(s)?;
@@ -1091,33 +1103,42 @@ pub async fn unreview_bank_slots(
         if read_only(&l) {
             return Err(Error::InvalidInput("this entry is read-only (pushed or deleted)".into()));
         }
-        let reviewed: Vec<SlotAssignment> = db::learn::assignments(conn, DOMAIN, Some(&[entry_id]))?
-            .into_iter()
-            .filter(|a| a.state == "reviewed" && (slots.is_empty() || slots.contains(&a.slot)))
-            .collect();
-        for a in reviewed {
-            if let Some((ctx, rewards)) = db::learn::slot_rewards(conn, DOMAIN, entry_id, &a.slot)? {
-                for r in rewards {
-                    db::learn::record_delta(
-                        conn,
-                        DOMAIN,
-                        &a.field,
-                        r.company.as_deref(),
-                        &ctx,
-                        &Candidate { id: r.label_id, name: r.label_name },
-                        -r.weight,
-                        "undone",
-                        Some(&format!("entry:{entry_id}")),
-                    )?;
-                }
-            }
-            db::learn::clear_assignment(conn, DOMAIN, entry_id, &a.slot)?;
-        }
         let mut cache = Cache::default();
-        let mut out = TradeClassifyResult::default();
-        classify_entry(conn, &mut cache, entry_id, false, &mut out)?;
+        unreview_entry(conn, &mut cache, entry_id, &slots)?;
         entry_review(conn, &mut cache, entry_id)
     })
+}
+
+/// Un-review `slots` of one entry (every reviewed slot when empty): the
+/// rewards each applied are reversed exactly (`db::learn::record_delta`), the
+/// verdicts dropped and the entry re-classified. Returns the slots un-reviewed.
+fn unreview_entry(conn: &Connection, cache: &mut Cache, entry_id: i64, slots: &[String]) -> Result<usize> {
+    let reviewed: Vec<SlotAssignment> = db::learn::assignments(conn, DOMAIN, Some(&[entry_id]))?
+        .into_iter()
+        .filter(|a| a.state == "reviewed" && (slots.is_empty() || slots.contains(&a.slot)))
+        .collect();
+    let n = reviewed.len();
+    for a in reviewed {
+        if let Some((ctx, rewards)) = db::learn::slot_rewards(conn, DOMAIN, entry_id, &a.slot)? {
+            for r in rewards {
+                db::learn::record_delta(
+                    conn,
+                    DOMAIN,
+                    &a.field,
+                    r.company.as_deref(),
+                    &ctx,
+                    &Candidate { id: r.label_id, name: r.label_name },
+                    -r.weight,
+                    "undone",
+                    Some(&format!("entry:{entry_id}")),
+                )?;
+            }
+        }
+        db::learn::clear_assignment(conn, DOMAIN, entry_id, &a.slot)?;
+    }
+    let mut out = TradeClassifyResult::default();
+    classify_entry(conn, cache, entry_id, false, &mut out)?;
+    Ok(n)
 }
 
 /// Ctrl+Z: revert the latest Daybook action (see `db::undo`).
@@ -1152,6 +1173,7 @@ fn bulk_label(a: &BankBulkAction) -> &'static str {
         BankBulkAction::ConvertRegular => "Convert to regular",
         BankBulkAction::Delete { .. } => "Delete",
         BankBulkAction::Restore => "Restore",
+        BankBulkAction::Unreview => "Un-review",
     }
 }
 
@@ -1462,11 +1484,46 @@ mod tests {
             .query_row("SELECT SUM(weight) FROM learn_examples WHERE domain='daybook' AND field='counterLedger'", [], |r| r.get(0))
             .unwrap();
         assert!(before > 0.0);
-        tauri_free_unreview(&mut conn, a, &["counterLedger"]);
+        unreview_entry(&conn, &mut Cache::default(), a, &["counterLedger".to_string()]).unwrap();
         let after: f64 = conn
             .query_row("SELECT SUM(weight) FROM learn_examples WHERE domain='daybook' AND field='counterLedger'", [], |r| r.get(0))
             .unwrap();
         assert!(after.abs() < 1e-6, "{after}");
+    }
+
+    #[test]
+    fn bulk_unreview_reverses_every_reviewed_row_exactly() {
+        let mut conn = setup();
+        let ps = ["UPI/455555555555/SWIGGY/swiggy8@ybl/Payment", "UPI/466666666666/SWIGGY/swiggy8@ybl/Payment"];
+        import(&mut conn, "h1", &[(ps[0], -45_000), (ps[1], -30_000)]);
+        classify_all(&mut conn);
+        let ids: Vec<i64> = ps.iter().map(|p| id_of(&conn, p)).collect();
+        let taught = |conn: &Connection| -> f64 {
+            conn.query_row("SELECT COALESCE(SUM(ABS(weight)), 0) FROM learn_examples WHERE domain='daybook'", [], |r| r.get(0)).unwrap()
+        };
+        assert!(taught(&conn).abs() < 1e-6);
+        bulk_review(&mut conn, &ids, &BankBulkAction::SetLedger { ledger_id: "food-a".into() }).unwrap();
+        bulk_review(&mut conn, &ids, &BankBulkAction::AcceptAll).unwrap();
+        for &id in &ids {
+            assert_eq!(review(&conn, id).item.status, "reviewed");
+        }
+        assert!(taught(&conn) > 0.0);
+
+        let r = bulk_review(&mut conn, &ids, &BankBulkAction::Unreview).unwrap();
+        assert_eq!(r.applied, 2, "{:?}", r.skipped);
+        assert!(r.decisions >= 4, "{}", r.decisions);
+        // Everything the reviews taught is gone, and nothing is reviewed.
+        assert!(taught(&conn) < 1e-6, "{}", taught(&conn));
+        for &id in &ids {
+            let rv = review(&conn, id);
+            assert_ne!(rv.item.status, "reviewed");
+            assert!(rv.item.slots.iter().all(|s| s.state.as_deref() != Some("reviewed")), "{:?}", rv.item.slots);
+        }
+        assert!(!crate::db::daybook::unreviewed(&conn, &ids).unwrap().is_empty());
+        // A second run has nothing left to take back.
+        let r = bulk_review(&mut conn, &ids, &BankBulkAction::Unreview).unwrap();
+        assert_eq!((r.applied, r.skipped.len()), (0, 2));
+        assert_eq!(r.skipped[0].reason, "nothing reviewed");
     }
 
     #[test]
@@ -1609,20 +1666,6 @@ mod tests {
         assert_eq!(snap(&conn), s0);
         assert_eq!(review(&conn, ids[0]).item.entry_type, "normal");
         assert!(db::undo::undo_last(&mut conn).unwrap().is_none());
-    }
-
-    /// `unreview_bank_slots` minus the Tauri state.
-    fn tauri_free_unreview(conn: &mut Connection, id: i64, slots: &[&str]) {
-        for a in db::learn::assignments(conn, DOMAIN, Some(&[id])).unwrap() {
-            if a.state != "reviewed" || !slots.contains(&a.slot.as_str()) {
-                continue;
-            }
-            let (ctx, rewards) = db::learn::slot_rewards(conn, DOMAIN, id, &a.slot).unwrap().unwrap();
-            for r in rewards {
-                db::learn::record_delta(conn, DOMAIN, &a.field, r.company.as_deref(), &ctx, &Candidate { id: r.label_id, name: r.label_name }, -r.weight, "undone", None).unwrap();
-            }
-            db::learn::clear_assignment(conn, DOMAIN, id, &a.slot).unwrap();
-        }
     }
 
     fn cross_post(conn: &mut Connection, id: i64) {

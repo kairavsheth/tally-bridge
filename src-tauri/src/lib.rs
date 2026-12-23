@@ -111,6 +111,7 @@ pub fn run() {
             commands::intercompany::check_intercompany_balances,
             commands::intercompany::last_intercompany_balance_check,
             commands::trades::import_trade_files,
+            commands::trades::check_trade_tool,
             commands::trades::confirm_trade_import,
             commands::trades::list_trade_groups,
             commands::trades::delete_trade_group,
