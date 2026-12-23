@@ -34,16 +34,22 @@ interface LinkSide {
   otherName: string;
 }
 
-/** "1,234.50" / "₹ 500" → paise (null when not a positive amount). */
+/** "1,234.50" / "₹ 500" / "-1.25" → paise (null when not a non-zero
+ *  amount). A negative line is a deduction netted inside the entry, e.g.
+ *  stamp duty withheld from a redemption. */
 export function parseRupees(s: string): number | null {
-  const t = s.replace(/[₹,\s]/g, "");
-  if (!/^\d+(\.\d{0,2})?$/.test(t)) return null;
-  const [r, p = ""] = t.split(".");
-  const paise = Number(r) * 100 + Number((p + "00").slice(0, 2));
-  return paise > 0 ? paise : null;
+  const t = s.replace(/[₹,\s]/g, "").replace(/^[−–]/, "-");
+  const m = /^(-?)(\d*)(?:\.(\d{0,2}))?$/.exec(t);
+  if (!m || (!m[2] && !m[3])) return null;
+  const paise = Number(m[2] || 0) * 100 + Number(((m[3] ?? "") + "00").slice(0, 2));
+  if (paise === 0) return null;
+  return m[1] ? -paise : paise;
 }
 
-const toRupees = (paise: number) => `${Math.floor(paise / 100)}.${String(paise % 100).padStart(2, "0")}`;
+const toRupees = (paise: number) => {
+  const a = Math.abs(paise);
+  return `${paise < 0 ? "-" : ""}${Math.floor(a / 100)}.${String(a % 100).padStart(2, "0")}`;
+};
 
 let nextKey = 1;
 const blank = (amount = ""): Draft => ({ key: nextKey++, ledgerGuid: "", amount, note: "", crossPost: false, pairGuid: "", headGuid: "" });
@@ -183,6 +189,7 @@ export function SplitEditor({
   return (
     <Modal
       open
+      wide
       title="Split across ledgers"
       onCancel={onCancel}
       footer={
@@ -213,7 +220,7 @@ export function SplitEditor({
       >
         <p class="hints">
           {rupee(entry.amount)} {deposit ? "received" : "paid"} — book it to several ledgers. Cross-post a line to book its share
-          in a linked company instead.
+          in a linked company instead. A deduction (e.g. stamp duty withheld) is a negative line.
         </p>
         <table class="split-table">
           <thead>
@@ -274,7 +281,7 @@ export function SplitEditor({
                           fillRemainder(d.key);
                         }
                       }}
-                      title="Press = to fill in what's left"
+                      title="Press = to fill in what's left. A deduction is negative (e.g. -1.25)."
                     />
                   </td>
                   <td>

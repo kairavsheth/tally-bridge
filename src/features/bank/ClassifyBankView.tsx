@@ -1501,7 +1501,7 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
                       )}
                       {l.note && <span class="hints"> · {l.note}</span>}
                     </td>
-                    <td class="num">{rupee(l.amount)}</td>
+                    <td class="num">{l.amount < 0 ? "−" : ""}{rupee(l.amount)}</td>
                   </tr>
                 ))}
               </tbody>
