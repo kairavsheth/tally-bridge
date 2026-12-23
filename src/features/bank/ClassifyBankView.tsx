@@ -52,6 +52,7 @@ import {
   entryDetail,
   entryFilterContext,
   fetchLedgers,
+  linkBankEntries,
   listIntercompanyLinks,
   narrationFieldOptions,
   recordBankDecisions,
@@ -461,7 +462,7 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
   // Bulk selection: ticked entries, or every entry the filter matches.
   const [checked, setChecked] = useState<Set<number>>(new Set());
   const [matchAll, setMatchAll] = useState(false);
-  const [bulkModal, setBulkModal] = useState<"ledger" | "narration" | "crossPost" | null>(null);
+  const [bulkModal, setBulkModal] = useState<"ledger" | "narration" | "crossPost" | "link" | null>(null);
   /** Bumped after every decision, so the source column re-reads its
    *  "similar past decisions". */
   const [learnVersion, setLearnVersion] = useState(0);
@@ -1087,6 +1088,35 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
     runBulk({ kind: "delete", reason }, "Delete", true);
   };
 
+  /** The two ticked entries, for "Link as transfer" (only with exactly two). */
+  const linkPair = useMemo(() => {
+    if (matchAll || checked.size !== 2) return null;
+    const two = rows.filter((r) => checked.has(r.id));
+    if (two.length !== 2) return null;
+    // Withdrawal first, so the route reads "from → to".
+    return two[0].creditLocked ? ([two[0], two[1]] as const) : ([two[1], two[0]] as const);
+  }, [rows, checked, matchAll]);
+
+  const runLink = async (pairGuid: string | null) => {
+    if (!linkPair) return;
+    const [a, b] = linkPair;
+    setError(null);
+    setBusy(true);
+    try {
+      await linkBankEntries(a.id, b.id, pairGuid);
+      setBulkModal(null);
+      clearChecked();
+      await load(0);
+      if (selected != null) setDetail(await bankEntryReview(selected));
+      setLearnVersion((v) => v + 1);
+      setNotice(a.company === b.company ? "Linked as a contra." : "Linked as a fund transfer.");
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   // --- Grid -------------------------------------------------------------
 
   // Ledger options for the inline pickers, per company of the loaded rows.
@@ -1435,6 +1465,7 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
         onRegular={() => runBulk({ kind: "convertRegular" }, "Convert to regular")}
         onDelete={bulkDelete}
         onRestore={() => runBulk({ kind: "restore" }, "Restore")}
+        onLink={linkPair ? () => setBulkModal("link") : null}
       />
     ) : null;
 
@@ -2181,6 +2212,16 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
           onClose={() => setBulkModal(null)}
         />
       )}
+      {bulkModal === "link" && linkPair && (
+        <LinkTransferModal
+          a={linkPair[0]}
+          b={linkPair[1]}
+          busy={busy}
+          error={error}
+          onApply={runLink}
+          onClose={() => setBulkModal(null)}
+        />
+      )}
       {bulkModal === "crossPost" && (
         <BulkCrossPostModal
           count={bulkCount}
@@ -2436,6 +2477,8 @@ function BulkBar(p: {
   onRegular: () => void;
   onDelete: () => void;
   onRestore: () => void;
+  /** Set with exactly two entries ticked: link them as one transfer. */
+  onLink: (() => void) | null;
 }) {
   return (
     <div class={`bank-bulk${p.count ? " on" : ""}`}>
@@ -2451,6 +2494,17 @@ function BulkBar(p: {
             </button>
           )}
           <span class="footer-spacer" />
+          {p.onLink && (
+            <button
+              type="button"
+              class="ghost"
+              disabled={p.busy}
+              onClick={p.onLink}
+              title="Link these two entries as one contra / fund transfer (they must be exact opposites)"
+            >
+              ⇄ Link as transfer…
+            </button>
+          )}
           <button type="button" class="ghost" disabled={p.busy} onClick={p.onAccept} title="Accept every acceptable row of each selected entry">
             ✓ Accept all
           </button>
@@ -2478,6 +2532,125 @@ function BulkBar(p: {
         </>
       )}
     </div>
+  );
+}
+
+/** How far apart the two sides of a hand-linked transfer may be dated (a card
+ *  payment shows up a day or two late) — mirrors `store::MANUAL_LINK_MAX_DAYS`. */
+const MANUAL_LINK_MAX_DAYS = 2;
+
+/** The bank account an imported entry belongs to (its locked side). */
+function bankOf(r: LedgerEntryRow): { guid: string | null; name: string | null } {
+  return r.debitLocked
+    ? { guid: r.debitLedgerGuid, name: r.debitLedgerName }
+    : { guid: r.creditLedgerGuid, name: r.creditLedgerName };
+}
+
+/** Why two entries are not perfect opposites, or null when they are. The
+ *  backend checks the same (and more — pushed, already linked, split). */
+export function linkProblem(a: LedgerEntryRow, b: LedgerEntryRow): string | null {
+  if (a.amount !== b.amount) return `the amounts differ (${rupee(a.amount)} vs ${rupee(b.amount)})`;
+  const days = Math.abs(Date.parse(a.entryDate) - Date.parse(b.entryDate)) / 86_400_000;
+  if (days > MANUAL_LINK_MAX_DAYS)
+    return `the dates are ${Math.round(days)} days apart (${formatDate(a.entryDate)} vs ${formatDate(b.entryDate)}) — at most ${MANUAL_LINK_MAX_DAYS} allowed`;
+  if (a.debitLocked === b.debitLocked) return "both are " + (a.debitLocked ? "deposits" : "withdrawals") + " — one must be a withdrawal and the other a deposit";
+  const ba = bankOf(a).guid;
+  if (ba && ba === bankOf(b).guid) return "both are in the same account";
+  return null;
+}
+
+/** "Link as transfer": two ticked entries the importer missed become one
+ *  contra (same company) or fund transfer (across companies, through a
+ *  linked pair). Only a perfect opposite links. */
+function LinkTransferModal(p: {
+  a: LedgerEntryRow;
+  b: LedgerEntryRow;
+  busy: boolean;
+  error: string | null;
+  onApply: (pairGuid: string | null) => void;
+  onClose: () => void;
+}) {
+  const contra = p.a.company === p.b.company;
+  const problem = linkProblem(p.a, p.b);
+  const [links, setLinks] = useState<IntercompanyLink[] | null>(contra ? [] : null);
+  const [pair, setPair] = useState("");
+  useEffect(() => {
+    if (contra) return;
+    listIntercompanyLinks()
+      .then((ls) => setLinks(ls))
+      .catch(() => setLinks([]));
+  }, [contra]);
+  // Our half (the withdrawal side's company) of each link joining the two.
+  const pairs = (links ?? [])
+    .filter((l) => (l.companyA === p.a.company && l.companyB === p.b.company) || (l.companyB === p.a.company && l.companyA === p.b.company))
+    .map((l) =>
+      l.companyA === p.a.company
+        ? { own: l.ledgerAGuid, label: `${l.ledgerAName} ⇄ ${l.ledgerBName}` }
+        : { own: l.ledgerBGuid, label: `${l.ledgerBName} ⇄ ${l.ledgerAName}` }
+    );
+  useEffect(() => {
+    if (pairs.length === 1) setPair(pairs[0].own);
+  }, [pairs.length]);
+  const noLink = !contra && links !== null && pairs.length === 0;
+  const ready = !problem && !p.busy && (contra || (pair !== "" && !noLink));
+  const side = (r: LedgerEntryRow) => (
+    <tr>
+      <td>{formatDate(r.entryDate)}</td>
+      <td>{bankOf(r).name ?? "—"}</td>
+      <td>{companyName(r.company)}</td>
+      <td class={r.debitLocked ? "num amt-cr" : "num amt-dr"}>{signedRupee(r.amount, r.debitLocked)}</td>
+      <td class="small">{r.narration || (r.statementNarration ?? "")}</td>
+    </tr>
+  );
+  return (
+    <Modal
+      open
+      title={contra ? "Link as contra" : "Link as fund transfer"}
+      onCancel={p.onClose}
+      footer={
+        <>
+          <button class="ghost" onClick={p.onClose} disabled={p.busy}>
+            Cancel
+          </button>
+          <button class="primary" disabled={!ready} onClick={() => p.onApply(contra ? null : pair)}>
+            {p.busy ? "Linking…" : "Link"}
+          </button>
+        </>
+      }
+    >
+      <p class="placeholder small">
+        {contra
+          ? `Both accounts are in one company: the two entries merge into one contra voucher, dated ${formatDate(p.a.entryDate)} (the withdrawal).`
+          : "The accounts are in different companies: both entries stay, cross-linked, each booked to its half of the linked pair."}{" "}
+        Either entry may have been imported as a normal transaction or left waiting for its other side.
+      </p>
+      <table class="txn-table link-pair">
+        <tbody>
+          {side(p.a)}
+          {side(p.b)}
+        </tbody>
+      </table>
+      {problem && <p class="error">Can't link: {problem}.</p>}
+      {!problem && noLink && (
+        <p class="error">
+          {companyName(p.a.company)} and {companyName(p.b.company)} have no intercompany link. Add one in Settings › Intercompany accounts.
+        </p>
+      )}
+      {!problem && !contra && pairs.length > 1 && (
+        <label class="bulk-field">
+          Linked pair
+          <select value={pair} onChange={(ev) => setPair((ev.target as HTMLSelectElement).value)}>
+            <option value="">Choose…</option>
+            {pairs.map((x) => (
+              <option key={x.own} value={x.own}>
+                {x.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {p.error && <p class="error">{p.error}</p>}
+    </Modal>
   );
 }
 

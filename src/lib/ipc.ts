@@ -861,6 +861,14 @@ export function convertBankEntry(
   return invoke("convert_bank_entry", { entryId, targetType, decisions, viaChip });
 }
 
+/** Link two existing entries the importer didn't pair as one transfer: a
+ *  contra in one company, a fund transfer across companies (`pairGuid` = our
+ *  half of the intercompany link, needed only when several join them). They
+ *  must be perfect opposites; either may be normal or waiting. */
+export function linkBankEntries(entryId: number, otherId: number, pairGuid: string | null): Promise<BankEntryReview> {
+  return invoke("link_bank_entries", { entryId, otherId, pairGuid });
+}
+
 /** Split an entry across several ledgers (replaces any earlier split; saving
  *  reviews the lines). */
 export function setBankEntrySplit(entryId: number, lines: SplitLineInput[]): Promise<BankEntryReview> {

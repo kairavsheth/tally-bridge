@@ -124,6 +124,7 @@ pub fn run() {
             commands::bank_classify::record_bank_decisions,
             commands::bank_classify::bank_type_options,
             commands::bank_classify::convert_bank_entry,
+            commands::bank_classify::link_bank_entries,
             commands::bank_classify::set_bank_entry_split,
             commands::bank_classify::clear_bank_entry_split,
             commands::bank_classify::unreview_bank_slots,

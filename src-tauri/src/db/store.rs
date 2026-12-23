@@ -2300,9 +2300,23 @@ fn ensure_convertible(f: &EntryFacts) -> Result<()> {
     Ok(())
 }
 
-/// Candidate opposite entries for a contra/transfer conversion: same date and
-/// amount, opposite locked side, active and still convertible. `contra` ⇒ the
-/// same company; `fundTransfer` ⇒ a different company.
+/// How far apart (days) the two sides of a transfer linked **by hand** may be
+/// dated — a credit-card payment shows up on the card a day or two after it
+/// leaves the bank. (The importer's automatic pairing still needs the same date.)
+pub const MANUAL_LINK_MAX_DAYS: i64 = 2;
+
+fn days_apart(a: &str, b: &str) -> Result<i64> {
+    let d = |s: &str| {
+        chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| Error::InvalidInput(format!("bad entry date {s:?}")))
+    };
+    Ok((d(a)? - d(b)?).num_days().abs())
+}
+
+/// Candidate opposite entries for a contra/transfer conversion — a perfect
+/// opposite: same amount, dated within [`MANUAL_LINK_MAX_DAYS`] (nearest first), opposite locked side, **another** bank
+/// account, active, unpushed and either normal or still *waiting* (potential —
+/// a side the importer flagged but could not pair). `contra` ⇒ the same
+/// company; `fundTransfer` ⇒ a different company.
 pub fn transfer_candidates(
     conn: &Connection,
     entry_id: i64,
@@ -2310,6 +2324,9 @@ pub fn transfer_candidates(
 ) -> Result<Vec<crate::models::EntryRef>> {
     let f = entry_facts(conn, entry_id)?;
     let opp_locked = if f.debit_locked { "credit_locked" } else { "debit_locked" };
+    // The opposite's bank side is its locked side; it must be another account.
+    let opp_bank = if f.debit_locked { "credit_ledger_guid" } else { "debit_ledger_guid" };
+    let own_bank = bank_guid_of(conn, entry_id)?;
     let same_company = match kind {
         "contra" => true,
         "fundTransfer" => false,
@@ -2319,17 +2336,21 @@ pub fn transfer_candidates(
     let sql = format!(
         "SELECT e.id
          FROM ledger_entries e JOIN statements s ON s.id = e.statement_id
-         WHERE e.deleted = 0 AND e.id <> ?1 AND e.entry_date = ?2 AND e.amount = ?3
+         WHERE e.deleted = 0 AND e.id <> ?1 AND e.amount = ?3
+           AND ABS(julianday(e.entry_date) - julianday(?2)) <= {MANUAL_LINK_MAX_DAYS}
            AND e.tally_voucher_id IS NULL
            AND e.{opp_locked} = 1 AND e.is_mirror = 0
-           AND e.contra_status = 'none' AND e.fund_transfer_status = 'none'
+           AND e.contra_status IN ('none', 'potential')
+           AND e.fund_transfer_status IN ('none', 'potential')
            AND e.cross_post_status = 'none'
+           AND NOT EXISTS (SELECT 1 FROM entry_splits sp WHERE sp.entry_id = e.id)
+           AND e.{opp_bank} IS NOT ?5
            AND {company_pred}
-         ORDER BY e.id"
+         ORDER BY ABS(julianday(e.entry_date) - julianday(?2)), e.id"
     );
     let mut stmt = conn.prepare(&sql)?;
     let ids = stmt
-        .query_map(params![entry_id, f.date, f.amount, f.company], |r| r.get::<_, i64>(0))?
+        .query_map(params![entry_id, f.date, f.amount, f.company, own_bank], |r| r.get::<_, i64>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut out = Vec::new();
     for id in ids {
@@ -2340,19 +2361,87 @@ pub fn transfer_candidates(
     Ok(out)
 }
 
+/// The bank account an imported entry belongs to: its locked side's ledger
+/// (a merged contra has both locked; the debit side is then reported).
+fn bank_guid_of(conn: &Connection, entry_id: i64) -> Result<Option<String>> {
+    Ok(conn.query_row(
+        "SELECT CASE WHEN debit_locked = 1 THEN debit_ledger_guid ELSE credit_ledger_guid END
+         FROM ledger_entries WHERE id = ?1",
+        [entry_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// An opposite may be a normal entry or a *waiting* (potential) one — the side
+/// the importer flagged but could not pair; anything already linked, merged,
+/// cross-posted, split, deleted or generated is refused.
+fn ensure_linkable_opposite(p: &EntryFacts) -> Result<()> {
+    let waiting = |s: &str| s == "none" || s == "potential";
+    if p.deleted {
+        return Err(Error::InvalidInput("the opposite entry is deleted".into()));
+    }
+    if p.is_mirror {
+        return Err(Error::InvalidInput("a generated mirror entry cannot be an opposite".into()));
+    }
+    if p.split {
+        return Err(Error::InvalidInput("the opposite entry is split across ledgers — remove the split first".into()));
+    }
+    if !waiting(&p.contra_status) || !waiting(&p.fund_transfer_status) || p.cross_post_status != "none" {
+        return Err(Error::InvalidInput(
+            "the opposite entry is already a contra / transfer / cross-posting — convert it to regular first".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Before linking, turn a waiting (potential) opposite back into a plain entry
+/// (its signature dropped), so it never keeps a stale potential tag.
+pub(crate) fn release_waiting(conn: &mut Connection, entry_id: i64) -> Result<()> {
+    let p = entry_facts(conn, entry_id)?;
+    if p.contra_status == "potential" || p.fund_transfer_status == "potential" {
+        clear_transfer_tag(conn, entry_id)?;
+    }
+    Ok(())
+}
+
+/// Check, without changing anything, that two existing entries are perfect
+/// opposites that can be linked by hand — a contra when they share a company,
+/// a fund transfer otherwise. Either side may be normal or waiting.
+pub fn check_manual_link(conn: &Connection, a_id: i64, b_id: i64) -> Result<bool> {
+    if a_id == b_id {
+        return Err(Error::InvalidInput("pick two different entries".into()));
+    }
+    ensure_not_pushed(conn, a_id)?;
+    ensure_not_pushed(conn, b_id)?;
+    let a = entry_facts(conn, a_id)?;
+    ensure_linkable_opposite(&a)?;
+    let b = entry_facts(conn, b_id)?;
+    let same_company = a.company == b.company;
+    validate_opposite(conn, a_id, &a, b_id, same_company)?;
+    Ok(same_company)
+}
+
 /// Validate that `partner_id` is a legitimate opposite of `entry_id` for a
 /// contra (`same_company`) or fund transfer.
-fn validate_opposite(conn: &Connection, f: &EntryFacts, partner_id: i64, same_company: bool) -> Result<EntryFacts> {
+fn validate_opposite(conn: &Connection, entry_id: i64, f: &EntryFacts, partner_id: i64, same_company: bool) -> Result<EntryFacts> {
     let p = entry_facts(conn, partner_id)?;
-    ensure_convertible(&p)?;
-    if p.date != f.date || p.amount != f.amount {
-        return Err(Error::InvalidInput("the opposite entry must have the same date and amount".into()));
+    ensure_linkable_opposite(&p)?;
+    if p.amount != f.amount {
+        return Err(Error::InvalidInput("the opposite entry must have the same amount".into()));
+    }
+    if days_apart(&p.date, &f.date)? > MANUAL_LINK_MAX_DAYS {
+        return Err(Error::InvalidInput(format!(
+            "the opposite entry must be dated within {MANUAL_LINK_MAX_DAYS} days (a card payment can show up a day later)"
+        )));
     }
     // Opposite locked side: one is a deposit (debit-locked), the other a
     // withdrawal (credit-locked).
     let opposite = (f.debit_locked && p.credit_locked) || (f.credit_locked && p.debit_locked);
     if !opposite {
         return Err(Error::InvalidInput("the opposite entry must be on the opposite side (one deposit, one withdrawal)".into()));
+    }
+    if bank_guid_of(conn, partner_id)? == bank_guid_of(conn, entry_id)? {
+        return Err(Error::InvalidInput("the opposite entry must be in another bank account".into()));
     }
     if same_company && p.company != f.company {
         return Err(Error::InvalidInput("a contra must be between accounts of the same company".into()));
@@ -2486,7 +2575,8 @@ pub fn convert_to_contra(conn: &mut Connection, entry_id: i64, partner_id: i64, 
     ensure_not_pushed(conn, partner_id)?;
     let f = entry_facts(conn, entry_id)?;
     ensure_convertible(&f)?;
-    validate_opposite(conn, &f, partner_id, true)?;
+    validate_opposite(conn, entry_id, &f, partner_id, true)?;
+    release_waiting(conn, partner_id)?;
     // merge_contra locks both sides, supersedes the partner, consumes signatures.
     merge_contra(conn, entry_id, partner_id, comment)
 }
@@ -2498,10 +2588,11 @@ pub fn convert_to_transfer(conn: &mut Connection, entry_id: i64, partner_id: i64
     ensure_not_pushed(conn, partner_id)?;
     let f = entry_facts(conn, entry_id)?;
     ensure_convertible(&f)?;
-    let p = validate_opposite(conn, &f, partner_id, false)?;
+    let p = validate_opposite(conn, entry_id, &f, partner_id, false)?;
     // The link must connect exactly these two companies.
     link_half_for(conn, link_id, &f.company)?;
     link_half_for(conn, link_id, &p.company)?;
+    release_waiting(conn, partner_id)?;
     let tx = conn.transaction()?;
     link_fund_transfer_tx(&tx, entry_id, partner_id)?;
     apply_transfer_pair(&tx, entry_id, partner_id, link_id)?;
@@ -4541,6 +4632,85 @@ pub(crate) mod tests {
         let a = id_of(&conn, "PMT");
         // fam-b is a Family Loans ledger, not an external head.
         assert!(convert_to_cross_posting(&mut conn, a, link, "fam-b", "Loan from A").is_err());
+    }
+
+    #[test]
+    fn manual_link_takes_a_waiting_opposite() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        cache_two_bank_ledgers(&conn);
+        // The importer misread the narration: A waits for an account that
+        // never answers; B came in as a plain deposit.
+        let t = transfer("contra", "bank-guid-9", "Demo Co", None);
+        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "ha", vec![row_t(-50_000, "TFR T0 B GARBLED", "ka", t)]), &[]).unwrap();
+        save_import(&mut conn, &bank_args("bank-guid-2", "B Bank", "hb", vec![row(50_000, "BY TRANSFER", "kb")]), &[]).unwrap();
+        let a = id_of(&conn, "TFR T0 B GARBLED");
+        let b = id_of(&conn, "BY TRANSFER");
+        assert_eq!(status_of(&conn, "TFR T0 B GARBLED").0, "potential");
+        assert_eq!(transfer_candidates(&conn, b, "contra").unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), vec![a]);
+        assert!(check_manual_link(&conn, b, a).unwrap(), "same company ⇒ contra");
+        convert_to_contra(&mut conn, b, a, "linked by hand").unwrap();
+        assert_eq!(get_entry(&conn, b).unwrap().unwrap().entry_type, "contra");
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM transfer_signatures WHERE entry_id IN (?1, ?2)", params![a, b], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0, "the waiting side's signature is consumed");
+    }
+
+    #[test]
+    fn manual_link_needs_a_perfect_opposite_in_another_account() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        cache_two_bank_ledgers(&conn);
+        // A debit and its reversal in the same account are not a transfer.
+        save_import(
+            &mut conn,
+            &bank_args("bank-guid-1", "A Bank", "ha", vec![row(-50_000, "PAYMENT", "k1"), row(50_000, "REVERSAL", "k2")]),
+            &[],
+        )
+        .unwrap();
+        let pay = id_of(&conn, "PAYMENT");
+        let rev = id_of(&conn, "REVERSAL");
+        assert!(transfer_candidates(&conn, pay, "contra").unwrap().is_empty());
+        assert!(check_manual_link(&conn, pay, rev).is_err());
+        // Another account, but a different amount / 3 days later / same side.
+        let on = |d: u32, amt: i64, p: &str, k: &str| ConfirmRow { txn_date: NaiveDate::from_ymd_opt(2026, 5, d).unwrap(), ..row(amt, p, k) };
+        save_import(
+            &mut conn,
+            &bank_args(
+                "bank-guid-2",
+                "B Bank",
+                "hb",
+                vec![row(49_900, "SHORT", "k4"), on(4, 50_000, "TOO LATE", "k3"), row(-50_000, "SAME SIDE", "k5"), on(3, 50_000, "CARD CREDIT", "k6")],
+            ),
+            &[],
+        )
+        .unwrap();
+        for other in ["SHORT", "TOO LATE", "SAME SIDE"] {
+            assert!(check_manual_link(&conn, pay, id_of(&conn, other)).is_err(), "{other} must not link");
+        }
+        // Two days apart is fine (a card payment showing up late).
+        let card = id_of(&conn, "CARD CREDIT");
+        assert!(check_manual_link(&conn, pay, card).unwrap());
+        assert_eq!(transfer_candidates(&conn, pay, "contra").unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), vec![card]);
+        convert_to_contra(&mut conn, pay, card, "card payment").unwrap();
+        assert_eq!(get_entry(&conn, pay).unwrap().unwrap().entry_type, "contra");
+        assert!(check_manual_link(&conn, pay, pay).is_err());
+    }
+
+    #[test]
+    fn manual_fund_transfer_releases_a_waiting_contra() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        let link = seed_intercompany(&conn);
+        // A waits as a (wrong) contra; the real opposite is in Company B.
+        let t = transfer("contra", "bank-guid-9", "Demo Co", None);
+        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "ha", vec![row_t(-50_000, "RTGS GARBLED", "ka", t)]), &[]).unwrap();
+        save_import(&mut conn, &co_args("Company B", "co-b-bank", "B Bank", "hb", vec![row(50_000, "RTGS IN", "kb")]), &[]).unwrap();
+        let a = id_of(&conn, "RTGS GARBLED");
+        let b = id_of(&conn, "RTGS IN");
+        assert!(!check_manual_link(&conn, b, a).unwrap(), "different companies ⇒ fund transfer");
+        convert_to_transfer(&mut conn, b, a, link).unwrap();
+        let ra = get_entry(&conn, a).unwrap().unwrap();
+        assert_eq!((ra.fund_transfer_status.as_str(), ra.contra_status.as_str()), ("linked", "none"));
+        assert_eq!(ra.entry_type, "fundTransfer");
     }
 
     #[test]
