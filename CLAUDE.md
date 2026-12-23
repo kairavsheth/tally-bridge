@@ -283,6 +283,10 @@ backend **re-verifies** (defense; doesn't trust the frontend):
   mismatch unless `overrideBalance` + a comment is given.
 - Requires a **comment** for every skipped row, duplicate-override row, and
   **running-balance-mismatch** kept row.
+- **Ctrl+Enter** on the preview saves a *clean* import without the button
+  (`ImportView`: not already imported, account matched, no severe mismatch,
+  no flagged running balance, no missing reason); anything else keeps the
+  button's confirmation / override friction and says why.
 - `db::store::save_import` writes one `statements` row + one `ledger_entries`
   row per transaction.
 - **Transfer auto-link at save** (narration-primary, signature-verified):
@@ -481,7 +485,9 @@ trades share the note's net charges).
   CLI in print mode — `claude -p --output-format json --allowedTools
   Read,Glob,Grep --disallowedTools Bash,Edit,Write,…` with the **prompt on
   stdin** (no quoting/length limits; safe for a Windows `.cmd` shim, retried as
-  `{cmd}.cmd` on NotFound) — run in a fresh **isolated temp folder**
+  `{cmd}.cmd` on NotFound; Settings shows the resolved command line and a
+  **Test Claude Code** button — `check_trade_tool`, see the PDF converter
+  below) — run in a fresh **isolated temp folder**
   (`%TEMP%/tally-bridge-ai/<hash>-…`, removed afterwards) holding only
   `contract-note.<ext>` (the original), the parser's artifacts (`docling.md`,
   `pdf-text.txt`, `sheets.tsv` — Claude can't open xlsx), `extracted.json` (the
@@ -602,7 +608,13 @@ trades share the note's net charges).
   (`DEFAULT_CONVERTER_COMMAND`/`_ARGS` = `docling` + `{input} --output
   {output}`, mirrored by the Settings UI prefill) when the setting was never
   written; an explicit empty command (the user clearing it) still disables PDF
-  import — xml/xlsx notes always work.
+  import — xml/xlsx notes always work. Both tool sections show the **fully
+  resolved command line** as typed (placeholders filled with the staged temp
+  paths, `trades::tool_check::command_line` — the converter's arguments come
+  from the same `convert::build_args` an import uses) with where it resolves
+  on PATH, and a **Test converter** / **Test Claude Code** button
+  (`check_trade_tool(tool, command, args, run)`) that runs the command with
+  `--version` only (no file, 60 s timeout) → found / version / error.
 
 ### 2. Confirm — `confirm_trade_import({files: [{fileHash, overwriteReason}]})`
 
@@ -2047,7 +2059,11 @@ clears it.
   narration…** (`MentionInput` template incl. the derived `@Counterparty` /
   `@Month` …, rendered per entry), and under **More…**: **Cross-post…**
   (target company, our half of the link, the head there), **Convert to
-  regular**, **Delete…** (reason) and **Restore**. Every value / type change
+  regular**, **↺ Un-review** (every reviewed row of each entry back to
+  review, its rewards reversed exactly like the per-row ↺ —
+  `bank_classify::unreview_entry`, shared with `unreview_bank_slots`; for an
+  older selection, as Ctrl+Z only takes back the latest action),
+  **Delete…** (reason) and **Restore**. Every value / type change
   goes through the entry panel's own paths (`record_decisions`, `convert` —
   reviewed and taught); an entry an action doesn't fit is skipped with the
   reason (`BankBulkResult.skipped`). With **exactly two** entries ticked,
