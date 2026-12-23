@@ -19,6 +19,7 @@ mod migrations;
 pub mod split;
 pub mod store;
 pub mod trades;
+pub mod undo;
 
 use std::path::Path;
 
@@ -45,6 +46,8 @@ pub fn open_encrypted(path: &Path, key: &[u8; 32]) -> Result<Connection> {
     // Derive every cached master's roles/flags from the current group-role
     // settings (cheap).
     cache::reclassify(&conn, None)?;
+    // The Daybook's Ctrl+Z journal (TEMP, per connection).
+    undo::install(&conn)?;
     Ok(conn)
 }
 
@@ -53,6 +56,7 @@ pub fn open_encrypted(path: &Path, key: &[u8; 32]) -> Result<Connection> {
 pub fn open_in_memory() -> Result<Connection> {
     let conn = Connection::open_in_memory()?;
     migrations::apply(&conn)?;
+    undo::install(&conn)?;
     Ok(conn)
 }
 

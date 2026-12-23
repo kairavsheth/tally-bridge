@@ -51,7 +51,8 @@ pub async fn delete_entry(
     entry_id: i64,
     comment: String,
 ) -> Result<()> {
-    with_db(&state, |conn| store::soft_delete(conn, entry_id, &comment))
+    // Deleting from the Daybook is undoable (Ctrl+Z, `db::undo`).
+    with_db(&state, |conn| crate::db::undo::record(conn, "Delete entry", |c| store::soft_delete(c, entry_id, &comment)))
 }
 
 /// Void an imported statement (wrong account / wrong file): soft-deletes all
@@ -75,7 +76,7 @@ pub async fn list_statements(state: State<'_, AppState>) -> Result<Vec<crate::mo
 /// Restore a single soft-deleted entry.
 #[tauri::command]
 pub async fn restore_entry(state: State<'_, AppState>, entry_id: i64) -> Result<()> {
-    with_db(&state, |conn| store::restore_entry(conn, entry_id))
+    with_db(&state, |conn| crate::db::undo::record(conn, "Restore entry", |c| store::restore_entry(c, entry_id)))
 }
 
 /// The full original statement/expense detail behind one entry (for the

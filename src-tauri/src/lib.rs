@@ -125,6 +125,8 @@ pub fn run() {
             commands::bank_classify::set_bank_entry_split,
             commands::bank_classify::clear_bank_entry_split,
             commands::bank_classify::unreview_bank_slots,
+            commands::bank_classify::undo_bank_action,
+            commands::bank_classify::bank_undo_label,
             commands::bank_classify::import_daybook_seed,
             commands::bank_classify::daybook_seeds,
             commands::bank_classify::remove_daybook_seed,
