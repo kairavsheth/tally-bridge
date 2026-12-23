@@ -12,11 +12,9 @@ use crate::error::{Error, Result};
 use crate::group_roles;
 use crate::models::{TallyCompany, TallyLedger};
 
-/// XML tag names for the LINKEDCOMPANY/LINKEDLEDGER UDFs added via TDL.
-/// **Not yet verified against the live TDL** — if Tally rejects these (or
-/// silently ignores them on export/ALTER), check whether the TDL instead
-/// exposes them under a `UDF:` namespace prefix and update these two
-/// constants; every read/write of the fields goes through them.
+/// XML tag names for the LINKEDCOMPANY/LINKEDLEDGER UDFs added via TDL
+/// (verified on a live Tally; every read/write of the fields goes through
+/// these constants).
 const LINKED_COMPANY_TAG: &str = "LINKEDCOMPANY";
 const LINKED_LEDGER_TAG: &str = "LINKEDLEDGER";
 /// The add-on card ledger's parent card (`tdl/LedgerMappingUDFs.tdl`).
@@ -145,9 +143,7 @@ fn ledgers_request_for(company: &str, as_of: Option<chrono::NaiveDate>) -> Strin
 /// Envelope requesting a name-only master collection of a company (stock
 /// items, godowns, groups). Same shape as the ledgers request: NAME + GUID +
 /// PARENT (the group a stock item / group sits under — what the user's group
-/// roles classify by; see [`group_roles`]).
-/// **Not yet verified against a live Tally** (the ledgers/companies requests
-/// are) — if Tally returns nothing, check the `<TYPE>` object name first.
+/// roles classify by; see [`group_roles`]). Verified on a live Tally.
 fn masters_request(company: &str, id: &str, object_type: &str) -> String {
     format!(
         r#"<ENVELOPE>
@@ -277,9 +273,8 @@ pub struct StockTickers {
 }
 
 /// Envelope requesting every stock item of a company with its NSE/BSE ticker
-/// fields. **Not yet verified against a live Tally** — same collection shape as
-/// the verified holdings request, fetching the UDFs as methods the way the
-/// ledger request fetches LINKEDCOMPANY.
+/// fields (the UDFs fetched as methods, the way the ledger request fetches
+/// LINKEDCOMPANY). Verified on a live Tally.
 pub fn stock_tickers_request(company: &str) -> String {
     format!(
         r#"<ENVELOPE>
@@ -380,9 +375,8 @@ fn udf_xml(tag: &str, index: u32, value: &str) -> String {
     )
 }
 
-/// ALTER a stock item's NSE/BSE ticker fields (blank clears one). **Not yet
-/// verified against a live Tally** — the UDFs are written in the shape Tally
-/// exports them.
+/// ALTER a stock item's NSE/BSE ticker fields (blank clears one). The UDFs
+/// are written in the shape Tally exports them (verified on a live Tally).
 pub fn alter_stock_tickers_envelope(company: &str, stock_item: &str, nse: &str, bse: &str) -> String {
     format!(
         r#"<ENVELOPE>
@@ -646,6 +640,53 @@ pub fn parse_masters(xml: &str, tag: &str) -> Result<Vec<crate::models::TallyMas
         buf.clear();
     }
     Ok(items)
+}
+
+/// Why a master-collection reply that parsed to **no** items is not a real
+/// (empty) list: Tally's own error text (`<LINEERROR>`, or a bare
+/// `<RESPONSE>` such as "Unknown Request, cannot be processed"), or a reply
+/// that isn't a Tally `<ENVELOPE>` at all. `None` = a well-formed reply that
+/// simply lists nothing — which can still be wrong, so callers warn.
+pub fn masters_reply_error(xml: &str) -> Option<String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut saw_envelope = false;
+    let mut field: Option<String> = None;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Err(_) => return Some("Tally's reply could not be read".into()),
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(e)) => {
+                let t = local_name(e.name().as_ref());
+                if t == "ENVELOPE" {
+                    saw_envelope = true;
+                }
+                field = Some(t);
+            }
+            Ok(Event::Empty(e)) => {
+                if local_name(e.name().as_ref()) == "ENVELOPE" {
+                    saw_envelope = true;
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if matches!(field.as_deref(), Some("LINEERROR" | "RESPONSE")) {
+                    let val = t.unescape().unwrap_or_default().trim().to_string();
+                    if !val.is_empty() {
+                        return Some(format!("Tally replied: {val}"));
+                    }
+                }
+            }
+            Ok(Event::End(_)) => field = None,
+            _ => {}
+        }
+        buf.clear();
+    }
+    if saw_envelope {
+        None
+    } else {
+        Some("the reply was not a Tally response".into())
+    }
 }
 
 /// Parse a companies-collection response into typed companies.
@@ -1193,6 +1234,23 @@ pub fn import_vouchers_envelope(company: &str, tally_messages: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masters_reply_error_tells_a_refusal_from_an_empty_list() {
+        // A well-formed empty collection: no error (the caller still warns).
+        let empty = "<ENVELOPE><BODY><DATA><COLLECTION></COLLECTION></DATA></BODY></ENVELOPE>";
+        assert_eq!(parse_masters(empty, "GODOWN").unwrap().len(), 0);
+        assert_eq!(masters_reply_error(empty), None);
+        assert_eq!(masters_reply_error("<ENVELOPE/>"), None);
+        // Tally's own refusals.
+        let unknown = "<RESPONSE>Unknown Request, cannot be processed</RESPONSE>";
+        assert!(masters_reply_error(unknown).unwrap().contains("Unknown Request"));
+        let line = "<ENVELOPE><BODY><DATA><LINEERROR>Could not find Company 'Desai Demo'</LINEERROR></DATA></BODY></ENVELOPE>";
+        assert!(masters_reply_error(line).unwrap().contains("Could not find Company"));
+        // Something else answering on the port.
+        assert!(masters_reply_error("<html><body>hello</body></html>").is_some());
+        assert!(masters_reply_error("").is_some());
+    }
     use crate::models::LinkGroupKind;
 
     #[test]

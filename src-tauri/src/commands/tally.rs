@@ -341,6 +341,32 @@ async fn fetch_masters(
         MasterKind::Godowns => state.tally.fetch_godowns(company).await,
     };
     match fresh {
+        // Tally answered with an empty list. A company can genuinely have no
+        // stock items / godowns, but an empty answer is also what a Tally that
+        // didn't really answer looks like — so never present it as a plain
+        // "no items", and never let it wipe a list we had before.
+        Ok(fresh) if fresh.is_empty() => {
+            let warning = Some(empty_list_warning(label, cache_vec.len()));
+            if cache_vec.is_empty() {
+                Ok(TallyMasterList {
+                    items: Vec::new(),
+                    active_roles,
+                    stale: false,
+                    from_cache: false,
+                    fetched_at: Some(now()),
+                    warning,
+                })
+            } else {
+                Ok(TallyMasterList {
+                    items: cache_vec,
+                    active_roles,
+                    stale: true,
+                    from_cache: true,
+                    fetched_at,
+                    warning,
+                })
+            }
+        }
         Ok(fresh) => {
             if matches!(kind, MasterKind::StockItems) {
                 if let Ok(groups) = state.tally.fetch_stock_groups(company).await {
@@ -374,6 +400,23 @@ async fn fetch_masters(
                 })
             }
         }
+    }
+}
+
+/// The warning for an empty stock-item / godown list from Tally. It can't
+/// tell a real "none" from a reply that went wrong, so it says both.
+/// `cached` = how many the app had cached before (kept and shown).
+fn empty_list_warning(label: &str, cached: usize) -> String {
+    if cached > 0 {
+        format!(
+            "Tally sent back no {label} for this company, though {cached} were there before. \
+             Showing the earlier list. Check the company is open in Tally, then refresh (Ctrl+R)."
+        )
+    } else {
+        format!(
+            "Tally sent back no {label} for this company. If it does have {label}, Tally may not \
+             have answered properly: check the company is open in Tally, then refresh (Ctrl+R)."
+        )
     }
 }
 
@@ -481,6 +524,16 @@ fn now() -> NaiveDateTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_list_warning_never_claims_a_certain_failure() {
+        let none = empty_list_warning("godowns", 0);
+        assert!(none.contains("no godowns"));
+        assert!(none.contains("If it does have godowns"));
+        let kept = empty_list_warning("stock items", 12);
+        assert!(kept.contains("12 were there before"));
+        assert!(kept.contains("Showing the earlier list"));
+    }
 
     #[test]
     fn missing_lists_bridge_companies_not_open_in_tally() {

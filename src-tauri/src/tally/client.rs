@@ -422,14 +422,21 @@ impl TallyClient {
     }
 
     async fn fetch_masters_named(&self, company: &str, kind: MasterKind) -> Result<Vec<TallyMasterRef>> {
-        let (request, tag) = match kind {
-            MasterKind::StockItem => (super::xml::stock_items_request(company), "STOCKITEM"),
-            MasterKind::Godown => (super::xml::godowns_request(company), "GODOWN"),
-            MasterKind::StockGroup => (super::xml::stock_groups_request(company), "STOCKGROUP"),
-            MasterKind::AccountGroup => (super::xml::account_groups_request(company), "GROUP"),
+        let (request, tag, label) = match kind {
+            MasterKind::StockItem => (super::xml::stock_items_request(company), "STOCKITEM", "stock item"),
+            MasterKind::Godown => (super::xml::godowns_request(company), "GODOWN", "godown"),
+            MasterKind::StockGroup => (super::xml::stock_groups_request(company), "STOCKGROUP", "stock group"),
+            MasterKind::AccountGroup => (super::xml::account_groups_request(company), "GROUP", "group"),
         };
         let response = self.post_xml(request).await?;
-        super::xml::parse_masters(&response, tag)
+        let items = super::xml::parse_masters(&response, tag)?;
+        if items.is_empty() {
+            // An empty list that is really a refusal is an error, not "none".
+            if let Some(why) = super::xml::masters_reply_error(&response) {
+                return Err(Error::Tally(format!("Tally sent back no {label} list for {company}: {why}")));
+            }
+        }
+        Ok(items)
     }
 
     /// All ledgers for a company (caller filters to bank groups as needed).

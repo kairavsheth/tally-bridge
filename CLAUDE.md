@@ -955,8 +955,8 @@ persistence in `db/corporate_actions.rs`.
   consolidation / demerger …). A stock item's **NSE and BSE tickers** live in two
   custom Stock Item fields added by **`tdl/TallyBridgeTickers.txt`** (UDFs
   `TBNSE` / `TBBSE`, read by `tally::xml::stock_tickers_request` /
-  `parse_stock_tickers`, written by `alter_stock_tickers_envelope` — **not yet
-  verified against a live Tally**). A security is keyed `"NSE:SYMBOL"` (else
+  `parse_stock_tickers`, written by `alter_stock_tickers_envelope` — verified
+  on a live Tally 2026-12-23). A security is keyed `"NSE:SYMBOL"` (else
   `"BSE:SYMBOL"`, `db::corporate_actions::security_key`). Tickers are **never
   inferred from contract notes**: a stock item with both fields blank is
   `missing` (skipped, with name-matched suggestions from the exchanges' lists —
@@ -1349,8 +1349,8 @@ external head. The scan pairs UDFs by `intercompany::link_kind` (a group kind,
 else any non-bank, non-cash ledger = income / expense; kinds never mix); an
 income / expense link can't be removed while unpushed transfers book through it
 (`db::intercompany::unpushed_pair_uses`). The TDL shows the link fields on
-Profit & Loss ledgers too (`$IsRevenue:Group:$Parent` — **not yet verified
-against a live Tally**). Commands in `commands/intercompany.rs`; the frontend
+Profit & Loss ledgers too (`$IsRevenue:Group:$Parent` — verified on a live
+Tally 2026-12-23). Commands in `commands/intercompany.rs`; the frontend
 driver is `src/lib/intercompanyMonitor.ts` (started by `App` on unlock).
 
 - **First-run scan** (`scan_intercompany_links`, no arguments): fetches every
@@ -1383,7 +1383,7 @@ driver is `src/lib/intercompanyMonitor.ts` (started by `App` on unlock).
   effort like the link UDFs). The UDF is read with the ledgers
   (`tally_ledgers.parent_card_ledger_guid`) and adopted into links on a scan
   (`db::intercompany::adopt_parent_cards`). Used by the expense import's
-  add-on matching. **Not yet verified against a live Tally.**
+  add-on matching. Verified on a live Tally 2026-12-23.
 
 ## Group roles (Settings → Tally groups)
 
@@ -1394,9 +1394,8 @@ trade-charge ledgers — and which **stock groups** hold Shares vs ETFs — is a
 `get_group_roles(refresh)` / `set_group_roles(roles)`; UI
 `features/settings/GroupRolesSection.tsx`). A role is a list of group names; a
 group covers its **subgroups** (the cached `tally_groups` tree, fetched with
-the ledgers / stock items or by "↻ Refresh groups from Tally" — the Group
-collection request is **not yet verified against a live Tally**; the masters'
-own parent groups are offered too, so the picker works regardless).
+the ledgers / stock items or by "↻ Refresh groups from Tally" — verified on a
+live Tally 2026-12-23; the masters' own parent groups are offered too).
 
 - **Unset roles**: the banking roles (bank / bankOd / cash / familyLoan /
   addonCard) fall back to the old name guesses, so nothing changes until they
@@ -1456,7 +1455,12 @@ own parent groups are offered too, so the picker works regardless).
     wiped; ledgers/stock items/godowns replaced per company GUID) with a TTL
     (`db::cache::DEFAULT_TTL_SECS`, 24h), refreshed on demand, and served stale
     (with a warning) when Tally is unreachable. Every dropdown has a refresh
-    affordance (Ctrl+R / ↻).
+    affordance (Ctrl+R / ↻). An **empty** stock-item / godown list from Tally
+    is never shown as a bare "no items": Tally's own refusal (`<LINEERROR>` /
+    `<RESPONSE>`, or a non-Tally reply — `tally::xml::masters_reply_error`) is
+    an error, and a well-formed empty list comes back with a warning (a
+    company may really have none) that the picker shows as its empty text
+    (`lib/masterLists.ts`); it never overwrites a non-empty cached list.
   - **UI**: show a stored company with `companyName(guid)` / `useCompanyNames`
     (`src/lib/companies.ts`, fed by every company list the backend returns);
     company pickers are valued by GUID; the Classify Bank / trade `company:` filters
