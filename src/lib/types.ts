@@ -1837,6 +1837,13 @@ export type BankBulkAction =
   | { kind: "delete"; reason: string }
   | { kind: "restore" };
 
+/** What Ctrl+Z on the Daybook reverted (`undo_bank_action`). */
+export interface UndoResult {
+  label: string;
+  entryIds: number[];
+  remaining: number;
+}
+
 export interface BankBulkResult {
   applied: number;
   decisions: number;
