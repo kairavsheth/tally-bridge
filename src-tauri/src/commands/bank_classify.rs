@@ -672,6 +672,8 @@ fn record_one(conn: &mut Connection, cache: &mut Cache, id: i64, d: &SlotDecisio
                 kind => {
                     let partner: i64 =
                         chosen.id.parse().map_err(|_| Error::InvalidInput("not an entry id".into()))?;
+                    // The opposite may itself be waiting: release its tag first.
+                    store::release_waiting(conn, partner)?;
                     if kind == "contra" {
                         store::merge_contra(conn, id, partner, "Linked on Classify Bank")?;
                         db::learn::clear_assignments(conn, DOMAIN, partner)?;
@@ -933,6 +935,76 @@ fn convert(
     confirm_implicit_type(conn, id)
 }
 
+/// Link two existing entries the importer did not pair (a messy narration) as
+/// one transfer: a **contra** when both are in one company, a **fund
+/// transfer** across companies. They must be perfect opposites — same date,
+/// same amount, one withdrawal and one deposit, two different accounts —
+/// and either may be a normal entry or one left waiting. A fund transfer
+/// takes its linked pair from `pair_guid` (our half of the intercompany link),
+/// or the only link between the two companies. Goes through the same
+/// conversion as a type change, so it is reviewed and taught like one.
+#[tauri::command]
+pub async fn link_bank_entries(
+    state: State<'_, AppState>,
+    entry_id: i64,
+    other_id: i64,
+    pair_guid: Option<String>,
+) -> Result<BankEntryReview> {
+    with_db(&state, |conn| {
+        let mut cache = Cache::default();
+        link_entries(conn, &mut cache, entry_id, other_id, pair_guid.as_deref())?;
+        entry_review(conn, &mut cache, entry_id)
+    })
+}
+
+pub(crate) fn link_entries(
+    conn: &mut Connection,
+    cache: &mut Cache,
+    a: i64,
+    b: i64,
+    pair_guid: Option<&str>,
+) -> Result<()> {
+    for id in [a, b] {
+        if read_only(&load(conn, id)?) {
+            return Err(Error::InvalidInput("a pushed or deleted entry can't be linked".into()));
+        }
+    }
+    let same_company = store::check_manual_link(conn, a, b)?;
+    let target = if same_company { "contra" } else { "fundTransfer" };
+    let mut decisions =
+        vec![SlotDecision { slot: "opposite".into(), label_id: Some(b.to_string()), label_name: None, via_chip: false }];
+    if !same_company {
+        let la = load(conn, a)?;
+        let lb = load(conn, b)?;
+        let links = dbd::links_for(conn, &la.facts.company, Some(&lb.facts.company))?;
+        let own = match pair_guid {
+            Some(g) => links
+                .iter()
+                .find(|l| l.own_guid == g)
+                .ok_or_else(|| Error::InvalidInput("that ledger is not on a link between these two companies".into()))?,
+            None => match links.as_slice() {
+                [only] => only,
+                [] => {
+                    return Err(Error::InvalidInput(
+                        "these companies have no intercompany link — add one in Settings › Intercompany accounts".into(),
+                    ))
+                }
+                _ => return Err(Error::InvalidInput("several linked pairs join these companies — choose one".into())),
+            },
+        };
+        decisions.push(SlotDecision {
+            slot: "transferPair".into(),
+            label_id: Some(own.own_guid.clone()),
+            label_name: Some(own.own_name.clone()),
+            via_chip: false,
+        });
+    }
+    // A waiting side is released to a plain entry first (its signature
+    // dropped); the conversion then pairs the two.
+    store::release_waiting(conn, a)?;
+    convert(conn, cache, a, target, &decisions, false)
+}
+
 /// Split an entry across several counterpart ledgers (replacing any earlier
 /// split; a line may be cross-posted). Saving the split is the review: the
 /// type and the lines are marked reviewed (nothing is taught — a split is the
@@ -1176,6 +1248,29 @@ mod tests {
         for id in ids {
             classify_entry(conn, &mut cache, id, false, &mut out).unwrap();
         }
+    }
+
+    #[test]
+    fn link_two_plain_entries_as_a_fund_transfer() {
+        let mut conn = setup();
+        import(&mut conn, "ha", &[("NEFT GARBLED NARRATION", -70_000)]);
+        let rows = vec![row(70_000, "CREDIT SOMETHING", "hb-0")];
+        store::save_import(&mut conn, &crate::models::ConfirmImportArgs {
+            company: "Company B".into(),
+            ..bank_args("co-b-bank", "B Bank", "hb", rows)
+        }, &[]).unwrap();
+        let a = id_of(&conn, "NEFT GARBLED NARRATION");
+        let b = id_of(&conn, "CREDIT SOMETHING");
+        classify_all(&mut conn);
+        let mut cache = Cache::default();
+        link_entries(&mut conn, &mut cache, a, b, None).unwrap();
+        assert_eq!(review(&conn, a).item.entry_type, "fundTransfer");
+        assert_eq!(review(&conn, b).item.entry_type, "fundTransfer");
+        let (pa, pb) = (store::get_entry(&conn, a).unwrap().unwrap(), store::get_entry(&conn, b).unwrap().unwrap());
+        assert!([pa.debit_ledger_guid.as_deref(), pa.credit_ledger_guid.as_deref()].contains(&Some("fam-a")));
+        assert!([pb.debit_ledger_guid.as_deref(), pb.credit_ledger_guid.as_deref()].contains(&Some("fam-b")));
+        // A second link of the same entries is refused (already linked).
+        assert!(link_entries(&mut conn, &mut cache, a, b, None).is_err());
     }
 
     fn review(conn: &Connection, id: i64) -> BankEntryReview {

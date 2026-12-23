@@ -2037,7 +2037,19 @@ clears it.
   regular**, **Delete…** (reason) and **Restore**. Every value / type change
   goes through the entry panel's own paths (`record_decisions`, `convert` —
   reviewed and taught); an entry an action doesn't fit is skipped with the
-  reason (`BankBulkResult.skipped`).
+  reason (`BankBulkResult.skipped`). With **exactly two** entries ticked,
+  **⇄ Link as transfer…** (`LinkTransferModal` → `link_bank_entries(entry,
+  other, pairGuid?)` → `commands::bank_classify::link_entries`) links a pair
+  the importer missed (a garbled narration): a **contra** in one company, a
+  **fund transfer** across companies (the only intercompany link between
+  them, else the user picks one). Only a **perfect opposite** links
+  (`store::check_manual_link`: same date, same amount, one withdrawal + one
+  deposit, two different bank accounts, nothing pushed / split / already
+  linked); either side may be normal or still *waiting* (potential — released
+  to normal first by `store::release_waiting`). It runs the same
+  `convert` as a type change (reviewed + taught). `transfer_candidates` (the
+  Change type / opposite-row chips) now offers waiting opposites too and never
+  an entry in the same account.
 - **Phone inputs** (mobile sync; `metadata.mobile` beside `metadata.expense`
   with `source: "mobile"`): **every Kharcha field is a classifier input**
   (`db::daybook::context` → `Context.given_name` / `on_behalf_of` +
