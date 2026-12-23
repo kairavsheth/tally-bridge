@@ -3,7 +3,9 @@
 //! A link couples one company's "Family Loans"/"Add-on Cards" ledger with
 //! its counterpart in another company, **within the same group** — a Family
 //! Loans ledger can only link to another Family Loans ledger, likewise for
-//! Add-on Cards. A ledger may be on only one link at a time. Saving and
+//! Add-on Cards — or two ordinary **income / expense** heads (e.g. pocket
+//! money: the parent's expense ↔ the child's income), which then become pair
+//! ledgers for fund transfers / cross-postings (`cache::mark_linked_heads`). A ledger may be on only one link at a time. Saving and
 //! deleting push the LINKEDCOMPANY/LINKEDLEDGER UDFs (see `tally::xml`) —
 //! holding the counterpart's company and ledger **GUIDs**, so a rename never
 //! breaks a link — to both ledgers in Tally on a best-effort basis — the local `intercompany_links` row is
@@ -63,7 +65,9 @@ pub async fn save_intercompany_link(
         }
         if group_kind_a != group_kind_b {
             return Err(Error::InvalidInput(
-                "both ledgers must be in the same group (Family Loans or Add-on Cards)".into(),
+                "both ledgers must be of the same kind: two Family Loans ledgers, two Add-on Cards ledgers, \
+                 or two income / expense heads"
+                    .into(),
             ));
         }
         (group_kind_a, group_kind_b)
@@ -96,6 +100,7 @@ pub async fn save_intercompany_link(
     let guard = state.db.lock().unwrap();
     let conn = guard.as_ref().ok_or_else(|| Error::Auth("database is locked".into()))?;
     let mut link = store::insert(conn, &input, group_kind_a, group_kind_b, synced_to_tally)?;
+    cache::mark_linked_heads(conn)?;
     link.sync_warning = sync_warning;
     Ok(link)
 }
@@ -105,7 +110,23 @@ pub async fn delete_intercompany_link(state: State<'_, AppState>, id: i64) -> Re
     let existing = {
         let guard = state.db.lock().unwrap();
         let conn = guard.as_ref().ok_or_else(|| Error::Auth("database is locked".into()))?;
-        store::delete(conn, id)?
+        if let Some(link) = store::get(conn, id)? {
+            // An income / expense head stops being a pair ledger once unlinked,
+            // so transfers still booked through it would lose their pair side.
+            if link.group_kind_a == LinkGroupKind::IncomeExpense {
+                let used = store::unpushed_pair_uses(conn, &[&link.ledger_a_guid, &link.ledger_b_guid])?;
+                if used > 0 {
+                    return Err(Error::InvalidInput(format!(
+                        "{used} unpushed fund transfer / cross-posting entr{} still book through this link; \
+                         convert them to regular entries first",
+                        if used == 1 { "y" } else { "ies" }
+                    )));
+                }
+            }
+        }
+        let existing = store::delete(conn, id)?;
+        cache::mark_linked_heads(conn)?;
+        existing
     };
     let Some(link) = existing else {
         return Ok(());
@@ -231,6 +252,7 @@ pub async fn scan_intercompany_links(state: State<'_, AppState>) -> Result<Inter
         };
         discovered.push(store::insert(conn, &input, found.kind, found.kind, true)?);
     }
+    cache::mark_linked_heads(conn)?;
     // Parent cards Tally already records on add-on ledgers.
     store::adopt_parent_cards(conn)?;
     // A scan that had to fall back to cached data (Tally unreachable) stays
@@ -320,9 +342,9 @@ pub async fn last_intercompany_balance_check(
 fn linkable_group(conn: &rusqlite::Connection, guid: &str) -> Result<LinkGroupKind> {
     let ledger: TallyLedger = cache::ledger_by_guid(conn, guid)?
         .ok_or_else(|| Error::InvalidInput("ledger not found in cache; refresh and retry".into()))?;
-    ledger.link_group.ok_or_else(|| {
+    intercompany::link_kind(&ledger).ok_or_else(|| {
         Error::InvalidInput(format!(
-            "{} is not in a Family Loans or Add-on Cards group",
+            "{} is a bank or cash ledger; only Family Loans / Add-on Cards ledgers or income / expense heads can be linked",
             ledger.name
         ))
     })

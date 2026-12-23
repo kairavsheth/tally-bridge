@@ -12,7 +12,11 @@ ParentCardLedger : String : 20003
 
 [System : Formula]
 
-ShowLedgerMappingUDFs : $Parent = "Family Loans" OR $Parent = "Add-on Card"
+;; Family Loans / Add-on Card ledgers, any income / expense ledger (a
+;; Profit & Loss group: e.g. a parent's pocket-money expense linked to the
+;; child's pocket-money income in another company), and any ledger that
+;; already carries a link.
+ShowLedgerMappingUDFs : $Parent = "Family Loans" OR $Parent = "Add-on Card" OR $IsRevenue:Group:$Parent OR NOT $$IsEmpty:$LinkedCompany
 ShowParentCardLedger  : $Parent = "Add-on Card"
 
 

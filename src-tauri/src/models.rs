@@ -100,12 +100,19 @@ pub struct TallyLedger {
     pub roles: Vec<String>,
 }
 
-/// Which eligible parent group a linkable ledger belongs to.
+/// What kind of intercompany pair a linkable ledger is on: a Family-Loan or
+/// Add-on-Card ledger (from its group's role), or an ordinary income /
+/// expense head linked to its counterpart in another company (e.g. pocket
+/// money: the parent's expense ↔ the child's income). An `IncomeExpense`
+/// head isn't linkable by its group — it becomes one by being on a link
+/// (`db::cache::mark_linked_heads`), and from then on it is a pair ledger,
+/// no longer an external head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LinkGroupKind {
     FamilyLoan,
     AddonCard,
+    IncomeExpense,
 }
 
 impl LinkGroupKind {
@@ -113,6 +120,7 @@ impl LinkGroupKind {
         match self {
             LinkGroupKind::FamilyLoan => "familyLoan",
             LinkGroupKind::AddonCard => "addonCard",
+            LinkGroupKind::IncomeExpense => "incomeExpense",
         }
     }
 }
@@ -124,6 +132,7 @@ impl std::str::FromStr for LinkGroupKind {
         match s {
             "familyLoan" => Ok(LinkGroupKind::FamilyLoan),
             "addonCard" => Ok(LinkGroupKind::AddonCard),
+            "incomeExpense" => Ok(LinkGroupKind::IncomeExpense),
             _ => Err(()),
         }
     }
@@ -1974,7 +1983,8 @@ pub struct DeleteAllDataArgs {
 // --- Intercompany account linking -------------------------------------
 
 /// A two-way mapping between one company's Family Loans / Add-on Cards
-/// ledger and its counterpart in another company. Saving pushes
+/// ledger (or an income / expense head) and its counterpart in another
+/// company. Saving pushes
 /// LINKEDCOMPANY/LINKEDLEDGER onto both ledgers in Tally; this row is the
 /// local cache/source of truth for the Settings UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
