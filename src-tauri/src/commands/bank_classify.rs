@@ -967,7 +967,7 @@ pub async fn link_bank_entries(
     other_id: i64,
     pair_guid: Option<String>,
 ) -> Result<BankEntryReview> {
-    with_db(&state, |conn| {
+    with_undo(&state, "Link as transfer", |conn| {
         let mut cache = Cache::default();
         link_entries(conn, &mut cache, entry_id, other_id, pair_guid.as_deref())?;
         entry_review(conn, &mut cache, entry_id)
