@@ -2091,7 +2091,8 @@ clears it.
 - **Split across ledgers** (`db::split`, migration `0006_entry_splits.sql`,
   `SplitEditor.tsx`; entry ⋯ More → *Split across ledgers…*): a normal entry's
   amount is booked to ≥ 2 lines (`entry_splits`: ledger GUID, amount in paise,
-  note), summing exactly to the entry; the open side stays NULL and the entry
+  note; a **negative** line is a deduction booked on the bank's own side —
+  migration `0007` allows it), summing exactly to the entry; the open side stays NULL and the entry
   type is `split` (`type:split` filter, `ledger:` also matches split lines).
   A line can be **cross-posted**: its ledger is our half of an intercompany
   link and it gets its own mirror entry (dedupe `XSPLIT|{entry}|{line}`) in

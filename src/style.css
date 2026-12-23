@@ -5113,14 +5113,18 @@ button.push-card.link:disabled {
 .pb-totals { font-variant-numeric: tabular-nums; }
 
 /* Split across ledgers (SplitEditor + the entry panel's line list). */
-.split-editor { min-width: 640px; }
+.modal-card.modal-wide { width: min(900px, 96vw); max-height: 92vh; }
+.modal-wide .modal-body { overflow: auto; }
+.split-editor { min-width: 0; }
 .split-table, .split-lines { width: 100%; border-collapse: collapse; margin: 6px 0; }
 .split-table th { text-align: left; font-weight: 600; font-size: 12px; padding: 4px 6px; }
 .split-table td, .split-lines td { padding: 3px 6px; vertical-align: top; }
 .split-table .num, .split-lines .num { text-align: right; white-space: nowrap; }
-.split-ledger { min-width: 240px; }
+.split-ledger { min-width: 200px; width: 45%; }
+.split-table input.slot-text { width: 100%; box-sizing: border-box; }
 .split-xpost { display: flex; flex-direction: column; gap: 4px; }
-.split-amount { width: 110px; text-align: right; }
+.split-amount { text-align: right; }
+.split-table td.num, .split-table th.num { width: 120px; }
 .split-amount.invalid { border-color: var(--danger, #c33); }
 .split-check { text-align: center; }
 .split-lines { font-size: 13px; }
