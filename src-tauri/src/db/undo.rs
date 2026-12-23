@@ -293,7 +293,9 @@ pub fn undo_last(conn: &mut Connection) -> Result<Option<UndoResult>> {
         }
         tx.execute("DELETE FROM temp.undo_log WHERE grp = ?1", [grp])?;
         tx.execute("DELETE FROM temp.undo_groups WHERE grp = ?1", [grp])?;
-        tx.execute("DELETE FROM temp.undo_touched WHERE grp >= ?1", [grp])?;
+        // Touches stay: a write after this action also came after every
+        // older one, so it must keep blocking their undo (a push after two
+        // actions blocks both, not just the newer).
         tx.commit()?;
         Ok(())
     })();
@@ -413,6 +415,26 @@ mod tests {
             .unwrap();
         // … one to the same row does.
         c.execute("UPDATE a SET n = 9 WHERE id = 1", []).unwrap();
+        assert!(undo_last(&mut c).is_err());
+        assert_eq!(dump(&c)[0], "1|'two'|9|NULL");
+    }
+
+    #[test]
+    fn an_outside_change_keeps_blocking_older_actions_after_an_undo() {
+        let mut c = conn();
+        c.execute("INSERT INTO a (name) VALUES ('one'), ('other')", [])
+            .unwrap();
+        record(&mut c, "First", |c| {
+            Ok(c.execute("UPDATE a SET name = 'two' WHERE id = 1", [])?)
+        })
+        .unwrap();
+        record(&mut c, "Second", |c| {
+            Ok(c.execute("UPDATE a SET name = 'else' WHERE id = 2", [])?)
+        })
+        .unwrap();
+        // A push after both actions touches the first action's row.
+        c.execute("UPDATE a SET n = 9 WHERE id = 1", []).unwrap();
+        assert_eq!(undo_last(&mut c).unwrap().unwrap().label, "Second");
         assert!(undo_last(&mut c).is_err());
         assert_eq!(dump(&c)[0], "1|'two'|9|NULL");
     }
