@@ -1515,7 +1515,7 @@ own parent groups are offered too, so the picker works regardless).
     synthetic per-company statement (`file_hash '__generated__:{company}'`).
   Conversions live in `store.rs` (`convert_to_contra/_transfer/_cross_posting`,
   `clear_transfer_tag` = "convert to regular"); the required opposite is chosen
-  from `transfer_candidates` (same date + |amount| + opposite direction; contra
+  from `transfer_candidates` (same |amount|, ≤ 2 days apart for a manual link, + opposite direction; contra
   ⇒ same company, transfer ⇒ different). For transfer **and** cross-posting the
   two entries are cross-referenced, **share one narration** (`set_narration`
   propagates), and **changing the linked pair on one updates the other**
@@ -2043,13 +2043,14 @@ clears it.
   the importer missed (a garbled narration): a **contra** in one company, a
   **fund transfer** across companies (the only intercompany link between
   them, else the user picks one). Only a **perfect opposite** links
-  (`store::check_manual_link`: same date, same amount, one withdrawal + one
+  (`store::check_manual_link`: same amount, dated at most `MANUAL_LINK_MAX_DAYS` = 2 apart — a card payment shows up a day late; a contra takes the withdrawal's date — one withdrawal + one
   deposit, two different bank accounts, nothing pushed / split / already
   linked); either side may be normal or still *waiting* (potential — released
   to normal first by `store::release_waiting`). It runs the same
   `convert` as a type change (reviewed + taught). `transfer_candidates` (the
-  Change type / opposite-row chips) now offers waiting opposites too and never
-  an entry in the same account.
+  Change type / opposite-row chips) uses the same 2-day window (nearest
+  first), offers waiting opposites too and never an entry in the same account.
+  The importer's automatic pairing still needs the same date.
 - **Phone inputs** (mobile sync; `metadata.mobile` beside `metadata.expense`
   with `source: "mobile"`): **every Kharcha field is a classifier input**
   (`db::daybook::context` → `Context.given_name` / `on_behalf_of` +

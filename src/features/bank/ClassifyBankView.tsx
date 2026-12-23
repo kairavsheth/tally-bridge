@@ -2396,6 +2396,10 @@ function BulkBar(p: {
   );
 }
 
+/** How far apart the two sides of a hand-linked transfer may be dated (a card
+ *  payment shows up a day or two late) — mirrors `store::MANUAL_LINK_MAX_DAYS`. */
+const MANUAL_LINK_MAX_DAYS = 2;
+
 /** The bank account an imported entry belongs to (its locked side). */
 function bankOf(r: LedgerEntryRow): { guid: string | null; name: string | null } {
   return r.debitLocked
@@ -2407,7 +2411,9 @@ function bankOf(r: LedgerEntryRow): { guid: string | null; name: string | null }
  *  backend checks the same (and more — pushed, already linked, split). */
 export function linkProblem(a: LedgerEntryRow, b: LedgerEntryRow): string | null {
   if (a.amount !== b.amount) return `the amounts differ (${rupee(a.amount)} vs ${rupee(b.amount)})`;
-  if (a.entryDate !== b.entryDate) return `the dates differ (${formatDate(a.entryDate)} vs ${formatDate(b.entryDate)})`;
+  const days = Math.abs(Date.parse(a.entryDate) - Date.parse(b.entryDate)) / 86_400_000;
+  if (days > MANUAL_LINK_MAX_DAYS)
+    return `the dates are ${Math.round(days)} days apart (${formatDate(a.entryDate)} vs ${formatDate(b.entryDate)}) — at most ${MANUAL_LINK_MAX_DAYS} allowed`;
   if (a.debitLocked === b.debitLocked) return "both are " + (a.debitLocked ? "deposits" : "withdrawals") + " — one must be a withdrawal and the other a deposit";
   const ba = bankOf(a).guid;
   if (ba && ba === bankOf(b).guid) return "both are in the same account";
@@ -2475,7 +2481,7 @@ function LinkTransferModal(p: {
     >
       <p class="placeholder small">
         {contra
-          ? "Both accounts are in one company: the two entries merge into one contra voucher."
+          ? `Both accounts are in one company: the two entries merge into one contra voucher, dated ${formatDate(p.a.entryDate)} (the withdrawal).`
           : "The accounts are in different companies: both entries stay, cross-linked, each booked to its half of the linked pair."}{" "}
         Either entry may have been imported as a normal transaction or left waiting for its other side.
       </p>

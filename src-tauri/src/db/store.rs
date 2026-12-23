@@ -2300,8 +2300,20 @@ fn ensure_convertible(f: &EntryFacts) -> Result<()> {
     Ok(())
 }
 
+/// How far apart (days) the two sides of a transfer linked **by hand** may be
+/// dated — a credit-card payment shows up on the card a day or two after it
+/// leaves the bank. (The importer's automatic pairing still needs the same date.)
+pub const MANUAL_LINK_MAX_DAYS: i64 = 2;
+
+fn days_apart(a: &str, b: &str) -> Result<i64> {
+    let d = |s: &str| {
+        chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| Error::InvalidInput(format!("bad entry date {s:?}")))
+    };
+    Ok((d(a)? - d(b)?).num_days().abs())
+}
+
 /// Candidate opposite entries for a contra/transfer conversion — a perfect
-/// opposite: same date and amount, opposite locked side, **another** bank
+/// opposite: same amount, dated within [`MANUAL_LINK_MAX_DAYS`] (nearest first), opposite locked side, **another** bank
 /// account, active, unpushed and either normal or still *waiting* (potential —
 /// a side the importer flagged but could not pair). `contra` ⇒ the same
 /// company; `fundTransfer` ⇒ a different company.
@@ -2324,7 +2336,8 @@ pub fn transfer_candidates(
     let sql = format!(
         "SELECT e.id
          FROM ledger_entries e JOIN statements s ON s.id = e.statement_id
-         WHERE e.deleted = 0 AND e.id <> ?1 AND e.entry_date = ?2 AND e.amount = ?3
+         WHERE e.deleted = 0 AND e.id <> ?1 AND e.amount = ?3
+           AND ABS(julianday(e.entry_date) - julianday(?2)) <= {MANUAL_LINK_MAX_DAYS}
            AND e.tally_voucher_id IS NULL
            AND e.{opp_locked} = 1 AND e.is_mirror = 0
            AND e.contra_status IN ('none', 'potential')
@@ -2333,7 +2346,7 @@ pub fn transfer_candidates(
            AND NOT EXISTS (SELECT 1 FROM entry_splits sp WHERE sp.entry_id = e.id)
            AND e.{opp_bank} IS NOT ?5
            AND {company_pred}
-         ORDER BY e.id"
+         ORDER BY ABS(julianday(e.entry_date) - julianday(?2)), e.id"
     );
     let mut stmt = conn.prepare(&sql)?;
     let ids = stmt
@@ -2413,8 +2426,13 @@ pub fn check_manual_link(conn: &Connection, a_id: i64, b_id: i64) -> Result<bool
 fn validate_opposite(conn: &Connection, entry_id: i64, f: &EntryFacts, partner_id: i64, same_company: bool) -> Result<EntryFacts> {
     let p = entry_facts(conn, partner_id)?;
     ensure_linkable_opposite(&p)?;
-    if p.date != f.date || p.amount != f.amount {
-        return Err(Error::InvalidInput("the opposite entry must have the same date and amount".into()));
+    if p.amount != f.amount {
+        return Err(Error::InvalidInput("the opposite entry must have the same amount".into()));
+    }
+    if days_apart(&p.date, &f.date)? > MANUAL_LINK_MAX_DAYS {
+        return Err(Error::InvalidInput(format!(
+            "the opposite entry must be dated within {MANUAL_LINK_MAX_DAYS} days (a card payment can show up a day later)"
+        )));
     }
     // Opposite locked side: one is a deposit (debit-locked), the other a
     // withdrawal (credit-locked).
@@ -4400,17 +4418,28 @@ pub(crate) mod tests {
         let rev = id_of(&conn, "REVERSAL");
         assert!(transfer_candidates(&conn, pay, "contra").unwrap().is_empty());
         assert!(check_manual_link(&conn, pay, rev).is_err());
-        // Another account, but a different amount / a day later / same side.
-        let late = ConfirmRow { txn_date: NaiveDate::from_ymd_opt(2026, 5, 2).unwrap(), ..row(50_000, "LATE", "k3") };
+        // Another account, but a different amount / 3 days later / same side.
+        let on = |d: u32, amt: i64, p: &str, k: &str| ConfirmRow { txn_date: NaiveDate::from_ymd_opt(2026, 5, d).unwrap(), ..row(amt, p, k) };
         save_import(
             &mut conn,
-            &bank_args("bank-guid-2", "B Bank", "hb", vec![row(49_900, "SHORT", "k4"), late, row(-50_000, "SAME SIDE", "k5")]),
+            &bank_args(
+                "bank-guid-2",
+                "B Bank",
+                "hb",
+                vec![row(49_900, "SHORT", "k4"), on(4, 50_000, "TOO LATE", "k3"), row(-50_000, "SAME SIDE", "k5"), on(3, 50_000, "CARD CREDIT", "k6")],
+            ),
             &[],
         )
         .unwrap();
-        for other in ["SHORT", "LATE", "SAME SIDE"] {
+        for other in ["SHORT", "TOO LATE", "SAME SIDE"] {
             assert!(check_manual_link(&conn, pay, id_of(&conn, other)).is_err(), "{other} must not link");
         }
+        // Two days apart is fine (a card payment showing up late).
+        let card = id_of(&conn, "CARD CREDIT");
+        assert!(check_manual_link(&conn, pay, card).unwrap());
+        assert_eq!(transfer_candidates(&conn, pay, "contra").unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), vec![card]);
+        convert_to_contra(&mut conn, pay, card, "card payment").unwrap();
+        assert_eq!(get_entry(&conn, pay).unwrap().unwrap().entry_type, "contra");
         assert!(check_manual_link(&conn, pay, pay).is_err());
     }
 

@@ -970,6 +970,9 @@ pub(crate) fn link_entries(
         }
     }
     let same_company = store::check_manual_link(conn, a, b)?;
+    // Convert from the withdrawal side: a contra keeps its date (the day the
+    // money left), even when the deposit showed up a day or two later.
+    let (a, b) = if load(conn, a)?.row.debit_locked { (b, a) } else { (a, b) };
     let target = if same_company { "contra" } else { "fundTransfer" };
     let mut decisions =
         vec![SlotDecision { slot: "opposite".into(), label_id: Some(b.to_string()), label_name: None, via_chip: false }];
