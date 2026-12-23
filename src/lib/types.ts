@@ -945,6 +945,19 @@ export interface VoucherResult {
 export interface DateGap {
   after: string; // ISO date — coverage stops here
   before: string; // ISO date — coverage resumes here
+  /** Closing balance of the statement ending on `after`, when printed (paise). */
+  closingBefore: number | null;
+  /** Opening balance of the statement starting on `before`, when printed (paise). */
+  openingAfter: number | null;
+}
+
+/** A gap the user confirmed had no transactions (counts as covered). */
+export interface ConfirmedGap {
+  id: number;
+  after: string;
+  before: string;
+  comment: string;
+  confirmedAt: string;
 }
 
 export interface PushAccountStatus {
@@ -955,6 +968,8 @@ export interface PushAccountStatus {
   statementFrom: string | null;
   statementTo: string | null;
   coverageGaps: DateGap[];
+  /** Gaps confirmed to have had no transactions (can be undone). */
+  confirmedGaps: ConfirmedGap[];
   coveredToCutoff: boolean;
   /** Closing per imported statements as of the cutoff (paise, statement sign). */
   computedClosing: number | null;
