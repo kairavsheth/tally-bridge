@@ -13,6 +13,7 @@ pub mod intercompany;
 pub mod ipo;
 pub mod offmarket;
 pub mod passbook;
+pub mod splitwise;
 pub mod mobile;
 pub mod stock_items;
 pub mod tally;

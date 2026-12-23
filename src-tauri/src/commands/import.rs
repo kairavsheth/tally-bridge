@@ -152,6 +152,11 @@ pub async fn import_statement(
 pub(crate) enum PreviewSource {
     File,
     Passbook,
+    /// Your shares from a Splitwise export (`ingest::splitwise`), against the
+    /// Splitwise ledger: no balances to reconcile (the ledger also carries
+    /// your bank entries) and no transfer detection (nothing here is a bank
+    /// movement).
+    Splitwise,
 }
 
 /// The reconciled preview of parsed (or typed) statement rows — shared by
@@ -194,7 +199,11 @@ pub(crate) async fn preview_parsed(
             .map(|(t, &skip)| (t.txn_date, t.amount, skip)),
     );
     // Live, before taking the DB lock (never held across the network).
-    let anchor = opening_anchor(state, &company, &bank_ledger_guid, point.from_date).await;
+    let anchor = if source == PreviewSource::Splitwise {
+        OpeningAnchor { book: None, before: None, warning: None }
+    } else {
+        opening_anchor(state, &company, &bank_ledger_guid, point.from_date).await
+    };
     if let Some(w) = &anchor.warning {
         parsed.warnings.push(w.clone());
     }
@@ -244,6 +253,12 @@ pub(crate) async fn preview_parsed(
             status: "matched".into(),
             message: "Entered by hand from this account's passbook".into(),
         },
+        PreviewSource::Splitwise => EntityMatch {
+            extracted: None,
+            ledger_account: None,
+            status: "matched".into(),
+            message: "Your shares from a Splitwise export".into(),
+        },
     };
 
     let existing = db::store::active_dedupe_keys(conn, &bank_ledger_guid)?;
@@ -276,8 +291,14 @@ pub(crate) async fn preview_parsed(
 
         // Detection: contra (same-company account named) takes precedence over a
         // cross-company fund transfer. At most one candidate per row.
-        let contra_hits = contra::referenced_accounts(&t.particulars, &known);
-        let transfer = if let Some(counterpart_guid) = contra_hits.first().cloned() {
+        let contra_hits = if source == PreviewSource::Splitwise {
+            Vec::new()
+        } else {
+            contra::referenced_accounts(&t.particulars, &known)
+        };
+        let transfer = if source == PreviewSource::Splitwise {
+            None
+        } else if let Some(counterpart_guid) = contra_hits.first().cloned() {
             let counterpart_ledger = db::cache::ledger_by_guid(conn, &counterpart_guid)?
                 .map(|l| l.name)
                 .unwrap_or_default();
@@ -570,9 +591,17 @@ pub async fn confirm_import(
     let result = db::store::save_import(conn, &args, &flagged)?;
     // The learner must never fail an import that is already saved. A typed
     // passbook says nothing about which account a *file* belongs to.
-    let typed = args.file_hash.starts_with(crate::ingest::passbook::HASH_PREFIX);
+    let splitwise = args.file_hash.starts_with(crate::ingest::splitwise::HASH_PREFIX);
+    let typed = splitwise || args.file_hash.starts_with(crate::ingest::passbook::HASH_PREFIX);
     if let Err(e) = if typed { Ok(()) } else { learn_account(conn, &args) } {
         eprintln!("statement-account learning failed: {e}");
+    }
+    // A Splitwise row's category is the entry's expense category — the
+    // classifier's strongest input for the expense head (never fails the save).
+    if splitwise {
+        if let Err(e) = db::splitwise::enrich_statement(conn, result.statement_id, &args.file_hash, &args.file_name) {
+            eprintln!("splitwise enrichment failed: {e}");
+        }
     }
     // Phone transactions waiting for this statement (never fails the import).
     db::mobile_match::after_statement_import(conn, result.statement_id);

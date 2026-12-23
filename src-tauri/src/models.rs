@@ -443,6 +443,80 @@ pub struct PassbookOpening {
     pub warning: Option<String>,
 }
 
+// --- Splitwise import ------------------------------------------------------
+
+/// A Splitwise "Export as spreadsheet" CSV, read (`read_splitwise`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitwiseFileInfo {
+    pub file_name: String,
+    /// The member columns after Date · Description · Category · Cost · Currency.
+    pub members: Vec<String>,
+    pub row_count: usize,
+    pub date_from: Option<NaiveDate>,
+    pub date_to: Option<NaiveDate>,
+    pub currencies: Vec<String>,
+}
+
+/// The share the user typed for one row, overriding the inferred one (paise;
+/// 0 = leave the row out).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitwiseShareOverride {
+    pub line: usize,
+    pub share: i64,
+}
+
+/// One Splitwise row as seen from the chosen member ("you").
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitwiseRowView {
+    /// 1-based row in the file, header = 1 (the key for typed shares).
+    pub line: usize,
+    pub date: NaiveDate,
+    pub description: String,
+    pub category: String,
+    /// The whole bill (paise).
+    pub cost: i64,
+    pub currency: String,
+    /// Your net on the row as Splitwise prints it: paid − share.
+    pub net: i64,
+    /// What you paid, when it can be told from the nets.
+    pub paid: Option<i64>,
+    /// Your share (inferred or typed); `None` = it can't be told.
+    pub share: Option<i64>,
+    /// expense · settlement · notInvolved · needsShare · otherCurrency · beforeStart
+    pub kind: String,
+    /// Booked by this import (an expense share ≠ 0, in the file's currency).
+    pub included: bool,
+    /// The share was typed by the user.
+    pub overridden: bool,
+    /// How the share was worked out / why the row is left out.
+    pub note: String,
+}
+
+/// Every row of the file from one member's side plus the totals that explain
+/// the booking (`analyse_splitwise`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitwiseAnalysis {
+    pub member: String,
+    pub currency: String,
+    pub rows: Vec<SplitwiseRowView>,
+    /// Shares booked by this import (Σ included shares).
+    pub shares_total: i64,
+    /// What you paid on the expenses (where known) — the bank side.
+    pub paid_total: i64,
+    /// Net of the settle-up rows from the start date on (they come from the bank).
+    pub settlements_net: i64,
+    /// Your Splitwise balance before the start date (Σ nets) — the Splitwise
+    /// ledger's opening for this file.
+    pub opening_before_start: i64,
+    /// Your balance as the file's "Total balance" row prints it, else Σ nets.
+    pub total_balance: i64,
+    pub needs_share: usize,
+}
+
 // --- Import preview (enriched) ---------------------------------------------
 
 /// Outcome of confirming the statement's account against the chosen ledger.

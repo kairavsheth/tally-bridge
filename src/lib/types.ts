@@ -219,6 +219,60 @@ export interface PassbookOpening {
   warning: string | null;
 }
 
+// --- Splitwise import (Bank › Splitwise import) ---------------------------
+
+export interface SplitwiseFileInfo {
+  fileName: string;
+  members: string[];
+  rowCount: number;
+  dateFrom: string | null;
+  dateTo: string | null;
+  currencies: string[];
+}
+
+/** A share typed for one row (paise; 0 = leave the row out). */
+export interface SplitwiseShareOverride {
+  line: number;
+  share: number;
+}
+
+export type SplitwiseRowKind =
+  | "expense"
+  | "settlement"
+  | "notInvolved"
+  | "needsShare"
+  | "otherCurrency"
+  | "beforeStart";
+
+export interface SplitwiseRowView {
+  line: number;
+  date: string;
+  description: string;
+  category: string;
+  cost: number;
+  currency: string;
+  /** Your net as Splitwise prints it: paid − share. */
+  net: number;
+  paid: number | null;
+  share: number | null;
+  kind: SplitwiseRowKind;
+  included: boolean;
+  overridden: boolean;
+  note: string;
+}
+
+export interface SplitwiseAnalysis {
+  member: string;
+  currency: string;
+  rows: SplitwiseRowView[];
+  sharesTotal: number;
+  paidTotal: number;
+  settlementsNet: number;
+  openingBeforeStart: number;
+  totalBalance: number;
+  needsShare: number;
+}
+
 export interface ImportPreview {
   fileName: string;
   fileHash: string;

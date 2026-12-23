@@ -174,7 +174,7 @@ export function ImportView({
     ? `${preview.openingAnchor.fromDate}|${preview.openingAnchor.leadingDuplicateNet}`
     : "";
   useEffect(() => {
-    if (!preview || anchorKey === evaluatedKey) return;
+    if (!preview || anchorKey === evaluatedKey || preview.delimiter === "splitwise") return;
     const t = setTimeout(() => void reevaluate(false), 400);
     return () => clearTimeout(t);
   }, [anchorKey, evaluatedKey]);
@@ -1131,6 +1131,11 @@ function BalanceBand({
       {b.creditCount !== null && <span class="bal-chip muted">Cr × {b.creditCount}</span>}
       {recon.hasSkips && <span class="bal-chip muted">skipped rows excluded</span>}
       {recon.messages.length > 0 && <span class="bal-msg">{recon.messages.join("; ")}</span>}
+      {preview.delimiter === "splitwise" ? (
+        <span class="bal-chip muted" title="The Splitwise ledger also carries your bank entries, so there is no running balance to chain">
+          Balances: checked against your Splitwise balance on the previous screen
+        </span>
+      ) : (
       <button
         class="ghost bal-reeval"
         disabled={reevaluating}
@@ -1139,6 +1144,7 @@ function BalanceBand({
       >
         {reevaluating ? "Re-evaluating…" : "↻ Re-evaluate from Tally"}
       </button>
+      )}
       {note && <span class="bal-msg bal-reeval-note">{note}</span>}
     </div>
   );
