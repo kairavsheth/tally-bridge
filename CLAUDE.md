@@ -2102,6 +2102,22 @@ clears it.
   Push renders one voucher (`vouchers::render_split_message`): the bank line
   for the full amount + a line per split line; type from the bank side alone
   (Receipt / Payment, Journal for OD). Mirrors push as ordinary Journals.
+- **Undo (Ctrl+Z)** (`db::undo`, commands `undo_bank_action` /
+  `bank_undo_label`): every Daybook action — a decision / accept, a type
+  change, a split, un-review, Re-classify, delete / restore, and a **whole bulk
+  action as one step** — runs under `db::undo::record`, a row-level journal of
+  inverse SQL written by TEMP triggers on every table (installed on each open,
+  after migrations; no migration — the journal is TEMP, per connection, so
+  locking or restarting starts an empty history; last 50 actions). Ctrl+Z (not
+  while typing in a field, where it stays the field's text undo) replays the
+  latest group backwards in one transaction, so entries, mirrors, links,
+  splits and what the learner was taught are exactly as before. A row changed
+  since by something not undoable (push, phone sync, import) blocks that undo
+  with a message rather than overwriting it. The grid toast carries
+  **↶ Undo**. Nothing here writes to Tally, so undo is purely local.
+- **Resizable grid columns**: drag a header's right edge (double-click
+  resets it); widths in browser storage `classifyBank.columns`; the
+  narration column takes the rest (the grid scrolls sideways if needed).
 - **Similar past decisions** (`bank_similar_decisions(entry)` →
   `SlotNeighbours[]`, source column): per row, the kNN neighbours
   (`learn::nearest`, shared with the vote; `db::learn::stored_examples` adds

@@ -57,6 +57,8 @@ import {
   recordBankDecisions,
   restoreEntry,
   setBankEntrySplit,
+  undoBankAction,
+  bankUndoLabel,
   unreviewBankSlots,
 } from "../../lib/ipc";
 import type {
@@ -96,6 +98,81 @@ import { SplitEditor } from "./SplitEditor";
 import { companyHue, typeRowClass } from "./transactionType";
 
 type Mode = "view" | "edit";
+
+/** The grid's resizable columns (the narration takes what is left). */
+const RESIZABLE = ["date", "acct", "payee", "co", "amt", "ledger", "status"] as const;
+type ColKey = (typeof RESIZABLE)[number];
+const COL_MIN = 48;
+const NARR_MIN = 160;
+const COL_PREF = "classifyBank.columns";
+/** Rough default widths (px) of the columns not resized, for the minimum. */
+const COL_GUESS: Record<ColKey, number> = { date: 94, acct: 150, payee: 160, co: 96, amt: 112, ledger: 180, status: 100 };
+
+/** The Daybook grid's column widths, dragged by the user and remembered (a
+ *  double-click on a column's edge puts it back to its default). */
+function useColumnWidths() {
+  const [widths, setWidths] = useState<Partial<Record<ColKey, number>>>(() => {
+    try {
+      const w = JSON.parse(readPref(COL_PREF, "{}"));
+      return w && typeof w === "object" ? w : {};
+    } catch {
+      return {};
+    }
+  });
+  const save = (w: Partial<Record<ColKey, number>>) => {
+    setWidths(w);
+    writePref(COL_PREF, JSON.stringify(w));
+  };
+  const startResize = (key: ColKey) => (ev: PointerEvent) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const handle = ev.currentTarget as HTMLElement;
+    const th = handle.closest("th");
+    if (!th) return;
+    const startX = ev.clientX;
+    const startW = th.getBoundingClientRect().width;
+    let latest = widths;
+    handle.setPointerCapture(ev.pointerId);
+    document.body.classList.add("col-resizing");
+    const onMove = (m: PointerEvent) => {
+      latest = { ...latest, [key]: Math.max(COL_MIN, Math.round(startW + m.clientX - startX)) };
+      setWidths(latest);
+    };
+    const onUp = () => {
+      handle.removeEventListener("pointermove", onMove);
+      handle.removeEventListener("pointerup", onUp);
+      handle.removeEventListener("pointercancel", onUp);
+      document.body.classList.remove("col-resizing");
+      save(latest);
+    };
+    handle.addEventListener("pointermove", onMove);
+    handle.addEventListener("pointerup", onUp);
+    handle.addEventListener("pointercancel", onUp);
+  };
+  const reset = (key: ColKey) => {
+    const { [key]: _gone, ...rest } = widths;
+    save(rest);
+  };
+  /** The <col> style; the table is never narrower than the set columns plus
+   *  room for the narration (the grid scrolls sideways instead). */
+  const colStyle = (key: ColKey) => (widths[key] ? { width: `${widths[key]}px` } : undefined);
+  const custom = Object.keys(widths).length > 0;
+  const total = RESIZABLE.reduce((a, k) => a + (widths[k] ?? COL_GUESS[k]), 0) + NARR_MIN + 100; // + check + actions
+  const tableStyle = custom ? { minWidth: `${total}px` } : undefined;
+  const handle = (key: ColKey) => (
+    <span
+      class="dg-col-resize"
+      role="separator"
+      aria-orientation="vertical"
+      title="Drag to resize · double-click to reset"
+      onPointerDown={startResize(key)}
+      onDblClick={() => reset(key)}
+      onClick={(e) => e.stopPropagation()}
+    />
+  );
+  return { colStyle, tableStyle, handle };
+}
 type View = "grid" | "detail";
 
 /** Per-viewer conveniences (browser storage; may be unavailable). */
@@ -368,6 +445,11 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  /** What Ctrl+Z would undo now (re-read after every action's notice). */
+  const [undoLabel, setUndoLabel] = useState<string | null>(null);
+  useEffect(() => {
+    bankUndoLabel().then(setUndoLabel).catch(() => setUndoLabel(null));
+  }, [notice, error]);
   // A notice (not an error) clears itself, so the grid's toast never lingers.
   useEffect(() => {
     if (!notice) return;
@@ -403,6 +485,7 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
     writePref("classifyBank.drawerPinned", p ? "1" : "0");
   };
   const [sourceOpen, setSourceOpen] = useState(false);
+  const cols = useColumnWidths();
   const scrollRef = useRef<HTMLDivElement>(null);
   /** Ledger options per company for the grid's inline pickers. */
   const [ledgerOpts, setLedgerOpts] = useState<Record<string, { ext: ComboOption[]; cash: ComboOption[] }>>({});
@@ -866,7 +949,7 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
       await deleteEntry(e.id, reason);
       await load(0);
       if (next != null) setSelected(next);
-      setNotice("Entry deleted (filter review:deleted to restore it).");
+      setNotice("Entry deleted (Ctrl+Z to undo).");
     } catch (err) {
       setError(String(err));
     } finally {
@@ -880,6 +963,41 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
       await classifyBankEntries([e!.id], false);
       return bankEntryReview(e!.id);
     }, "Entry restored.");
+
+  // --- Undo (Ctrl+Z) ----------------------------------------------------
+
+  /** Revert the latest Daybook action (a decision, a type change, a delete,
+   *  a whole bulk action …) — the backend replays it backwards, what it
+   *  taught the classifier included. */
+  const undo = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await undoBankAction();
+      if (!r) {
+        setNotice("Nothing to undo.");
+        return;
+      }
+      const fresh = await load(0);
+      const back = r.entryIds.find((id) => fresh?.some((x) => x.id === id));
+      const open = back ?? selected;
+      if (back != null && back !== selected) setSelected(back);
+      else if (open != null && fresh?.some((x) => x.id === open)) {
+        const d = await bankEntryReview(open).catch(() => null);
+        if (d) setDetail(d);
+      }
+      setChange(null);
+      setMode("view");
+      setLearnVersion((v) => v + 1);
+      setNotice(`Undone: ${r.label}.${r.remaining ? " Ctrl+Z again to undo the one before." : ""}`);
+      if (back != null) domFocusEntry(back);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   // --- Bulk ---------------------------------------------------------------
 
@@ -924,7 +1042,7 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
     if (!ids.length) return false;
     const ok = await dialogs.confirm({
       title: what,
-      message: `${what} on ${ids.length} entr${ids.length === 1 ? "y" : "ies"}? Each value applied is a decision the classifier learns from (undo per entry with Un-review). Entries it doesn't fit are skipped.`,
+      message: `${what} on ${ids.length} entr${ids.length === 1 ? "y" : "ies"}? Each value applied is a decision the classifier learns from (Ctrl+Z undoes the whole action). Entries it doesn't fit are skipped.`,
       confirmLabel: "Apply",
       danger,
     });
@@ -1163,6 +1281,22 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
     if (ev.key === "Escape" && view === "grid" && drawer && !typing) {
       ev.preventDefault();
       closeDrawer();
+      return;
+    }
+    // Ctrl+Z: undo the latest Daybook action — except while typing, where it
+    // stays the field's own text undo.
+    if (
+      (ev.ctrlKey || ev.metaKey) &&
+      !ev.altKey &&
+      !ev.shiftKey &&
+      (ev.key === "z" || ev.key === "Z") &&
+      !typing &&
+      !t.closest(".modal-overlay") &&
+      mode === "view" &&
+      !change
+    ) {
+      ev.preventDefault();
+      undo();
       return;
     }
     // Ctrl+A in the grid: save and accept the active row, even from its ledger picker.
@@ -1756,30 +1890,30 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
     <div class="dg-grid">
       {bulkBar}
       <div class="dg-scroll" ref={scrollRef}>
-      <table class="dg-table">
+      <table class="dg-table" style={cols.tableStyle}>
         <colgroup>
           <col class="c-check" />
-          <col class="c-date" />
-          <col class="c-acct" />
-          <col class="c-payee" />
-          <col class="c-co" />
-          <col class="c-amt" />
-          <col class="c-ledger" />
+          <col class="c-date" style={cols.colStyle("date")} />
+          <col class="c-acct" style={cols.colStyle("acct")} />
+          <col class="c-payee" style={cols.colStyle("payee")} />
+          <col class="c-co" style={cols.colStyle("co")} />
+          <col class="c-amt" style={cols.colStyle("amt")} />
+          <col class="c-ledger" style={cols.colStyle("ledger")} />
           <col class="c-narr" />
-          <col class="c-status" />
+          <col class="c-status" style={cols.colStyle("status")} />
           <col class="c-act" />
         </colgroup>
         <thead>
           <tr>
             <th />
-            <th>Date</th>
-            <th>Account</th>
-            <th>Payee</th>
-            <th>Co.</th>
-            <th class="num">Amount</th>
-            <th>Ledger</th>
+            <th>Date{cols.handle("date")}</th>
+            <th>Account{cols.handle("acct")}</th>
+            <th>Payee{cols.handle("payee")}</th>
+            <th>Co.{cols.handle("co")}</th>
+            <th class="num">Amount{cols.handle("amt")}</th>
+            <th>Ledger{cols.handle("ledger")}</th>
             <th>Narration</th>
-            <th>Status</th>
+            <th>Status{cols.handle("status")}</th>
             <th />
           </tr>
         </thead>
@@ -1996,6 +2130,11 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
             // Floats over the grid (never pushes the table down); a notice fades on its own.
             <div class={`dg-toast${error ? " err" : ""}`} role={error ? "alert" : "status"}>
               <span>{error ?? notice}</span>
+              {!error && undoLabel && (
+                <button class="dg-undo" title={`Undo: ${undoLabel} (Ctrl+Z)`} onClick={undo} disabled={busy}>
+                  ↶ Undo
+                </button>
+              )}
               <button
                 class="icon-btn"
                 title="Dismiss"

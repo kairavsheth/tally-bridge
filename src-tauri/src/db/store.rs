@@ -4807,6 +4807,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn daybook_undo_reverts_an_import_and_a_delete() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        let count = |c: &Connection, sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+        crate::db::undo::record(&mut conn, "Import", |c| {
+            save_import(c, &args(vec![row(50_000, "SALARY", "k1"), row(-2_000, "TEA", "k2")]), &[])
+        })
+        .unwrap();
+        let id = first_id(&conn);
+        crate::db::undo::record(&mut conn, "Delete entry", |c| soft_delete(c, id, "oops")).unwrap();
+        assert!(get_entry(&conn, id).unwrap().unwrap().deleted);
+
+        let r = crate::db::undo::undo_last(&mut conn).unwrap().unwrap();
+        assert_eq!(r.label, "Delete entry");
+        assert_eq!(r.entry_ids, vec![id]);
+        let e = get_entry(&conn, id).unwrap().unwrap();
+        assert!(!e.deleted);
+        assert_eq!(e.deleted_comment, None);
+
+        assert_eq!(crate::db::undo::undo_last(&mut conn).unwrap().unwrap().label, "Import");
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM ledger_entries"), 0);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM statements"), 0);
+    }
+
+    #[test]
     fn restore_entry_round_trips_and_guards() {
         let mut conn = crate::db::open_in_memory().unwrap();
         save_import(&mut conn, &args(vec![row(50_000, "SALARY", "k1")]), &[]).unwrap();
