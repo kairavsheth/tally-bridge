@@ -1,0 +1,38 @@
+# TEST BUILD ONLY — never merge this branch. Builds the Windows installers of
+# this combined test branch and keeps them as a workflow artifact. It creates
+# no tag, no GitHub release and no latest.json, and builds without updater
+# artifacts, so nothing here can be offered by the in-app updater.
+name: Test build (no release)
+
+on:
+  push:
+    branches: [claude/project-thread-peq5ca]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - run: npm ci
+      - name: Build installers (no updater artifacts, nothing published)
+        shell: bash
+        run: npm run tauri build -- --config '{"bundle":{"createUpdaterArtifacts":false}}'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tally-bridge-test-build-windows
+          path: |
+            src-tauri/target/release/bundle/msi/*.msi
+            src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+          retention-days: 14

@@ -29,6 +29,8 @@ env:
 
 jobs:
   windows:
+    # Test branches must never publish a release or feed the in-app updater.
+    if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
