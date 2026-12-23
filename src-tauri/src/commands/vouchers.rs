@@ -62,6 +62,10 @@ struct Pending {
 /// Render an entry with its ledgers' **current** names from the live snapshot
 /// (the stored names are display labels only).
 fn render_live(p: &Pending, live: &LiveMasters) -> Result<vouchers::RenderedVoucher> {
+    // Tally refuses a voucher dated before the company's books begin.
+    if let Some(problem) = live.company.date_problem(p.entry.entry_date) {
+        return Err(Error::InvalidInput(problem));
+    }
     let mut entry = p.entry.clone();
     if !p.splits.is_empty() {
         let (guid, name, money) = if entry.debit_locked {
