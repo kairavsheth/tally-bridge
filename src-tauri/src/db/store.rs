@@ -4411,6 +4411,96 @@ pub(crate) mod tests {
         assert_eq!(query_entries(&conn, &q(vec![fc("type", "eq", "crossPosting")])).unwrap().total, 0);
     }
 
+    /// Pocket money: the parent's company books it as an expense, the
+    /// child's as income. Linking the two heads makes them a pair, exactly
+    /// like a family loan: a fund transfer books through it, a cross-posting
+    /// mirrors through it, and neither head is an external head any more.
+    #[test]
+    fn linked_income_and_expense_heads_book_transfers_and_cross_postings() {
+        use crate::models::LinkGroupKind;
+        let mut conn = crate::db::open_in_memory().unwrap();
+        crate::db::cache::upsert_ledgers(
+            &conn,
+            "Demo Co",
+            &[ledger("bank-guid-1", "A Bank", "Bank Accounts"), ledger("pm-exp", "Pocket Money", "Indirect Expenses")],
+        )
+        .unwrap();
+        crate::db::cache::upsert_ledgers(
+            &conn,
+            "Company B",
+            &[
+                ledger("co-b-bank", "B Bank", "Bank Accounts"),
+                ledger("pm-inc", "Pocket Money Received", "Indirect Incomes"),
+                ledger("phone-b", "Phone", "Indirect Expenses"),
+            ],
+        )
+        .unwrap();
+        assert!(ledger_is_external(&conn, "pm-exp", "Demo Co").unwrap());
+        let link = crate::db::intercompany::insert(
+            &conn,
+            &crate::models::IntercompanyLinkInput {
+                company_a: "Demo Co".into(),
+                ledger_a_guid: "pm-exp".into(),
+                ledger_a_name: "Pocket Money".into(),
+                company_b: "Company B".into(),
+                ledger_b_guid: "pm-inc".into(),
+                ledger_b_name: "Pocket Money Received".into(),
+            },
+            LinkGroupKind::IncomeExpense,
+            LinkGroupKind::IncomeExpense,
+            false,
+        )
+        .unwrap()
+        .id;
+        crate::db::cache::mark_linked_heads(&conn).unwrap();
+        fn lg(conn: &Connection, g: &str) -> Option<crate::models::LinkGroupKind> {
+            crate::db::cache::ledger_by_guid(conn, g).unwrap().unwrap().link_group
+        }
+        assert_eq!(lg(&conn, "pm-exp"), Some(LinkGroupKind::IncomeExpense));
+        assert_eq!(lg(&conn, "pm-inc"), Some(LinkGroupKind::IncomeExpense));
+        assert_eq!(lg(&conn, "phone-b"), None);
+        assert!(!ledger_is_external(&conn, "pm-exp", "Demo Co").unwrap());
+        // A re-fetch of the ledgers from Tally keeps the mark.
+        crate::db::cache::upsert_ledgers(
+            &conn,
+            "Demo Co",
+            &[ledger("bank-guid-1", "A Bank", "Bank Accounts"), ledger("pm-exp", "Pocket Money", "Indirect Expenses")],
+        )
+        .unwrap();
+        assert_eq!(lg(&conn, "pm-exp"), Some(LinkGroupKind::IncomeExpense));
+
+        // The monthly transfer: parent's bank → child's bank.
+        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "ha", vec![row(-500_000, "NEFT TO CHILD", "ka")]), &[]).unwrap();
+        save_import(&mut conn, &co_args("Company B", "co-b-bank", "B Bank", "hb", vec![row(500_000, "NEFT FROM PARENT", "kb")]), &[]).unwrap();
+        let a = id_of(&conn, "NEFT TO CHILD");
+        let b = id_of(&conn, "NEFT FROM PARENT");
+        convert_to_transfer(&mut conn, a, b, link).unwrap();
+        assert_eq!(get_entry(&conn, a).unwrap().unwrap().debit_ledger_guid.as_deref(), Some("pm-exp"));
+        assert_eq!(get_entry(&conn, b).unwrap().unwrap().credit_ledger_guid.as_deref(), Some("pm-inc"));
+        // Unlinking would strand the transfer's pair side.
+        assert_eq!(crate::db::intercompany::unpushed_pair_uses(&conn, &["pm-exp", "pm-inc"]).unwrap(), 2);
+        clear_transfer_tag(&mut conn, a).unwrap();
+
+        // The parent pays the child's phone bill as pocket money.
+        save_import(&mut conn, &bank_args("bank-guid-1", "A Bank", "hc", vec![row(-60_000, "PHONE BILL", "kc")]), &[]).unwrap();
+        let c = id_of(&conn, "PHONE BILL");
+        convert_to_cross_posting(&mut conn, c, link, "phone-b", "Phone").unwrap();
+        assert_eq!(get_entry(&conn, c).unwrap().unwrap().debit_ledger_guid.as_deref(), Some("pm-exp"));
+        let mid = get_entry(&conn, c).unwrap().unwrap().cross_post_partner.unwrap().id;
+        // The mirror's pair half is found by its link mark: editing the head
+        // leaves the income side alone.
+        set_counterpart(&conn, mid, "phone-b", "Phone").unwrap();
+        let m = get_entry(&conn, mid).unwrap().unwrap();
+        assert_eq!((m.debit_ledger_guid.as_deref(), m.credit_ledger_guid.as_deref()), (Some("phone-b"), Some("pm-inc")));
+        clear_transfer_tag(&mut conn, c).unwrap();
+
+        // Unlinked, the heads are ordinary heads again.
+        crate::db::intercompany::delete(&conn, link).unwrap();
+        crate::db::cache::mark_linked_heads(&conn).unwrap();
+        assert_eq!(lg(&conn, "pm-exp"), None);
+        assert!(ledger_is_external(&conn, "pm-exp", "Demo Co").unwrap());
+    }
+
     #[test]
     fn incomplete_cross_posting_mirror_blocks_the_push() {
         let mut conn = crate::db::open_in_memory().unwrap();

@@ -159,6 +159,29 @@ pub fn parent_card_of(conn: &Connection, addon_ledger: &str) -> Result<Option<(S
     Ok(company.map(|c| (guid, c)))
 }
 
+/// How many active, unpushed fund-transfer / cross-posting entries (or
+/// cross-posted split lines) book one of `guids` as their pair ledger.
+pub fn unpushed_pair_uses(conn: &Connection, guids: &[&str]) -> Result<i64> {
+    let mut n = 0;
+    for g in guids {
+        n += conn.query_row(
+            "SELECT COUNT(*) FROM ledger_entries
+             WHERE deleted = 0 AND tally_voucher_id IS NULL
+               AND (fund_transfer_status = 'linked' OR cross_post_status = 'posted')
+               AND (debit_ledger_guid = ?1 OR credit_ledger_guid = ?1)",
+            [g],
+            |r| r.get::<_, i64>(0),
+        )?;
+        n += conn.query_row(
+            "SELECT COUNT(*) FROM entry_splits l JOIN ledger_entries e ON e.id = l.entry_id
+             WHERE l.ledger_guid = ?1 AND l.link_id IS NOT NULL AND e.deleted = 0 AND e.tally_voucher_id IS NULL",
+            [g],
+            |r| r.get::<_, i64>(0),
+        )?;
+    }
+    Ok(n)
+}
+
 /// Net of the app's active, not-yet-pushed entries on `guid`, in Tally's
 /// sign (credits positive, debits negative) — what pushing them would add to
 /// the ledger's Tally balance.

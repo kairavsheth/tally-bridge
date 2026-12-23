@@ -9,6 +9,7 @@ import { UpdatesSection } from "./UpdatesSection";
 import { BackupRecoverSection, DeleteAllDataSection } from "./DataSection";
 import { TradeDefaultsSection } from "../trades/TradeDefaultsSection";
 import { Combobox, type ComboOption } from "../../components/Combobox";
+import { Segmented } from "../../components/Segmented";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   authStatus,
@@ -33,6 +34,7 @@ import type {
   EnrolledKeyInfo,
   IntercompanyBalance,
   IntercompanyLink,
+  LinkGroupKind,
   SeedInfo,
   TallyCompany,
   TallyLedger,
@@ -525,15 +527,28 @@ function TradeAiFixSection() {
   );
 }
 
-function groupLabel(kind: "familyLoan" | "addonCard"): string {
-  return kind === "familyLoan" ? "Family Loan" : "Add-on Card";
+function groupLabel(kind: LinkGroupKind): string {
+  return kind === "familyLoan" ? "Family Loan" : kind === "addonCard" ? "Add-on Card" : "Income / expense";
+}
+
+/** What the Settings form links: a Family Loans / Add-on Cards pair (by
+ *  group), or two ordinary income / expense heads (e.g. pocket money: the
+ *  parent's expense ↔ the child's income). */
+type LinkMode = "loan" | "head";
+
+/** The ledgers a side may offer in a mode: pair-group ledgers, or ordinary
+ *  heads (not bank, not cash, not already a pair ledger). */
+function linkableIn(mode: LinkMode, ledgers: TallyLedger[]): TallyLedger[] {
+  return mode === "loan"
+    ? ledgers.filter((l) => l.linkGroup === "familyLoan" || l.linkGroup === "addonCard")
+    : ledgers.filter((l) => !l.isBank && !l.isCash && l.linkGroup == null);
 }
 
 function ledgerOptions(ledgers: TallyLedger[]): ComboOption[] {
   return ledgers.map((l) => ({
     value: l.guid,
     label: l.name,
-    hint: l.linkGroup ? groupLabel(l.linkGroup) : null,
+    hint: l.linkGroup ? groupLabel(l.linkGroup) : l.parent,
   }));
 }
 
@@ -567,6 +582,7 @@ function IntercompanyLinksSection() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  const [mode, setMode] = useState<LinkMode>("loan");
 
   const [companyA, setCompanyA] = useState("");
   const [ledgersA, setLedgersA] = useState<TallyLedger[]>([]);
@@ -593,7 +609,7 @@ function IntercompanyLinksSection() {
     }
   };
 
-  // All ledgers (not just bank), narrowed client-side to the linkable groups.
+  // All ledgers (not just bank), narrowed client-side to the mode's kind.
   const loadLedgers = async (
     company: string,
     refresh: boolean,
@@ -607,9 +623,8 @@ function IntercompanyLinksSection() {
     }
     try {
       const r = await fetchLedgers(company, false, refresh);
-      const linkable = r.ledgers.filter((l) => l.linkGroup !== null);
-      setLedgers(linkable);
-      setGuid((prev) => (linkable.some((l) => l.guid === prev) ? prev : ""));
+      setLedgers(r.ledgers);
+      setGuid((prev) => (r.ledgers.some((l) => l.guid === prev) ? prev : ""));
     } catch (e) {
       setError(String(e));
     }
@@ -630,19 +645,27 @@ function IntercompanyLinksSection() {
   }, [companyB]);
 
   const companyOptions: ComboOption[] = companies.map((c) => ({ value: c.guid, label: c.name }));
-  const ledgerA = ledgersA.find((l) => l.guid === ledgerAGuid) ?? null;
-  const ledgerB = ledgersB.find((l) => l.guid === ledgerBGuid) ?? null;
+  const choicesA = linkableIn(mode, ledgersA);
+  const choicesB = linkableIn(mode, ledgersB);
+  const ledgerA = choicesA.find((l) => l.guid === ledgerAGuid) ?? null;
+  const ledgerB = choicesB.find((l) => l.guid === ledgerBGuid) ?? null;
 
   // A ledger already on a link can't be picked again; the two sides must be
-  // in the same group (Family Loans <-> Family Loans, Add-on Cards <->
-  // Add-on Cards).
+  // of the same kind (Family Loans <-> Family Loans, Add-on Cards <->
+  // Add-on Cards, a head <-> a head).
   const linkedGuids = new Set(links.flatMap((l) => [l.ledgerAGuid, l.ledgerBGuid]));
-  const availableA = ledgersA.filter(
+  const availableA = choicesA.filter(
     (l) => !linkedGuids.has(l.guid) && (!ledgerB || l.linkGroup === ledgerB.linkGroup)
   );
-  const availableB = ledgersB.filter(
+  const availableB = choicesB.filter(
     (l) => !linkedGuids.has(l.guid) && (!ledgerA || l.linkGroup === ledgerA.linkGroup)
   );
+
+  // Switching between loans and heads drops picks the new mode doesn't offer.
+  useEffect(() => {
+    setLedgerAGuid("");
+    setLedgerBGuid("");
+  }, [mode]);
 
   // Changing side A can strand an already-picked side B in the other group;
   // drop it rather than leave a stale, no-longer-selectable value.
@@ -725,12 +748,26 @@ function IntercompanyLinksSection() {
     <>
       <p class="placeholder small">
         Links a "Family Loans" or "Add-on Cards" ledger in one company to its
-        counterpart in another. Linking writes the LINKEDCOMPANY/LINKEDLEDGER
-        custom fields to both ledgers in Tally. The two ledgers' balances must
-        be equal and opposite; they are checked against Tally every{" "}
-        {CHECK_INTERVAL_MS / 60000} minutes and after each push, and a mismatch
-        raises an alert.
+        counterpart in another — or two income / expense heads, when one
+        company books as an expense what the other books as income (e.g.
+        pocket money: the parent's expense, the child's income). A linked
+        pair is what fund transfers and cross-postings book through, so a
+        linked head is no longer offered as an ordinary ledger. Linking
+        writes the LINKEDCOMPANY/LINKEDLEDGER custom fields to both ledgers
+        in Tally. The two ledgers' balances must be equal and opposite; they
+        are checked against Tally every {CHECK_INTERVAL_MS / 60000} minutes
+        and after each push, and a mismatch raises an alert.
       </p>
+
+      <Segmented
+        label="What to link"
+        value={mode}
+        onChange={setMode}
+        options={[
+          { id: "loan", label: "Family loan / add-on card" },
+          { id: "head", label: "Expense ↔ income" },
+        ]}
+      />
 
       <div class="intercompany-row">
         <Combobox
@@ -747,7 +784,7 @@ function IntercompanyLinksSection() {
           onRefresh={() => loadLedgers(companyA, true, setLedgersA, setLedgerAGuid)}
           placeholder="Ledger A"
           disabled={!companyA}
-          emptyText="No linkable ledgers"
+          emptyText={mode === "loan" ? "No Family Loans / Add-on Cards ledgers" : "No unlinked income / expense ledgers"}
         />
         <span class="intercompany-arrow" aria-hidden="true">↔</span>
         <Combobox
@@ -764,7 +801,7 @@ function IntercompanyLinksSection() {
           onRefresh={() => loadLedgers(companyB, true, setLedgersB, setLedgerBGuid)}
           placeholder="Ledger B"
           disabled={!companyB}
-          emptyText="No linkable ledgers"
+          emptyText={mode === "loan" ? "No Family Loans / Add-on Cards ledgers" : "No unlinked income / expense ledgers"}
         />
       </div>
 
@@ -1057,7 +1094,7 @@ export const SETTINGS_SECTIONS: {
     group: "Tally masters",
     items: [
       { id: "groups", title: "Group roles", desc: "Tell Tally Bridge which Tally groups play which role." },
-      { id: "intercompany", title: "Intercompany accounts", desc: "Link Family Loans and Add-on Cards ledgers across companies." },
+      { id: "intercompany", title: "Intercompany accounts", desc: "Link Family Loans, Add-on Cards and income / expense ledgers across companies." },
     ],
   },
   {

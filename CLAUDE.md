@@ -1338,7 +1338,19 @@ changes, plus a title-bar badge), and an info strip when we started Tally.
 
 A link pairs company A's Family-Loan / Add-on-Card ledger for B with B's ledger
 for A (`intercompany_links`; saving writes the `LINKEDCOMPANY`/`LINKEDLEDGER`
-UDFs to both ledgers). Commands in `commands/intercompany.rs`; the frontend
+UDFs to both ledgers). It can also pair two ordinary **income / expense heads**
+(kind `incomeExpense`, Settings' "Expense ↔ income" switch) — e.g. pocket money,
+booked as an expense by the parent's company and as income by the child's. Such
+a head has no group role; being on a link makes it a pair ledger:
+`db::cache::mark_linked_heads` (run at the end of every `reclassify` and after a
+link is saved / deleted / scanned) sets its `link_group = 'incomeExpense'`, so it
+books fund transfers and cross-postings like a family loan and is no longer an
+external head. The scan pairs UDFs by `intercompany::link_kind` (a group kind,
+else any non-bank, non-cash ledger = income / expense; kinds never mix); an
+income / expense link can't be removed while unpushed transfers book through it
+(`db::intercompany::unpushed_pair_uses`). The TDL shows the link fields on
+Profit & Loss ledgers too (`$IsRevenue:Group:$Parent` — **not yet verified
+against a live Tally**). Commands in `commands/intercompany.rs`; the frontend
 driver is `src/lib/intercompanyMonitor.ts` (started by `App` on unlock).
 
 - **First-run scan** (`scan_intercompany_links`, no arguments): fetches every
@@ -1665,8 +1677,9 @@ label refreshed by `db::cache::refresh_display_names` and never a key.
   direction)`. Removed on match/merge/link/clear/delete.
 - **`intercompany_links`** `(id PK, company_a, ledger_a_guid, ledger_a_name,
   group_kind_a, company_b, ledger_b_guid, ledger_b_name, group_kind_b,
-  synced_to_tally, created_at)` — a Family-Loan / Add-on pair across two
-  companies (each ledger on at most one link).
+  synced_to_tally, created_at)` — a Family-Loan / Add-on / income-expense
+  (`familyLoan | addonCard | incomeExpense`) pair across two companies (each
+  ledger on at most one link).
 - **`expense_imports`** `(id PK, file_name, file_hash UNIQUE, company,
   imported_at, matched_count)` — audit/idempotency guard for applied expense
   reports. The enrichment itself lives on the affected `ledger_entries`;
