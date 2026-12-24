@@ -385,10 +385,12 @@ async fn fetch_masters(
             })
         }
         Err(e) => {
+            // A refusal (Tally answered, but not with a list) reads differently
+            // from Tally not answering at all — and keeps its own wording
+            // instead of a second "Tally rejected the request" prefix.
+            let why = fetch_failure(&e);
             if cache_vec.is_empty() {
-                Err(Error::Tally(format!(
-                    "Tally is unreachable and no cached {label} are available: {e}"
-                )))
+                Err(Error::Tally(format!("couldn't get the {label} from Tally, and none are cached: {why}")))
             } else {
                 Ok(TallyMasterList {
                     items: cache_vec,
@@ -396,10 +398,19 @@ async fn fetch_masters(
                     stale: true,
                     from_cache: true,
                     fetched_at,
-                    warning: Some(format!("Tally unreachable ({e}); showing cached data")),
+                    warning: Some(format!("Couldn't refresh the {label} from Tally ({why}); showing cached data")),
                 })
             }
         }
+    }
+}
+
+/// Why a master fetch failed, in words: Tally's own refusal as it said it,
+/// anything else (no connection, a timeout …) as the error reads.
+fn fetch_failure(e: &Error) -> String {
+    match e {
+        Error::Tally(why) => why.clone(),
+        other => other.to_string(),
     }
 }
 
@@ -524,6 +535,16 @@ fn now() -> NaiveDateTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_list_is_not_called_unreachable() {
+        let refused = Error::Tally("Tally sent back no godown list for C: Tally replied: Unknown Request".into());
+        let why = fetch_failure(&refused);
+        assert!(!why.contains("rejected the request") && why.contains("Unknown Request"), "{why}");
+        let msg = Error::Tally(format!("couldn't get the godowns from Tally, and none are cached: {why}")).to_string();
+        assert_eq!(msg.matches("Tally rejected the request").count(), 1, "{msg}");
+        assert!(!msg.contains("unreachable"), "{msg}");
+    }
 
     #[test]
     fn empty_list_warning_never_claims_a_certain_failure() {
