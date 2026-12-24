@@ -45,6 +45,7 @@ pub mod pdf_text;
 pub mod reconcile;
 pub mod ai_fix;
 pub mod sheet;
+pub mod tool_check;
 mod value;
 mod zerodha_xml;
 

@@ -98,7 +98,7 @@ const SECTIONS: Section[] = [
     ctrl: "1",
     icon: "B",
     items: [
-      { id: "import", label: "Import statement", access: "s" },
+      { id: "import", label: "Import statement", access: "s", hint: "Preview: ↑/↓ row · Space skip · Enter reason · Ctrl+Enter save a clean import" },
       { id: "statements", label: "Statements", access: "e", hint: "↑/↓ statement · Enter opens its entries in the Daybook" },
       { id: "passbook", label: "Passbook entry", access: "k" },
       { id: "bankClassify", label: "Daybook", access: "d", aliases: ["b"], hint: "↑/↓ row · Enter open · A accept · L ledger · N narration · Space select · Ctrl+Z undo · Esc close — in the entry: Enter ✓ row · Shift+Enter all · 1–9 chip · E edit" },

@@ -1732,6 +1732,9 @@ pub enum BankBulkAction {
     Delete { reason: String },
     /// Restore soft-deleted entries.
     Restore,
+    /// Take back every reviewed row of each entry (rewards reversed exactly,
+    /// like the per-row ↺), then re-classify it.
+    Unreview,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
