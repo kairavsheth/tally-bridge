@@ -738,8 +738,10 @@ tabs** and a **per-company confirm**. Rebuilt 2026-10-17 around these rules:
   **Maintain in batches** (`ISBATCHWISEON`) or **Track date of manufacturing**
   (`HASMFGDATE`) off — Tally would silently drop the batch allocations
   (`tally::xml::stock_batch_settings_request`, fetched live each load). A
-  setting Tally doesn't send blocks nothing; if the request fails the screen
-  warns that it wasn't checked. Both fields and `BOOKSFROM` are **not yet
+  setting Tally doesn't send blocks nothing but is named in a warning
+  (`unreported_batch_settings`); if the request fails — including a refusal,
+  which `masters_reply_error` tells from an empty list — the screen warns that
+  it wasn't checked. Both fields and `BOOKSFROM` are **not yet
   verified against a live Tally**. Trade and corporate-action / IPO / off-market
   groups all push through this one path, so they all resolve names via
   `live_masters(ALL)` + `resolve_group` (audit T-20, confirmed 2026-12-23).

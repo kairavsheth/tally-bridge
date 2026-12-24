@@ -477,7 +477,14 @@ impl TallyClient {
     /// (`ISBATCHWISEON` / `HASMFGDATE`) — the trade push's pre-flight.
     pub async fn fetch_stock_batch_settings(&self, company: &LiveCompany) -> Result<Vec<super::xml::StockBatchSettings>> {
         let response = self.post_xml(super::xml::stock_batch_settings_request(&company.name)).await?;
-        super::xml::parse_stock_batch_settings(&response)
+        let settings = super::xml::parse_stock_batch_settings(&response)?;
+        if settings.is_empty() {
+            // A refusal read as "no stock items" would silently skip the check.
+            if let Some(why) = super::xml::masters_reply_error(&response) {
+                return Err(Error::Tally(format!("Tally sent back no stock item batch settings for {}: {why}", company.name)));
+            }
+        }
+        Ok(settings)
     }
 
     /// Godowns of a company — they represent the brokers/demat accounts the
@@ -775,6 +782,18 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    /// A refused batch-settings request is an error (the push then warns),
+    /// never an empty list that would silently skip the check.
+    #[tokio::test]
+    async fn a_refused_batch_settings_request_is_an_error() {
+        let co = LiveCompany { guid: "c1".into(), name: "Demo Rita Desai".into(), ..Default::default() };
+        let refused = TallyClient::new(&serve("<RESPONSE>Unknown Request, cannot be processed</RESPONSE>").await);
+        let e = refused.fetch_stock_batch_settings(&co).await.unwrap_err().to_string();
+        assert!(e.contains("Unknown Request"), "{e}");
+        let empty = TallyClient::new(&serve("<ENVELOPE><BODY><DATA><COLLECTION></COLLECTION></DATA></BODY></ENVELOPE>").await);
+        assert!(empty.fetch_stock_batch_settings(&co).await.unwrap().is_empty());
     }
 
     /// A probe tells Tally from another program on the port and from nothing.
