@@ -1720,8 +1720,15 @@ pub enum BankBulkAction {
     /// The counterpart of normal entries / the cash ledger of cash contras.
     #[serde(rename_all = "camelCase")]
     SetLedger { ledger_id: String },
-    /// An @mention narration template, rendered per entry.
-    SetNarration { segments: Vec<NarrationSegment> },
+    /// An @mention narration template, rendered per entry. An entry where a
+    /// merged field is empty is skipped (naming the field), unless
+    /// `blank_missing` renders the empty field as nothing.
+    #[serde(rename_all = "camelCase")]
+    SetNarration {
+        segments: Vec<NarrationSegment>,
+        #[serde(default)]
+        blank_missing: bool,
+    },
     /// Back to a normal entry (unmerge / unlink / drop the mirror).
     ConvertRegular,
     /// Cross-post to `company`: our half of the link (`pair`, our ledger
@@ -1752,6 +1759,43 @@ pub struct BankBulkResult {
 pub struct BankBulkSkip {
     pub entry_id: i64,
     pub reason: String,
+}
+
+/// What a bulk *Set narration* would do, before it is applied
+/// (`bank_narration_preview`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BankNarrationPreview {
+    /// Entries looked at.
+    pub total: usize,
+    /// Entries that would get a narration.
+    pub ready: usize,
+    /// Entries skipped because they are pushed or deleted.
+    pub read_only: usize,
+    /// Per empty field: how many entries lack it (as the template spells
+    /// it). With `blankMissing` these entries are still counted as ready.
+    pub missing: Vec<NarrationFieldGap>,
+    /// The first few rendered narrations.
+    pub samples: Vec<NarrationSample>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NarrationFieldGap {
+    pub field: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NarrationSample {
+    pub entry_id: i64,
+    /// The statement narration the entry came with.
+    pub particulars: String,
+    /// The narration it would get; `None` when it would be skipped.
+    pub text: Option<String>,
+    /// The fields empty for this entry.
+    pub missing: Vec<String>,
 }
 
 /// A stored seed (Settings → Bank classifier).

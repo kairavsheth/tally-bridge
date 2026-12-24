@@ -267,18 +267,35 @@ pub fn template_text(t: &[NarrationSegment]) -> String {
 /// Render a template for an entry. `None` when a field it needs is missing
 /// (the template doesn't fit this entry).
 pub fn render(t: &[NarrationSegment], fields: &Fields) -> Option<String> {
+    render_checked(t, fields, false).ok()
+}
+
+/// Render a template for an entry, naming the fields that are empty for it
+/// (as the template spells them, without duplicates). With `blank_missing`
+/// an empty field renders as nothing (runs of spaces it leaves collapse)
+/// instead of failing.
+pub fn render_checked(t: &[NarrationSegment], fields: &Fields, blank_missing: bool) -> Result<String, Vec<String>> {
     let mut out = String::new();
+    let mut missing: Vec<String> = Vec::new();
     for s in t {
         match (&s.text, &s.field) {
             (Some(x), _) => out.push_str(x),
-            (None, Some(f)) => {
-                let v = fields.get(&f.to_lowercase()).map(|v| v.trim()).filter(|v| !v.is_empty())?;
-                out.push_str(v);
-            }
+            (None, Some(f)) => match fields.get(&f.trim().to_lowercase()).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+                Some(v) => out.push_str(v),
+                None => {
+                    if !missing.iter().any(|m| m.eq_ignore_ascii_case(f.trim())) {
+                        missing.push(f.trim().to_string());
+                    }
+                }
+            },
             _ => {}
         }
     }
-    Some(out.trim().to_string())
+    if !missing.is_empty() && !blank_missing {
+        return Err(missing);
+    }
+    let text = if missing.is_empty() { out.trim().to_string() } else { out.split_whitespace().collect::<Vec<_>>().join(" ") };
+    Ok(text)
 }
 
 /// Generalise a narration into a template by replacing the entry's own field

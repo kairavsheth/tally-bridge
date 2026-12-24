@@ -1831,7 +1831,8 @@ export interface SlotNeighbours {
 export type BankBulkAction =
   | { kind: "acceptAll" }
   | { kind: "setLedger"; ledgerId: string }
-  | { kind: "setNarration"; segments: NarrationSegment[] }
+  /** An empty merged field skips the entry unless `blankMissing`. */
+  | { kind: "setNarration"; segments: NarrationSegment[]; blankMissing?: boolean }
   | { kind: "convertRegular" }
   | { kind: "crossPost"; company: string; pair: string; head: string }
   | { kind: "delete"; reason: string }
@@ -1850,6 +1851,16 @@ export interface BankBulkResult {
   applied: number;
   decisions: number;
   skipped: { entryId: number; reason: string }[];
+}
+
+/** What a bulk Set narration would do (`bank_narration_preview`). */
+export interface BankNarrationPreview {
+  total: number;
+  ready: number;
+  readOnly: number;
+  /** Per empty field (as the template spells it): how many entries lack it. */
+  missing: { field: string; count: number }[];
+  samples: { entryId: number; particulars: string; text: string | null; missing: string[] }[];
 }
 
 export interface SeedInfo {

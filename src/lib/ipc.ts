@@ -9,6 +9,8 @@ import type {
   StatementAccountGuess,
   BankBulkAction,
   BankBulkResult,
+  BankNarrationPreview,
+  NarrationSegment,
   UndoResult,
   SlotNeighbours,
   AuthStatus,
@@ -831,6 +833,15 @@ export function bankReviewIds(query: EntryQuery, statuses: string[], exclude: st
 }
 
 /** Apply one bulk review action to many entries (unfit ones are skipped). */
+/** What a bulk Set narration with `segments` would write on each entry. */
+export function bankNarrationPreview(
+  entryIds: number[],
+  segments: NarrationSegment[],
+  blankMissing: boolean
+): Promise<BankNarrationPreview> {
+  return invoke("bank_narration_preview", { entryIds, segments, blankMissing });
+}
+
 export function bulkBankReview(entryIds: number[], action: BankBulkAction): Promise<BankBulkResult> {
   return invoke("bulk_bank_review", { entryIds, action });
 }

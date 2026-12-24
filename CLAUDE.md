@@ -2077,7 +2077,13 @@ clears it.
   `bank_review_ids`) → **Accept all** (per entry what Shift+Enter takes),
   **Set ledger…** (counterpart / cash ledger, per company), **Set
   narration…** (`MentionInput` template incl. the derived `@Counterparty` /
-  `@Month` …, rendered per entry), and under **More…**: **Cross-post…**
+  `@Month` …, rendered per entry; the modal previews it live —
+  `bank_narration_preview`: how many entries get one, which merged field is
+  empty on how many, a few rendered samples — and an entry whose merged field
+  is empty is skipped naming it ("@Payee is empty") unless *Leave an empty
+  field blank* is ticked (`blankMissing`); a bulk result that skipped entries
+  stays on screen until dismissed, and one that applied nothing shows as an
+  error), and under **More…**: **Cross-post…**
   (target company, our half of the link, the head there), **Convert to
   regular**, **↺ Un-review** (every reviewed row of each entry back to
   review, its rewards reversed exactly like the per-row ↺ —

@@ -120,6 +120,7 @@ pub fn run() {
             commands::bank_classify::bank_review_list,
             commands::bank_classify::bank_review_ids,
             commands::bank_classify::bulk_bank_review,
+            commands::bank_classify::bank_narration_preview,
             commands::bank_classify::bank_similar_decisions,
             commands::bank_classify::bank_entry_review,
             commands::bank_classify::record_bank_decisions,
