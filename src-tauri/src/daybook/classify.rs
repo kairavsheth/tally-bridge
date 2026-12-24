@@ -876,8 +876,10 @@ pub fn derived_fields(ctx: &Context) -> Vec<(&'static str, String)> {
     if let Some(cp) = &ctx.parsed.counterparty {
         out.push(("counterparty", cp.clone()));
     }
-    if let Some(g) = ctx.given_name() {
-        out.push(("payee", g.to_string()));
+    // The payee: the name given on the phone, else the one read from the
+    // bank narration (what the Daybook's Payee column shows).
+    if let Some(p) = ctx.given_name().map(str::to_string).or_else(|| ctx.parsed.counterparty.clone()) {
+        out.push(("payee", p));
     }
     if let Some(m) = &ctx.mobile {
         if let Some(c) = m.counterparty() {
@@ -1114,9 +1116,14 @@ mod tests {
         assert!(query("counterLedger", &named, &u).keywords.iter().any(|k| k == "swiggy"));
         // Not a feature of the type row.
         assert_eq!(weight_of(&query("type", &named, &Under::default()), "given"), 0.0);
-        // @Payee is a template field.
+        // @Payee is a template field: the phone's name first, else the
+        // payee read from the bank narration, else absent.
         assert!(derived_fields(&named).contains(&("payee", "Swiggy".into())));
-        assert!(!derived_fields(&plain).iter().any(|(k, _)| *k == "payee"));
+        let cp = plain.parsed.counterparty.clone().expect("the narration names a payee");
+        assert!(derived_fields(&plain).contains(&("payee", cp)));
+        let mut none = plain.clone();
+        none.parsed.counterparty = None;
+        assert!(!derived_fields(&none).iter().any(|(k, _)| *k == "payee"));
     }
 
     #[test]

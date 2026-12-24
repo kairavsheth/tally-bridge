@@ -1646,8 +1646,15 @@ mod tests {
         assert_eq!(r.applied, 2, "{:?}", r.skipped);
         assert_eq!(review(&conn, ids[1]).entry.narration, "Food May 2026");
 
+        // @Payee without phone data is the payee read from the narration.
+        let payee = vec![NarrationSegment { text: Some("To ".into()), field: None }, NarrationSegment { text: None, field: Some("Payee".into()) }];
+        let r = bulk_review(&mut conn, &ids, &BankBulkAction::SetNarration { segments: payee, blank_missing: false }).unwrap();
+        assert_eq!(r.applied, 2, "{:?}", r.skipped);
+        assert_eq!(review(&conn, ids[0]).entry.narration, "To Swiggy");
+        assert_eq!(review(&conn, ids[1]).entry.narration, "To Demo Traders");
+
         // A template made only of empty fields never writes a blank narration.
-        let only = vec![NarrationSegment { text: None, field: Some("Payee".into()) }];
+        let only = vec![NarrationSegment { text: None, field: Some("Comment".into()) }];
         let r = bulk_review(&mut conn, &ids, &BankBulkAction::SetNarration { segments: only, blank_missing: true }).unwrap();
         assert_eq!((r.applied, r.skipped.len()), (0, 2));
         assert!(r.skipped[0].reason.contains("empty"), "{:?}", r.skipped);

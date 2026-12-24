@@ -2138,7 +2138,8 @@ clears it.
   contra** directly (`classify::direct_cash_contra`). Proposals are never
   applied except through `convert_bank_entry` on accept. The given name is
   also a name keyword (as are the merchant key and SMS counterparty) and the
-  **`@Payee`** template field; `@Merchant` (SMS counterparty) and
+  **`@Payee`** template field (without one, `@Payee` is the payee read from
+  the bank narration — the grid's Payee column); `@Merchant` (SMS counterparty) and
   `@Received` ("Settlement (refund)") are template fields too. After every
   enrichment write or removal `db::mobile_match::reclassify_after_enrichment`
   runs `db::bank_classify::classify_entries(conn, ids, rerun = true)` (the
