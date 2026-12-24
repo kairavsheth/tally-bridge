@@ -62,6 +62,7 @@ pub fn companies_request() -> String {
             <TYPE>Company</TYPE>
             <NATIVEMETHOD>NAME</NATIVEMETHOD>
             <NATIVEMETHOD>GUID</NATIVEMETHOD>
+            <NATIVEMETHOD>BOOKSFROM</NATIVEMETHOD>
           </COLLECTION>
         </TDLMESSAGE>
       </TDL>
@@ -357,6 +358,119 @@ pub fn parse_stock_tickers(xml: &str) -> Result<Vec<StockTickers>> {
                         out.push(std::mem::replace(&mut cur, StockTickers { name: String::new(), nse: None, bse: None }));
                     }
                     in_item = false;
+                }
+                field = None;
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(out)
+}
+
+/// A stock item's batch settings, as Tally holds them (`None` = Tally didn't
+/// send the field). The trade push writes every inventory line with a
+/// `BATCHALLOCATIONS.LIST` (batch name + manufacturing date): an item that
+/// isn't batch-wise drops them, so the FIFO lots never land in Tally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StockBatchSettings {
+    pub guid: String,
+    pub name: String,
+    /// "Maintain in batches" (`ISBATCHWISEON`).
+    pub batch_wise: Option<bool>,
+    /// "Track date of manufacturing" (`HASMFGDATE`).
+    pub mfg_date: Option<bool>,
+}
+
+/// Envelope requesting every stock item of a company with its batch settings.
+/// **Not yet verified against a live Tally** — same collection shape as the
+/// stock items request; the field names are the ones the verified stock-item
+/// CREATE envelope writes.
+pub fn stock_batch_settings_request(company: &str) -> String {
+    format!(
+        r#"<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>TB StockItem Batch Settings</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+        <SVCURRENTCOMPANY>{company}</SVCURRENTCOMPANY>
+      </STATICVARIABLES>
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION NAME="TB StockItem Batch Settings" ISMODIFY="No">
+            <TYPE>Stock Item</TYPE>
+            <NATIVEMETHOD>NAME</NATIVEMETHOD>
+            <NATIVEMETHOD>GUID</NATIVEMETHOD>
+            <NATIVEMETHOD>ISBATCHWISEON</NATIVEMETHOD>
+            <NATIVEMETHOD>HASMFGDATE</NATIVEMETHOD>
+          </COLLECTION>
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>"#,
+        company = escape(company)
+    )
+}
+
+fn tally_bool(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "yes" | "true" | "1" => Some(true),
+        "no" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Parse the batch-settings response (stock items without a GUID are skipped).
+pub fn parse_stock_batch_settings(xml: &str) -> Result<Vec<StockBatchSettings>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut out = Vec::new();
+    let mut cur: Option<StockBatchSettings> = None;
+    let mut field: Option<String> = None;
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Err(e) => return Err(Error::Tally(format!("malformed stock item XML: {e}"))),
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(e)) => {
+                let t = local_name(e.name().as_ref());
+                if t == "STOCKITEM" {
+                    cur = Some(StockBatchSettings {
+                        guid: String::new(),
+                        name: attr(&e, "NAME").unwrap_or_default(),
+                        batch_wise: None,
+                        mfg_date: None,
+                    });
+                } else if cur.is_some() {
+                    field = Some(t);
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if let (Some(item), Some(f)) = (cur.as_mut(), field.as_deref()) {
+                    let val = t.unescape().unwrap_or_default().trim().to_string();
+                    match f {
+                        "NAME" if item.name.is_empty() => item.name = val,
+                        "GUID" => item.guid = val,
+                        "ISBATCHWISEON" => item.batch_wise = tally_bool(&val),
+                        "HASMFGDATE" => item.mfg_date = tally_bool(&val),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                if local_name(e.name().as_ref()) == "STOCKITEM" {
+                    if let Some(item) = cur.take() {
+                        if !item.guid.is_empty() {
+                            out.push(item);
+                        }
+                    }
                 }
                 field = None;
             }
@@ -691,12 +805,21 @@ pub fn masters_reply_error(xml: &str) -> Option<String> {
 
 /// Parse a companies-collection response into typed companies.
 pub fn parse_companies(xml: &str) -> Result<Vec<TallyCompany>> {
+    Ok(parse_companies_with_books(xml)?.into_iter().map(|(c, _)| c).collect())
+}
+
+/// [`parse_companies`] plus each company's **books-beginning date**
+/// (`BOOKSFROM`, the first date Tally accepts a voucher on; `None` when Tally
+/// didn't send it). **Not yet verified against a live Tally** — `BOOKSFROM` is
+/// the Company object's own field name (as in a company master export).
+pub fn parse_companies_with_books(xml: &str) -> Result<Vec<(TallyCompany, Option<chrono::NaiveDate>)>> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
 
     let mut companies = Vec::new();
     let mut cur_name: Option<String> = None;
     let mut cur_guid: Option<String> = None;
+    let mut cur_books: Option<chrono::NaiveDate> = None;
     let mut field: Option<String> = None;
     let mut in_company = false;
     let mut buf = Vec::new();
@@ -711,6 +834,7 @@ pub fn parse_companies(xml: &str) -> Result<Vec<TallyCompany>> {
                     in_company = true;
                     cur_name = None;
                     cur_guid = None;
+                    cur_books = None;
                 } else if in_company {
                     field = Some(tag);
                 }
@@ -721,6 +845,7 @@ pub fn parse_companies(xml: &str) -> Result<Vec<TallyCompany>> {
                     match f {
                         "NAME" => cur_name = Some(val),
                         "GUID" => cur_guid = Some(val),
+                        "BOOKSFROM" => cur_books = parse_tally_date(&val),
                         _ => {}
                     }
                 }
@@ -731,7 +856,7 @@ pub fn parse_companies(xml: &str) -> Result<Vec<TallyCompany>> {
                     // A company is identified by its GUID; one without is unusable.
                     if let (Some(name), Some(guid)) = (cur_name.take(), cur_guid.take()) {
                         if !name.is_empty() && !guid.is_empty() {
-                            companies.push(TallyCompany { guid, name });
+                            companies.push((TallyCompany { guid, name }, cur_books.take()));
                         }
                     }
                     in_company = false;
@@ -1234,6 +1359,36 @@ pub fn import_vouchers_envelope(company: &str, tally_messages: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn companies_carry_their_books_beginning_date() {
+        assert!(companies_request().contains("<NATIVEMETHOD>BOOKSFROM</NATIVEMETHOD>"));
+        let xml = r#"<ENVELOPE><COLLECTION>
+            <COMPANY NAME="Demo Kishan Desai"><NAME>Demo Kishan Desai</NAME><GUID>g-1</GUID>
+              <BOOKSFROM TYPE="Date">20240401</BOOKSFROM></COMPANY>
+            <COMPANY NAME="Demo Rita Desai"><NAME>Demo Rita Desai</NAME><GUID>g-2</GUID></COMPANY>
+        </COLLECTION></ENVELOPE>"#;
+        let c = parse_companies_with_books(xml).unwrap();
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0].1, chrono::NaiveDate::from_ymd_opt(2024, 4, 1));
+        assert_eq!(c[1].1, None);
+        assert_eq!(parse_companies(xml).unwrap()[1].name, "Demo Rita Desai");
+    }
+
+    #[test]
+    fn stock_items_batch_settings_parse() {
+        let req = stock_batch_settings_request("Demo Kishan Desai");
+        assert!(req.contains("<NATIVEMETHOD>ISBATCHWISEON</NATIVEMETHOD>") && req.contains("<NATIVEMETHOD>HASMFGDATE</NATIVEMETHOD>"));
+        let xml = r#"<ENVELOPE><COLLECTION>
+            <STOCKITEM NAME="Demo Steel Ltd."><GUID>s-1</GUID><ISBATCHWISEON TYPE="Logical">Yes</ISBATCHWISEON><HASMFGDATE TYPE="Logical">No</HASMFGDATE></STOCKITEM>
+            <STOCKITEM NAME="Demo ETF"><GUID>s-2</GUID></STOCKITEM>
+            <STOCKITEM NAME="No guid"><ISBATCHWISEON>No</ISBATCHWISEON></STOCKITEM>
+        </COLLECTION></ENVELOPE>"#;
+        let s = parse_stock_batch_settings(xml).unwrap();
+        assert_eq!(s.len(), 2);
+        assert_eq!((s[0].name.as_str(), s[0].batch_wise, s[0].mfg_date), ("Demo Steel Ltd.", Some(true), Some(false)));
+        assert_eq!((s[1].batch_wise, s[1].mfg_date), (None, None));
+    }
 
     #[test]
     fn masters_reply_error_tells_a_refusal_from_an_empty_list() {

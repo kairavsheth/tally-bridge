@@ -742,6 +742,21 @@ tabs** and a **per-company confirm**. Rebuilt 2026-10-17 around these rules:
   acknowledged immediately (`trade_booked_vouchers` row + `trade_voucher_log`;
   a new group's `tally_voucher_id` once all its vouchers land), so a re-run
   resumes. The pure core is `analyse(CompanyData, TallyData, overrides)`.
+- **Pre-flight** (`commands::trade_vouchers::preflight`, run on every group in
+  the window before anything posts): a group is **blocked** with the reason when
+  it is dated before the company's **books-beginning date** (`BOOKSFROM`, read
+  with the company list into `LiveCompany.books_from`; `date_problem`) or when a
+  stock item it moves (trade lines + a demerger / merger's parent) has
+  **Maintain in batches** (`ISBATCHWISEON`) or **Track date of manufacturing**
+  (`HASMFGDATE`) off — Tally would silently drop the batch allocations
+  (`tally::xml::stock_batch_settings_request`, fetched live each load). A
+  setting Tally doesn't send blocks nothing but is named in a warning
+  (`unreported_batch_settings`); if the request fails — including a refusal,
+  which `masters_reply_error` tells from an empty list — the screen warns that
+  it wasn't checked. Both fields and `BOOKSFROM` are **not yet
+  verified against a live Tally**. Trade and corporate-action / IPO / off-market
+  groups all push through this one path, so they all resolve names via
+  `live_masters(ALL)` + `resolve_group` (audit T-20, confirmed 2026-12-23).
 - **Consistency check**: replaying only the pushed groups over the snapshot must
   give Tally's current holding (snapshot as of the day after today / the last
   trade); a gap is warned as a stock entry made outside Tally Bridge on/after
@@ -1925,7 +1940,8 @@ Done — voucher generation & push (the **Push to Tally** screen, **Alt+P**):
   on/before cutoff, ordered by date), and writes the per-entry acknowledgment
   (`tally_voucher_id` + a `voucher_log` row) **immediately after each success**
   — so a crash mid-run never re-creates earlier vouchers and a re-run skips
-  what's already pushed. Failures are logged and skipped (per-entry
+  what's already pushed. An entry dated before its company's books-beginning
+  date (`LiveCompany::date_problem`) fails with that reason and isn't posted. Failures are logged and skipped (per-entry
   `VoucherResult`), not fatal. The confirm step warns the step can't be undone.
   Cross-posting mirror entries are now pushed as Journal vouchers (counted as
   `cross_posting_journals` in the summary).

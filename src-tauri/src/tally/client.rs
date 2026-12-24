@@ -324,9 +324,15 @@ impl TallyClient {
 
     /// The companies loaded in Tally (GUID + current name).
     pub async fn fetch_companies(&self) -> Result<Vec<TallyCompany>> {
+        Ok(self.fetch_companies_with_books().await?.into_iter().map(|(c, _)| c).collect())
+    }
+
+    /// [`Self::fetch_companies`] with each company's books-beginning date.
+    async fn fetch_companies_with_books(&self) -> Result<Vec<(TallyCompany, Option<chrono::NaiveDate>)>> {
         let response = self.post_xml(super::xml::companies_request()).await?;
-        let companies = super::xml::parse_companies(&response)?;
-        self.remember_companies(&companies);
+        let companies = super::xml::parse_companies_with_books(&response)?;
+        let plain: Vec<TallyCompany> = companies.iter().map(|(c, _)| c.clone()).collect();
+        self.remember_companies(&plain);
         Ok(companies)
     }
 
@@ -361,9 +367,9 @@ impl TallyClient {
     /// (the name is what `SVCURRENTCOMPANY` needs). Used before every write so
     /// a renamed company is still addressed correctly.
     pub async fn resolve_company(&self, guid: &str) -> Result<LiveCompany> {
-        let companies = self.fetch_companies().await?;
-        match companies.into_iter().find(|c| c.guid == guid) {
-            Some(c) => Ok(LiveCompany { guid: c.guid, name: c.name }),
+        let companies = self.fetch_companies_with_books().await?;
+        match companies.into_iter().find(|(c, _)| c.guid == guid) {
+            Some((c, books_from)) => Ok(LiveCompany { guid: c.guid, name: c.name, books_from }),
             None => Err(self.company_not_loaded(guid)),
         }
     }
@@ -465,6 +471,20 @@ impl TallyClient {
     pub async fn fetch_stock_items(&self, company_guid: &str) -> Result<Vec<TallyMasterRef>> {
         let company = self.company_name_for_read(company_guid).await?;
         self.fetch_masters_named(&company, MasterKind::StockItem).await
+    }
+
+    /// Every stock item of the live company with its batch settings
+    /// (`ISBATCHWISEON` / `HASMFGDATE`) — the trade push's pre-flight.
+    pub async fn fetch_stock_batch_settings(&self, company: &LiveCompany) -> Result<Vec<super::xml::StockBatchSettings>> {
+        let response = self.post_xml(super::xml::stock_batch_settings_request(&company.name)).await?;
+        let settings = super::xml::parse_stock_batch_settings(&response)?;
+        if settings.is_empty() {
+            // A refusal read as "no stock items" would silently skip the check.
+            if let Some(why) = super::xml::masters_reply_error(&response) {
+                return Err(Error::Tally(format!("Tally sent back no stock item batch settings for {}: {why}", company.name)));
+            }
+        }
+        Ok(settings)
     }
 
     /// Godowns of a company — they represent the brokers/demat accounts the
@@ -615,6 +635,27 @@ impl MasterSet {
 pub struct LiveCompany {
     pub guid: String,
     pub name: String,
+    /// The company's books-beginning date: Tally refuses a voucher dated
+    /// before it, so every push checks its dates against this first. `None`
+    /// when Tally didn't report it (then nothing is checked).
+    pub books_from: Option<chrono::NaiveDate>,
+}
+
+impl LiveCompany {
+    /// Why a voucher dated `date` can't go into this company, if it can't:
+    /// it's dated before the books begin.
+    pub fn date_problem(&self, date: chrono::NaiveDate) -> Option<String> {
+        let from = self.books_from?;
+        (date < from).then(|| {
+            format!(
+                "dated {}, before the books of \"{}\" begin in Tally ({}) — Tally won't accept it; \
+                 change the books-beginning date in Tally or leave this voucher out",
+                date.format("%-d %b %Y"),
+                self.name,
+                from.format("%-d %b %Y")
+            )
+        })
+    }
 }
 
 /// Current names of a company's masters, fetched live — the only source of
@@ -743,6 +784,18 @@ mod tests {
         format!("http://{addr}")
     }
 
+    /// A refused batch-settings request is an error (the push then warns),
+    /// never an empty list that would silently skip the check.
+    #[tokio::test]
+    async fn a_refused_batch_settings_request_is_an_error() {
+        let co = LiveCompany { guid: "c1".into(), name: "Demo Rita Desai".into(), ..Default::default() };
+        let refused = TallyClient::new(&serve("<RESPONSE>Unknown Request, cannot be processed</RESPONSE>").await);
+        let e = refused.fetch_stock_batch_settings(&co).await.unwrap_err().to_string();
+        assert!(e.contains("Unknown Request"), "{e}");
+        let empty = TallyClient::new(&serve("<ENVELOPE><BODY><DATA><COLLECTION></COLLECTION></DATA></BODY></ENVELOPE>").await);
+        assert!(empty.fetch_stock_batch_settings(&co).await.unwrap().is_empty());
+    }
+
     /// A probe tells Tally from another program on the port and from nothing.
     #[tokio::test]
     async fn probe_tells_tally_from_anything_else() {
@@ -758,6 +811,16 @@ mod tests {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let down = TallyClient::new(&format!("http://127.0.0.1:{port}"));
         assert_eq!(down.probe().await, Probe::Down);
+    }
+
+    #[test]
+    fn a_voucher_before_the_books_begin_is_refused() {
+        let d = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        let c = LiveCompany { guid: "c1".into(), name: "Demo Rita Desai".into(), books_from: Some(d("2024-04-01")) };
+        let why = c.date_problem(d("2024-03-31")).unwrap();
+        assert!(why.contains("dated 31 Mar 2024, before the books of \"Demo Rita Desai\" begin in Tally (1 Apr 2024)"), "{why}");
+        assert_eq!(c.date_problem(d("2024-04-01")), None);
+        assert_eq!(LiveCompany { books_from: None, ..c }.date_problem(d("2000-01-01")), None);
     }
 
     #[test]
@@ -792,7 +855,7 @@ mod tests {
     #[test]
     fn live_masters_resolve_current_names_by_guid() {
         let live = LiveMasters::from_lists(
-            LiveCompany { guid: "c1".into(), name: "Acme (renamed)".into() },
+            LiveCompany { guid: "c1".into(), name: "Acme (renamed)".into(), ..Default::default() },
             vec![TallyLedger { guid: "c1-1".into(), name: "HDFC Bank (new)".into(), ..Default::default() }],
             vec![TallyMasterRef { guid: "c1-2".into(), name: "SBI Ltd.".into(), ..Default::default() }],
             vec![TallyMasterRef { guid: "c1-3".into(), name: "Zerodha".into(), ..Default::default() }],

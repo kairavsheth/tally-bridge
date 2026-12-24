@@ -50,6 +50,7 @@ use crate::models::{
     TradePushSummary, TradeVoucherPreview, TradeVoucherResult,
 };
 use crate::state::AppState;
+use crate::tally::xml::StockBatchSettings;
 use crate::tally::{LiveMasters, MasterSet};
 use crate::trades::holding_period::{self, InstrumentClass};
 use crate::trades::holdings::{fifo_allocate, norm_item, FifoPlan};
@@ -214,6 +215,9 @@ struct TallyData {
     live: LiveMasters,
     snapshot: Vec<StockBatchBalance>,
     current: Vec<StockBatchBalance>,
+    /// Each stock item's batch settings by GUID (`None` = Tally couldn't be
+    /// asked; the pre-flight then warns instead of checking).
+    batch_settings: Option<HashMap<String, StockBatchSettings>>,
 }
 
 fn trade_rid(id: i64) -> String {
@@ -275,10 +279,84 @@ async fn load_tally(state: &AppState, data: &CompanyData) -> Result<TallyData> {
     let last = data.groups.iter().map(|g| g.trade_date).max().unwrap_or(data.replay_from);
     let now = chrono::Local::now().date_naive().max(last).succ_opt().unwrap_or(last);
     let current = state.tally.fetch_stock_holdings_live(&live, now).await?;
-    Ok(TallyData { live, snapshot, current })
+    let batch_settings = match state.tally.fetch_stock_batch_settings(&live.company).await {
+        Ok(list) => Some(list.into_iter().map(|s| (s.guid.clone(), s)).collect()),
+        Err(e) => {
+            eprintln!("trade push: could not read stock items' batch settings: {e}");
+            None
+        }
+    };
+    Ok(TallyData { live, snapshot, current, batch_settings })
 }
 
 // --- Analysis (pure) ---------------------------------------------------------
+
+/// Pre-flight checks on a name-resolved group before anything is posted:
+/// Tally must accept its date (on/after the books begin) and every stock item
+/// it moves must keep batches with a manufacturing date — each inventory line
+/// is written with a batch allocation (batch name + `MFDON`), which an item
+/// that isn't batch-wise silently drops, leaving Tally's FIFO lots wrong.
+/// An item Tally didn't report a setting for is not blocked.
+fn preflight(g: &TradeGroupRow, tally: &TallyData) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let Some(p) = tally.live.company.date_problem(g.trade_date) {
+        problems.push(p);
+    }
+    if let Some(settings) = &tally.batch_settings {
+        let mut seen = HashSet::new();
+        let items = g
+            .trades
+            .iter()
+            .filter_map(|t| t.stock_item_guid.as_deref())
+            .chain(g.parent_stock_item_guid.as_deref());
+        for guid in items {
+            if !seen.insert(guid) {
+                continue;
+            }
+            let Some(s) = settings.get(guid) else { continue };
+            let mut off = Vec::new();
+            if s.batch_wise == Some(false) {
+                off.push("Maintain in batches");
+            }
+            if s.mfg_date == Some(false) {
+                off.push("Track date of manufacturing");
+            }
+            if !off.is_empty() {
+                problems.push(format!(
+                    "stock item \"{}\" has {} turned off in Tally — turn {} on (alter the stock item) so the \
+                     voucher's batches are kept",
+                    s.name,
+                    off.join(" and "),
+                    if off.len() == 1 { "it" } else { "them" }
+                ));
+            }
+        }
+    }
+    problems
+}
+
+/// Stock items moved by the pending groups that Tally reported neither batch
+/// setting for (absent from its reply, or both fields missing) — the
+/// pre-flight couldn't check them, so the push says so instead of staying
+/// silent. Names, sorted.
+fn unreported_batch_settings(groups: &[TradeGroupRow], settings: &HashMap<String, StockBatchSettings>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for g in groups.iter().filter(|g| g.tally_voucher_id.is_none()) {
+        let lines = g.trades.iter().filter_map(|t| t.stock_item_guid.as_deref().map(|guid| (guid, t.stock_item.as_str())));
+        let parent = g.parent_stock_item_guid.as_deref().map(|guid| (guid, g.parent_stock_item.as_deref().unwrap_or(guid)));
+        for (guid, label) in lines.chain(parent) {
+            let reported = settings.get(guid).is_some_and(|s| s.batch_wise.is_some() || s.mfg_date.is_some());
+            if !reported {
+                let name = settings.get(guid).map(|s| s.name.clone()).unwrap_or_else(|| label.to_string());
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
 
 /// One group's place in the next push.
 struct PushItem {
@@ -400,11 +478,31 @@ fn analyse(data: &CompanyData, tally: &TallyData, overrides: &[HoldingOverride])
     let mut resolved = Vec::with_capacity(data.groups.len());
     let mut broken: HashMap<i64, String> = HashMap::new();
     for g in &data.groups {
-        let (r, errors) = resolve_group(g, live);
+        let (r, mut errors) = resolve_group(g, live);
+        errors.extend(preflight(&r, tally));
         if !errors.is_empty() {
             broken.insert(g.id, errors.join("; "));
         }
         resolved.push(r);
+    }
+    if tally.batch_settings.is_none() {
+        warnings.push(
+            "couldn't read the stock items' batch settings from Tally, so \"Maintain in batches\" / \
+             \"Track date of manufacturing\" weren't checked"
+                .to_string(),
+        );
+    }
+    if let Some(settings) = &tally.batch_settings {
+        let unknown = unreported_batch_settings(&resolved, settings);
+        if !unknown.is_empty() {
+            let shown: Vec<&str> = unknown.iter().take(5).map(String::as_str).collect();
+            let more = if unknown.len() > shown.len() { format!(" and {} more", unknown.len() - shown.len()) } else { String::new() };
+            warnings.push(format!(
+                "Tally didn't report \"Maintain in batches\" / \"Track date of manufacturing\" for {}{more}, so \
+                 they weren't checked — make sure both are on for these stock items",
+                shown.join(", ")
+            ));
+        }
     }
     let pending: HashSet<i64> = resolved.iter().filter(|g| g.tally_voucher_id.is_none()).map(|g| g.id).collect();
     let by_id: HashMap<i64, &TradeGroupRow> = resolved.iter().map(|g| (g.id, g)).collect();
@@ -1253,7 +1351,7 @@ mod tests {
     fn live() -> LiveMasters {
         let l = |guid: &str, name: &str| TallyLedger { guid: guid.into(), name: name.into(), ..Default::default() };
         LiveMasters::from_lists(
-            LiveCompany { guid: "c1".into(), name: "Acme".into() },
+            LiveCompany { guid: "c1".into(), name: "Acme".into(), ..Default::default() },
             vec![
                 l("c1-l1", "NJ India Invest"),
                 l("c1-l2", "Brokerage"),
@@ -1372,7 +1470,7 @@ mod tests {
         d.identities = [("c2-g1".to_string(), (vec!["ANJALI DESAI".to_string()], vec!["1208160012345678".to_string()]))].into();
         d.isin_items = [("INE062A01020".to_string(), "c2-s1".to_string())].into();
         let live = LiveMasters::from_lists(
-            LiveCompany { guid: "c2".into(), name: "Anjali".into() },
+            LiveCompany { guid: "c2".into(), name: "Anjali".into(), ..Default::default() },
             vec![TallyLedger { guid: "c2-sh".into(), name: "Shares".into(), ..Default::default() }],
             vec![TallyMasterRef { guid: "c2-s1".into(), name: "SBI".into(), ..Default::default() }],
             vec![TallyMasterRef { guid: "c2-g1".into(), name: "Zerodha".into(), ..Default::default() }],
@@ -1386,14 +1484,14 @@ mod tests {
             rate: 0,
             value: 0,
         }];
-        (d, TallyData { live, snapshot: snap.clone(), current: snap })
+        (d, TallyData { live, snapshot: snap.clone(), current: snap, batch_settings: Some(HashMap::new()) })
     }
 
     /// Company c1 (investor "X", godown "NJ Demat") holding `qty` SBIN after
     /// its one pending buy of 10.
     fn company_c1(qty: i64) -> (CompanyData, TallyData) {
         let buy = ready(1, "2026-04-01", vec![line(1, "buy", 10, 8_000_000)], false);
-        (data(vec![buy], vec![]), TallyData { live: live(), snapshot: snapshot(qty - 10), current: snapshot(qty - 10) })
+        (data(vec![buy], vec![]), TallyData { live: live(), snapshot: snapshot(qty - 10), current: snapshot(qty - 10), batch_settings: batched() })
     }
 
     #[test]
@@ -1507,7 +1605,7 @@ mod tests {
     #[test]
     fn pushes_only_when_the_holdings_report_matches() {
         let buy = ready(1, "2026-04-01", vec![line(1, "buy", 10, 8_000_000)], false);
-        let tally = TallyData { live: live(), snapshot: snapshot(5), current: snapshot(5) };
+        let tally = TallyData { live: live(), snapshot: snapshot(5), current: snapshot(5), batch_settings: batched() };
         // No report: held back.
         let a = analyse(&data(vec![buy.clone()], vec![]), &tally, &[]);
         assert!(a.items.is_empty());
@@ -1533,6 +1631,101 @@ mod tests {
         assert_eq!(a.items[0].override_notes, vec!["State Bank of India in NJ Demat: pledged shares not in report"]);
     }
 
+    /// A matching buy of 10 into the 5 already held (holdings report 15).
+    fn matched_buy() -> (TradeGroupRow, CompanyData) {
+        let buy = ready(1, "2026-04-01", vec![line(1, "buy", 10, 8_000_000)], false);
+        let d = data(vec![buy.clone()], vec![report(15, "2026-04-02")]);
+        (buy, d)
+    }
+
+    /// Tally reporting SBI (c1-s1) batch-wise with a manufacturing date.
+    fn batched() -> Option<HashMap<String, StockBatchSettings>> {
+        tally_with(None, Some(vec![(true, true)])).batch_settings
+    }
+
+    #[test]
+    fn stock_items_tally_reported_no_batch_settings_for_are_named() {
+        let (_, d) = matched_buy();
+        // The item is in Tally's reply but without either field.
+        let mut t = tally_with(None, Some(vec![(true, true)]));
+        let s = t.batch_settings.as_mut().unwrap().get_mut("c1-s1").unwrap();
+        s.batch_wise = None;
+        s.mfg_date = None;
+        let a = analyse(&d, &t, &[]);
+        assert_eq!(a.items.len(), 1, "not blocked");
+        assert!(a.push.warnings.iter().any(|w| w.contains("didn't report") && w.contains("State Bank of India")), "{:?}", a.push.warnings);
+        // Not in the reply at all: the same warning.
+        let a = analyse(&d, &TallyData { batch_settings: Some(HashMap::new()), ..tally_with(None, None) }, &[]);
+        assert!(a.push.warnings.iter().any(|w| w.contains("didn't report")), "{:?}", a.push.warnings);
+    }
+
+    fn tally_with(books_from: Option<&str>, settings: Option<Vec<(bool, bool)>>) -> TallyData {
+        let mut live = live();
+        live.company.books_from = books_from.map(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").unwrap());
+        let batch_settings = settings.map(|s| {
+            s.into_iter()
+                .map(|(batch_wise, mfg_date)| {
+                    ("c1-s1".to_string(), StockBatchSettings {
+                        guid: "c1-s1".into(),
+                        name: "State Bank of India".into(),
+                        batch_wise: Some(batch_wise),
+                        mfg_date: Some(mfg_date),
+                    })
+                })
+                .collect()
+        });
+        TallyData { live, snapshot: snapshot(5), current: snapshot(5), batch_settings }
+    }
+
+    #[test]
+    fn a_voucher_dated_before_the_books_begin_is_blocked() {
+        let (_, d) = matched_buy();
+        // Books begin after the trade: blocked, with the reason.
+        let a = analyse(&d, &tally_with(Some("2026-04-02"), Some(vec![(true, true)])), &[]);
+        assert!(a.items.is_empty());
+        assert_eq!(a.push.blocked_groups, 1);
+        let why = a.push.vouchers[0].block_reason.as_deref().unwrap();
+        assert!(why.contains("before the books of \"Acme\" begin in Tally (2 Apr 2026)"), "{why}");
+        assert!(a.push.blockers[0].contains("before the books"), "{:?}", a.push.blockers);
+        // On the books-beginning date itself: fine.
+        let a = analyse(&d, &tally_with(Some("2026-04-01"), Some(vec![(true, true)])), &[]);
+        assert_eq!(a.items.len(), 1);
+        // Tally didn't report it: nothing to check.
+        let a = analyse(&d, &tally_with(None, Some(vec![(true, true)])), &[]);
+        assert_eq!(a.items.len(), 1);
+    }
+
+    #[test]
+    fn a_stock_item_without_batches_or_mfg_date_blocks_its_group() {
+        let (_, d) = matched_buy();
+        let a = analyse(&d, &tally_with(None, Some(vec![(false, true)])), &[]);
+        assert!(a.items.is_empty());
+        let why = a.push.vouchers[0].block_reason.as_deref().unwrap();
+        assert!(why.contains("\"State Bank of India\" has Maintain in batches turned off"), "{why}");
+        let a = analyse(&d, &tally_with(None, Some(vec![(false, false)])), &[]);
+        let why = a.push.vouchers[0].block_reason.as_deref().unwrap();
+        assert!(why.contains("Maintain in batches and Track date of manufacturing turned off"), "{why}");
+        // Both on: pushable, no warning.
+        let a = analyse(&d, &tally_with(None, Some(vec![(true, true)])), &[]);
+        assert_eq!(a.items.len(), 1);
+        assert!(a.push.warnings.is_empty(), "{:?}", a.push.warnings);
+        // The settings couldn't be read: not blocked, but the user is told.
+        let a = analyse(&d, &tally_with(None, None), &[]);
+        assert_eq!(a.items.len(), 1);
+        assert!(a.push.warnings.iter().any(|w| w.contains("batch settings")), "{:?}", a.push.warnings);
+    }
+
+    /// T-20: what is posted carries Tally's current names, never the labels
+    /// stored on the group.
+    #[test]
+    fn pushed_xml_uses_the_live_names_not_the_stored_labels() {
+        let (_, d) = matched_buy();
+        let a = analyse(&d, &tally_with(None, Some(vec![(true, true)])), &[]);
+        let xml = &a.items[0].vouchers[0].0.xml;
+        assert!(xml.contains("NJ India Invest") && xml.contains("State Bank of India") && xml.contains("NJ Demat"), "{xml}");
+        assert!(!xml.contains("NJ (old name)") && !xml.contains("Old godown"), "{xml}");
+    }
+
     #[test]
     fn a_late_earlier_trade_rebooks_the_pushed_sell_after_it() {
         // Snapshot (as of the late buy's date) holds 5 from 2020; a sell of 5 on
@@ -1548,7 +1741,7 @@ mod tests {
         let old_plan = fifo_allocate(&snapshot(5), &[resolve_group(&pushed_sell, &live()).0]);
         let old = render(&resolve_group(&pushed_sell, &live()).0, &old_plan).unwrap();
         d.booked.insert(3, old.vouchers.iter().map(|(v, fp)| (v.remote_id.clone(), fp.clone())).collect());
-        let tally = TallyData { live: live(), snapshot: snapshot(5), current: snapshot(0) };
+        let tally = TallyData { live: live(), snapshot: snapshot(5), current: snapshot(0), batch_settings: batched() };
 
         let a = analyse(&d, &tally, &[]);
         assert!(a.push.warnings.is_empty(), "{:?}", a.push.warnings);
@@ -1572,7 +1765,7 @@ mod tests {
         // sell that needed it is then short in the push replay — also held.
         let buy = ready(1, "2026-04-01", vec![line(1, "buy", 10, 8_000_000)], false);
         let sell = ready(2, "2026-04-05", vec![line(2, "sell", 12, 8_500_000)], false);
-        let tally = TallyData { live: live(), snapshot: snapshot(5), current: snapshot(5) };
+        let tally = TallyData { live: live(), snapshot: snapshot(5), current: snapshot(5), batch_settings: batched() };
         let a = analyse(&data(vec![buy, sell], vec![report(99, "2026-04-30")]), &tally, &[]);
         assert!(a.items.is_empty());
     }
@@ -1581,7 +1774,7 @@ mod tests {
     fn foreign_stock_entries_are_flagged() {
         let buy = ready(1, "2026-04-01", vec![line(1, "buy", 10, 8_000_000)], false);
         // Tally now shows 7, though nothing pushed since the snapshot (5).
-        let tally = TallyData { live: live(), snapshot: snapshot(5), current: snapshot(7) };
+        let tally = TallyData { live: live(), snapshot: snapshot(5), current: snapshot(7), batch_settings: batched() };
         let a = analyse(&data(vec![buy], vec![]), &tally, &[]);
         assert_eq!(a.push.warnings.len(), 1, "{:?}", a.push.warnings);
     }
