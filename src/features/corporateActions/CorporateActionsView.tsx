@@ -50,6 +50,7 @@ import {
   STATUS_PILL,
 } from "./caFormat";
 import { companyName } from "../../lib/companies";
+import { loadMasterList, masterEmptyText } from "../../lib/masterLists";
 
 /** The inbox's three buckets (+ all); each row's own pill keeps the exact status. */
 type Filter = "todo" | "done" | "skipped" | "all";
@@ -89,6 +90,8 @@ function useMasters() {
   // action-level default spans companies), `itemRefs` valued by GUID.
   const [items, setItems] = useState<Record<string, ComboOption[]>>({});
   const [itemRefs, setItemRefs] = useState<Record<string, ComboOption[]>>({});
+  // Why a company's stock-item list came back empty (shown in the picker).
+  const [itemWarnings, setItemWarnings] = useState<Record<string, string | null>>({});
   const loading = useRef(new Set<string>());
   const load = (company: string, refresh = false) => {
     const key = `${company}`;
@@ -97,13 +100,12 @@ function useMasters() {
     fetchLedgers(company, false, refresh)
       .then((l) => setLedgerLists((m) => ({ ...m, [company]: l })))
       .catch(() => {});
-    fetchStockItems(company, refresh)
-      .then((l) => {
-        const shown = filterByRoles(l.items, [ROLE.shares, ROLE.etf], l.activeRoles);
-        setItems((m) => ({ ...m, [company]: shown.map((x) => ({ value: x.name, label: x.name })) }));
-        setItemRefs((m) => ({ ...m, [company]: shown.map((x) => ({ value: x.guid, label: x.name })) }));
-      })
-      .catch(() => {});
+    loadMasterList(fetchStockItems(company, refresh)).then((l) => {
+      const shown = filterByRoles(l.items, [ROLE.shares, ROLE.etf], l.activeRoles);
+      setItems((m) => ({ ...m, [company]: shown.map((x) => ({ value: x.name, label: x.name })) }));
+      setItemRefs((m) => ({ ...m, [company]: shown.map((x) => ({ value: x.guid, label: x.name })) }));
+      setItemWarnings((m) => ({ ...m, [company]: l.items.length ? null : l.warning }));
+    });
   };
   /** A company's ledger options for a picker drawing on `roles`. */
   const ledgers = (company: string, roles: string[] = []): ComboOption[] => {
@@ -111,7 +113,10 @@ function useMasters() {
     if (!l) return [];
     return filterByRoles(l.ledgers, roles, l.activeRoles).map((x) => ({ value: x.guid, label: x.name, hint: x.parent }));
   };
-  return { ledgers, items, itemRefs, load };
+  /** A stock-item picker's empty text for a company (Tally's warning). */
+  const itemsEmptyText = (company: string, optionCount: number) =>
+    masterEmptyText(optionCount, itemWarnings[company], "No stock items cached — refresh (Ctrl+R)");
+  return { ledgers, items, itemRefs, itemsEmptyText, load };
 }
 
 /**
@@ -507,6 +512,7 @@ function ActionDetail({
               options={withValue(itemOptions, a.inputs.newStockItem)}
               value={a.inputs.newStockItem ?? ""}
               disabled={locked}
+              emptyText={firstCompany ? masters.itemsEmptyText(firstCompany, itemOptions.length) : undefined}
               placeholder="Tally stock item (with its NSE / BSE tickers)"
               onRefresh={() => firstCompany && masters.load(firstCompany, true)}
               onChange={(v) => save({ newStockItem: v || null })}
@@ -752,6 +758,7 @@ function HoldingRow({
               )}
               value={h.inputs.newStockItemGuid ?? ""}
               disabled={lock}
+              emptyText={masters.itemsEmptyText(h.company, masters.itemRefs[h.company]?.length ?? 0)}
               placeholder={a.inputs.newStockItem ?? "same as above"}
               onRefresh={() => masters.load(h.company, true)}
               onChange={(v) =>

@@ -1,6 +1,7 @@
 import { HelpToggle } from "../../components/Menu";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { Combobox, type ComboOption } from "../../components/Combobox";
+import { loadMasterList, masterEmptyText } from "../../lib/masterLists";
 import { useDialogs } from "../../components/dialogs";
 import {
   createIpo,
@@ -69,6 +70,8 @@ export function IpoTab({ onBooked }: { onBooked: (msg: string) => void }) {
   const [rows, setRows] = useState<Draft[]>([blankRow()]);
   const [companies, setCompanies] = useState<TallyCompany[]>([]);
   const [godowns, setGodowns] = useState<Record<string, ComboOption[]>>({});
+  // Why a company's godown list came back empty (shown in the picker).
+  const [godownWarnings, setGodownWarnings] = useState<Record<string, string | null>>({});
   const [ledgers, setLedgers] = useState<Record<string, ComboOption[]>>({});
   const [stockItems, setStockItems] = useState<Record<string, ComboOption[]>>({});
   /** Per company: the stock item the user picked (GUID or NEW_ITEM); absent =
@@ -88,9 +91,10 @@ export function IpoTab({ onBooked }: { onBooked: (msg: string) => void }) {
 
   const loadMasters = (company: string, refresh = false) => {
     if (!company || (!refresh && godowns[company])) return;
-    fetchGodowns(company, refresh)
-      .then((l) => setGodowns((m) => ({ ...m, [company]: l.items.map((g) => ({ value: g.guid, label: g.name })) })))
-      .catch(() => {});
+    loadMasterList(fetchGodowns(company, refresh)).then((l) => {
+      setGodowns((m) => ({ ...m, [company]: l.items.map((g) => ({ value: g.guid, label: g.name })) }));
+      setGodownWarnings((m) => ({ ...m, [company]: l.items.length ? null : l.warning }));
+    });
     fetchLedgers(company, false, refresh)
       .then((l) =>
         setLedgers((m) => ({ ...m, [company]: l.ledgers.map((x) => ({ value: x.guid, label: x.name, hint: x.parent })) }))
@@ -312,6 +316,11 @@ export function IpoTab({ onBooked }: { onBooked: (msg: string) => void }) {
                         value={r.godownGuid}
                         disabled={!r.company}
                         placeholder="Demat"
+                        emptyText={masterEmptyText(
+                          godowns[r.company]?.length ?? 0,
+                          godownWarnings[r.company],
+                          "No godowns cached — refresh (Ctrl+R)"
+                        )}
                         onRefresh={() => loadMasters(r.company, true)}
                         onChange={(v) => update(r.key, { godownGuid: v })}
                       />

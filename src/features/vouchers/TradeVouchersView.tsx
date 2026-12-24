@@ -29,6 +29,7 @@ import type {
 } from "../../lib/types";
 import { useDialogs } from "../../components/dialogs";
 import { Combobox } from "../../components/Combobox";
+import { masterEmptyText } from "../../lib/masterLists";
 import { companyHue } from "../bank/transactionType";
 import { companyName } from "../../lib/companies";
 
@@ -434,6 +435,8 @@ function GodownCoverage(props: {
   godown: TallyMasterRef;
   report: HoldingsReportInfo | undefined;
   stockItems: TallyMasterRef[] | null;
+  /** Why the stock-item list came back empty, if it did. */
+  stockItemsWarning: string | null;
   loadStockItems: () => void;
   onChanged: () => void;
   onError: (e: string) => void;
@@ -504,6 +507,11 @@ function GodownCoverage(props: {
                       options={options}
                       value={r.stockItemGuid ?? ""}
                       placeholder={props.stockItems ? "Map to stock item…" : "Loading…"}
+                      emptyText={
+                        props.stockItems
+                          ? masterEmptyText(options.length, props.stockItemsWarning, "No stock items cached")
+                          : "Loading…"
+                      }
                       onChange={(guid) => update({ id: report.id, mapRow: r.index, stockItemGuid: guid || null })}
                     />
                   </td>
@@ -528,6 +536,7 @@ export function TradeVouchersView() {
   const [pushingCompany, setPushingCompany] = useState<string | null>(null);
   const [results, setResults] = useState<Record<string, TradeVoucherResult[]>>({});
   const [stockItems, setStockItems] = useState<Record<string, TallyMasterRef[]>>({});
+  const [stockItemWarnings, setStockItemWarnings] = useState<Record<string, string | null>>({});
 
   const load = async (ov: HoldingOverride[] = overrides) => {
     setLoading(true);
@@ -552,6 +561,7 @@ export function TradeVouchersView() {
     try {
       const list = await fetchStockItems(company);
       setStockItems((s) => ({ ...s, [company]: list.items }));
+      setStockItemWarnings((s) => ({ ...s, [company]: list.items.length ? null : list.warning }));
     } catch (e) {
       setError(String(e));
     }
@@ -758,6 +768,7 @@ export function TradeVouchersView() {
                     godown={g}
                     report={c.reports.find((r) => r.godownGuid === g.guid)}
                     stockItems={stockItems[c.company] ?? null}
+                    stockItemsWarning={stockItemWarnings[c.company] ?? null}
                     loadStockItems={() => loadStockItems(c.company)}
                     onChanged={() => load()}
                     onError={setError}

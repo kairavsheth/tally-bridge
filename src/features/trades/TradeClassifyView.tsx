@@ -75,6 +75,7 @@ import {
   type SavedQuery,
 } from "./tradeSavedQueries";
 import { companyName } from "../../lib/companies";
+import { loadMasterList, masterEmptyText } from "../../lib/masterLists";
 
 type Mode = "view" | "edit" | "advanced";
 
@@ -96,6 +97,9 @@ interface Masters {
   /** Group roles that filter each list (Settings → Tally groups). */
   ledgerRoles: string[];
   stockRoles: string[];
+  /** Why a stock-item / godown list came back empty (shown in its picker). */
+  stockWarning: string | null;
+  godownWarning: string | null;
 }
 
 /** The query the screen opens with: just what still needs a human. */
@@ -352,17 +356,19 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
         setError(String(e));
         return null;
       }),
-      fetchStockItems(company, refresh).catch(() => null),
-      fetchGodowns(company, refresh).then((r) => r.items).catch(() => [] as TallyMasterRef[]),
+      loadMasterList(fetchStockItems(company, refresh)),
+      loadMasterList(fetchGodowns(company, refresh)),
     ]);
     setMasters((m) => ({
       ...m,
       [company]: {
         ledgers: l?.ledgers ?? [],
-        stockItems: s?.items ?? [],
-        godowns: d,
+        stockItems: s.items,
+        godowns: d.items,
         ledgerRoles: l?.activeRoles ?? [],
-        stockRoles: s?.activeRoles ?? [],
+        stockRoles: s.activeRoles,
+        stockWarning: s.items.length ? null : s.warning,
+        godownWarning: d.items.length ? null : d.warning,
       },
     }));
   };
@@ -926,7 +932,18 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
     );
   };
 
-  const renderSlot = (s: ReviewSlot) => (
+  /** What an empty edit picker says: why a stock-item / godown list is empty. */
+  const emptyTextFor = (s: ReviewSlot, company: string, optionCount: number) => {
+    const m = masters[company];
+    const warning =
+      s.master === "stockItem" ? m?.stockWarning : s.master === "godown" ? m?.godownWarning : null;
+    return masterEmptyText(optionCount, warning, "Nothing cached — Ctrl+R to refresh from Tally");
+  };
+
+  const renderSlot = (s: ReviewSlot) => {
+    const editCompany = s.master === "company" ? "" : draftCompany();
+    const editOptions = mode === "edit" ? optionsFor(s, editCompany) : [];
+    return (
     <SlotRow
       key={s.slot}
       slot={s}
@@ -946,7 +963,7 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
       editor={
         mode === "edit" ? (
           <Combobox
-            options={optionsFor(s, s.master === "company" ? "" : draftCompany())}
+            options={editOptions}
             value={draft[s.slot] ?? ""}
             onChange={(v) => (s.slot === "company" ? onDraftCompany(v) : setDraft((d) => ({ ...d, [s.slot]: v })))}
             onRefresh={() => {
@@ -958,7 +975,7 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
               s.master !== "company" && !draftCompany() ? "Pick a company first" : `Type to filter…`
             }
             disabled={s.master !== "company" && !draftCompany()}
-            emptyText="Nothing cached — Ctrl+R to refresh from Tally"
+            emptyText={emptyTextFor(s, editCompany, editOptions.length)}
             autoFocus={s.slot === item?.slots[0]?.slot}
             createLabel={s.master === "stockItem" ? "Create stock item" : undefined}
             onCreate={s.master === "stockItem" ? (typed) => openCreate(s, typed, true) : undefined}
@@ -966,7 +983,8 @@ export function TradeClassifyView({ initialItems }: { initialItems?: QueryItem[]
         ) : undefined
       }
     />
-  );
+    );
+  };
 
   const list = (
     <div ref={listRef}>

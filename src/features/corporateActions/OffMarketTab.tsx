@@ -1,6 +1,7 @@
 import { HelpToggle } from "../../components/Menu";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { Combobox, type ComboOption } from "../../components/Combobox";
+import { loadMasterList, masterEmptyText } from "../../lib/masterLists";
 import { useDialogs } from "../../components/dialogs";
 import {
   createGift,
@@ -119,6 +120,11 @@ export function OffMarketTab({ onBooked }: { onBooked: (msg: string) => void }) 
   const [godowns, setGodowns] = useState<ComboOption[]>([]);
   const [ledgers, setLedgers] = useState<ComboOption[]>([]);
   const [stockItems, setStockItems] = useState<ComboOption[]>([]);
+  // Why the godown / stock-item list came back empty (shown in the picker).
+  const [godownWarning, setGodownWarning] = useState<string | null>(null);
+  const [itemWarning, setItemWarning] = useState<string | null>(null);
+  const godownEmpty = masterEmptyText(godowns.length, godownWarning, "No godowns cached — refresh (Ctrl+R)");
+  const itemEmpty = masterEmptyText(stockItems.length, itemWarning, "No stock items cached — refresh (Ctrl+R)");
   const [sugg, setSugg] = useState<OffMarketSuggestions | null>(null);
   const [booked, setBooked] = useState<OffMarketRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -136,23 +142,23 @@ export function OffMarketTab({ onBooked }: { onBooked: (msg: string) => void }) 
 
   const loadMasters = (c: string, refresh = false) => {
     if (!c) return;
-    fetchGodowns(c, refresh)
-      .then((l) => setGodowns(l.items.map((g) => ({ value: g.guid, label: g.name }))))
-      .catch(() => {});
+    loadMasterList(fetchGodowns(c, refresh)).then((l) => {
+      setGodowns(l.items.map((g) => ({ value: g.guid, label: g.name })));
+      setGodownWarning(l.items.length ? null : l.warning);
+    });
     fetchLedgers(c, false, refresh)
       .then((l) => setLedgers(l.ledgers.map((x) => ({ value: x.guid, label: x.name, hint: x.parent }))))
       .catch(() => {});
-    fetchStockItems(c, refresh)
-      .then((l) =>
-        setStockItems(
-          filterByRoles(l.items, [ROLE.shares, ROLE.etf], l.activeRoles).map((x) => ({
-            value: x.guid,
-            label: x.name,
-            hint: x.parent,
-          }))
-        )
-      )
-      .catch(() => {});
+    loadMasterList(fetchStockItems(c, refresh)).then((l) => {
+      setStockItems(
+        filterByRoles(l.items, [ROLE.shares, ROLE.etf], l.activeRoles).map((x) => ({
+          value: x.guid,
+          label: x.name,
+          hint: x.parent,
+        }))
+      );
+      setItemWarning(l.items.length ? null : l.warning);
+    });
     if (!refresh) offMarketSuggestions(c).then(setSugg).catch(() => setSugg(null));
   };
 
@@ -340,6 +346,7 @@ export function OffMarketTab({ onBooked }: { onBooked: (msg: string) => void }) 
             options={godowns}
             value={godownGuid}
             disabled={!company}
+            emptyText={godownEmpty}
             placeholder="Demat"
             onRefresh={() => loadMasters(company, true)}
             onChange={setGodownGuid}
@@ -390,6 +397,7 @@ export function OffMarketTab({ onBooked }: { onBooked: (msg: string) => void }) 
               options={stockItems}
               value={stockItemGuid}
               disabled={!company}
+              emptyText={itemEmpty}
               placeholder="Stock item"
               onRefresh={() => loadMasters(company, true)}
               onChange={setStockItemGuid}
@@ -442,6 +450,7 @@ export function OffMarketTab({ onBooked }: { onBooked: (msg: string) => void }) 
                       options={stockItems}
                       value={l.stockItemGuid}
                       disabled={!company}
+                      emptyText={itemEmpty}
                       placeholder="Stock item"
                       onRefresh={() => loadMasters(company, true)}
                       onChange={(v) => setLines((ls) => ls.map((x) => (x.key === l.key ? { ...x, stockItemGuid: v } : x)))}

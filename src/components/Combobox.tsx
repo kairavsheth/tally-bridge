@@ -228,6 +228,10 @@ export function Combobox(props: {
           {filtered.length === 0 && !canCreate && (
             <li class="combobox-empty">{props.emptyText ?? "No matches"}</li>
           )}
+          {/* With a create row, still say why the list itself is empty. */}
+          {canCreate && props.options.length === 0 && props.emptyText && (
+            <li class="combobox-empty">{props.emptyText}</li>
+          )}
           {filtered.map((o, i) => (
             <li
               key={o.value}
