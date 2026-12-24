@@ -1835,7 +1835,9 @@ export type BankBulkAction =
   | { kind: "convertRegular" }
   | { kind: "crossPost"; company: string; pair: string; head: string }
   | { kind: "delete"; reason: string }
-  | { kind: "restore" };
+  | { kind: "restore" }
+  /** Take back every reviewed row (rewards reversed exactly, like ↺). */
+  | { kind: "unreview" };
 
 /** What Ctrl+Z on the Daybook reverted (`undo_bank_action`). */
 export interface UndoResult {
@@ -2056,4 +2058,19 @@ export interface MobileMatchItem {
   reason: string | null;
   /** The tied entries (ambiguous rows only). */
   candidates: EntryRef[];
+}
+
+/** An external tool of the contract-note import (`trades::tool_check`). */
+export type TradeTool = "converter" | "aiFix";
+
+/** Settings' resolved command line + `--version` test of a tool. */
+export interface TradeToolCheck {
+  commandLine: string;
+  /** Where the command resolves on PATH (null = not found there). */
+  resolvedPath: string | null;
+  found: boolean;
+  version: string | null;
+  error: string | null;
+  /** A test run happened (vs only the command line described). */
+  tested: boolean;
 }

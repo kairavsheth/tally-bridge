@@ -28,6 +28,21 @@ use crate::db;
 /// Event carrying `TradeImportProgress` while files are parsed.
 const PROGRESS_EVENT: &str = "trade-import-progress";
 
+/// Settings › Contract-note import: the resolved command line of a tool as
+/// typed (not yet saved), and with `run` a `--version` test of it. Needs no
+/// unlocked database — it reads nothing.
+#[tauri::command]
+pub async fn check_trade_tool(
+    tool: trades::tool_check::TradeTool,
+    command: String,
+    args: Option<String>,
+    run: bool,
+) -> Result<trades::tool_check::TradeToolCheck> {
+    tokio::task::spawn_blocking(move || trades::tool_check::check(tool, &command, args.as_deref().unwrap_or(""), run))
+        .await
+        .map_err(|e| Error::InvalidInput(format!("tool check failed: {e}")))
+}
+
 /// External tool commands, read from Settings.
 struct Tools {
     converter_command: String,

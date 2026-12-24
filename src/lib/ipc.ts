@@ -4,6 +4,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { rememberCompanies } from "./companies";
 import type {
+  TradeTool,
+  TradeToolCheck,
   StatementAccountGuess,
   BankBulkAction,
   BankBulkResult,
@@ -330,6 +332,12 @@ export const TRADE_IMPORT_PROGRESS_EVENT = "trade-import-progress";
  */
 export function importTradeFiles(paths: string[]): Promise<TradeImportPreview> {
   return invoke("import_trade_files", { paths });
+}
+
+/** The resolved command line of a contract-note tool as typed (unsaved);
+ *  with `run`, also test it with `--version`. */
+export function checkTradeTool(tool: TradeTool, command: string, args: string | null, run: boolean): Promise<TradeToolCheck> {
+  return invoke("check_trade_tool", { tool, command, args, run });
 }
 
 /** Subscribe to parse progress; resolves to the unsubscribe function. */

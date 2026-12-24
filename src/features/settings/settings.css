@@ -17,3 +17,31 @@
 .restore-form { display: flex; flex-direction: column; gap: 8px; align-items: stretch; }
 .restore-form .btn-row { align-items: center; flex-wrap: wrap; }
 .restore-path { overflow-wrap: anywhere; color: var(--muted, #666); }
+
+/* Settings › Contract-note import: resolved command line + Test button. */
+.tool-check {
+  margin: 0.4rem 0 0.6rem;
+}
+.tool-check .field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+.tool-check-line {
+  display: block;
+  padding: 0.3rem 0.5rem;
+  background: var(--field-bg);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  font-size: 0.85em;
+}
+.tool-check .btn-row {
+  align-items: center;
+  gap: 0.6rem;
+}
+.tool-check .btn-row .error,
+.tool-check .btn-row .cache-note {
+  margin: 0;
+}
