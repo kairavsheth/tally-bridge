@@ -1481,25 +1481,40 @@ debit · credit · net · closing (Dr / Cr), the not-pushed part shown under the
 debit / credit ("incl. ₹x not pushed"). CSV export of the current view.
 
 - **Tally side** (per load, live): `resolve_company` (books-from), ledgers
-  **as of `from − 1`** (balance-sheet openings, the verified as-of read),
-  ledgers as of `to` (self-check), account groups, and the **vouchers** from
-  the year start to `to` (`tally::xml::vouchers_request` — a `Voucher`
-  collection with `AllLedgerEntries` / `LedgerEntries`, no filter formula,
-  dates filtered in Rust; cancelled / optional vouchers dropped —
-  `parse_vouchers`). Period Dr / Cr come from those vouchers by ledger name;
-  an income / expense head's opening = its vouchers from the year start to
-  `from − 1`. A balance-sheet ledger whose as-of closing ≠ opening + Dr − Cr
-  is listed in a warning (e.g. invoice-mode lines not read). Tally down ⇒
-  only the unpushed side, grouped by the cached masters, with a warning.
+  **as of `from − 1`** (balance-sheet openings, the verified as-of read; a
+  date before the books begin uses the ledger masters' `OPENINGBALANCE`
+  instead — `commands::reports::ledgers_at`), as of `to` (self-check) and as
+  of `year_start − 1` (early self-check), account groups with Tally's
+  **IsRevenue** (`group_natures_request`; decides income / expense heads,
+  falling back to the primary group's name), and the **vouchers** from the
+  year start to `to` (`tally::xml::vouchers_request` — a `Voucher`
+  collection with `AllLedgerEntries` / `LedgerEntries` plus the invoice-mode
+  `AllInventoryEntries` / `InventoryEntries` › `AccountingAllocations`, no
+  filter formula, dates filtered in Rust; cancelled / optional vouchers
+  dropped; an unreadable amount counted in `unread_lines` —
+  `parse_vouchers`). Period Dr / Cr come from those vouchers by ledger name,
+  netted per voucher; an income / expense head's opening = its vouchers from
+  the year start to `from − 1`. Warnings: a balance-sheet ledger whose as-of
+  closing ≠ opening + Dr − Cr, or whose `from − 1` balance ≠ the
+  `year_start − 1` one + the vouchers in between (vouchers before the period
+  missing), vouchers that don't net to zero (`reports::unbalanced`), Tally
+  sending no IsRevenue, and the whole company's Dr ≠ Cr / openings ≠ 0 (on
+  every view). An empty ledger / group list is an error. Tally down ⇒ only
+  the unpushed side, grouped by the cached masters, with a warning. A push
+  that finishes while the report reads (an unpushed id gone afterwards,
+  `db::reports::unpushed_ids`) re-reads once, then warns.
   **Not yet verified against a live Tally**: the voucher export, Dr / Cr from
-  it, mid-year income / expense openings, invoice-mode vouchers.
+  it, mid-year income / expense openings, invoice-mode vouchers, IsRevenue on
+  groups, the master openings before the books begin.
 - **Unpushed side** (`db::reports::unpushed_postings`): every active entry of
   the company with no `tally_voucher_id` (pushed ones are already in Tally's
   vouchers — never counted twice), dated ≤ `to`; both sides as postings, a
   split = the bank side in full + a line per split line (negative lines on
   the bank's side), an empty open side → the **Not classified** pseudo-ledger
   (`__unclassified__`) so the report still balances; before `from` it moves
-  the opening (an income / expense head only within the year). Reviewed =
+  the opening (an income / expense head only within the year; an earlier
+  year's goes to the **Profit & Loss A/c (not pushed, earlier years)** row,
+  `__earlier_pl__`, so the openings still net to zero). Reviewed =
   not in `db::daybook::unreviewed`. Unpushed **trade groups** are only
   counted on the strip (phase 2: stock summary + trades via the FIFO replay).
 

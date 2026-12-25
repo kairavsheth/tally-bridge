@@ -165,6 +165,12 @@ export function ReportsView({ onOpenDaybook }: { onOpenDaybook: (items: QueryIte
     return view === "ledgers" ? ledgerRows(report.ledgers, basis, entries) : rowsOf(tree, group, basis, entries);
   }, [tree, report, view, group, basis, entries]);
   const totals = total(rows);
+  // The whole company's totals (every ledger), for the balance warning shown
+  // on every view.
+  const whole = useMemo(
+    () => (report ? total(ledgerRows(report.ledgers, basis, entries, true)) : null),
+    [report, basis, entries]
+  );
   const lines = useMemo(() => (lv ? voucherLines(lv.lines, basis, entries) : []), [lv, basis, entries]);
   const ledgerFig: Figures | null = ledger ? figures(ledger, basis, entries) : null;
 
@@ -410,6 +416,13 @@ export function ReportsView({ onOpenDaybook }: { onOpenDaybook: (items: QueryIte
           {w}
         </p>
       ))}
+      {whole && (whole.dr !== whole.cr || whole.opening !== 0) && (
+        <p class="warning small">
+          {whole.dr !== whole.cr
+            ? `For the whole company, debits and credits differ by ${rupee(whole.dr - whole.cr)} — some vouchers or entries may not have been read.`
+            : `For the whole company, the openings don't net to zero (${balance(whole.opening, rupee)}) — Tally's opening difference, or ledgers Tally didn't list.`}
+        </p>
+      )}
       {lv?.warnings.map((w) => (
         <p class="warning" key={`lv-${w}`}>
           {w}
@@ -475,7 +488,7 @@ export function ReportsView({ onOpenDaybook }: { onOpenDaybook: (items: QueryIte
                     <button type="button" class="link-btn" tabIndex={-1} onClick={() => openRow(r)}>
                       {r.name}
                     </button>
-                    {r.notInTally && <span class="rp-tag" title="Only entries not pushed yet use this ledger">{r.id === "__unclassified__" ? "needs a ledger" : "not in Tally"}</span>}
+                    {r.notInTally && <span class="rp-tag" title="Only entries not pushed yet use this ledger">{r.id === "__unclassified__" ? "needs a ledger" : r.id === "__earlier_pl__" ? "earlier years" : "not in Tally"}</span>}
                   </td>
                   <td class="num">{balance(r.f.opening, rupee)}</td>
                   <Money v={r.f.dr} part={showPart && basis === "projected" ? r.f.npDr : 0} />
@@ -496,13 +509,6 @@ export function ReportsView({ onOpenDaybook }: { onOpenDaybook: (items: QueryIte
               </tr>
             </tfoot>
           </table>
-          {!group && view === "groups" && (totals.dr !== totals.cr || totals.opening !== 0) && (
-            <p class="warning small">
-              {totals.dr !== totals.cr
-                ? `Debits and credits differ by ${rupee(totals.dr - totals.cr)} — some vouchers or entries may not have been read.`
-                : `The openings don't net to zero (${balance(totals.opening, rupee)}) — Tally's opening difference, or ledgers Tally didn't list.`}
-            </p>
-          )}
         </div>
       )}
 

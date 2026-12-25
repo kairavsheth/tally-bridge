@@ -10,7 +10,7 @@ use tauri::State;
 
 use crate::db;
 use crate::error::{Error, Result};
-use crate::models::{LedgerVoucherReport, ReportArgs, TallyVoucher, TrialBalanceReport, UnpushedSpan};
+use crate::models::{LedgerVoucherReport, ReportArgs, TallyLedger, TallyVoucher, TrialBalanceReport, UnpushedSpan};
 use crate::reports::{self, Posting, TallyLedgerFigures};
 use crate::state::AppState;
 
@@ -31,20 +31,48 @@ fn check_period(from: NaiveDate, to: NaiveDate) -> Result<()> {
 struct TallySide {
     figures: Vec<TallyLedgerFigures>,
     parents: HashMap<String, String>,
+    /// Tally's IsRevenue per group (only groups it sent one for).
+    natures: HashMap<String, bool>,
     vouchers: Vec<TallyVoucher>,
     year_start: NaiveDate,
     books_from: Option<NaiveDate>,
 }
 
+/// Every ledger with its balance at the close of `d` (Tally's sign) in
+/// `closing_balance`. Before the books begin an as-of read has nothing to go
+/// on, so the ledger masters' opening balances stand in.
+async fn ledgers_at(state: &AppState, company: &str, d: NaiveDate, books_from: Option<NaiveDate>) -> Result<Vec<TallyLedger>> {
+    if books_from.is_some_and(|b| d < b) {
+        let mut ledgers = state.tally.fetch_ledgers(company).await?;
+        if ledgers.is_empty() {
+            return Err(Error::Tally("Tally sent no ledgers for the company".into()));
+        }
+        for l in &mut ledgers {
+            l.closing_balance = Some(l.opening_balance.unwrap_or(0));
+        }
+        Ok(ledgers)
+    } else {
+        state.tally.ledgers_as_of(company, d).await
+    }
+}
+
+fn balances(ls: &[TallyLedger]) -> HashMap<&str, i64> {
+    ls.iter().map(|l| (l.guid.as_str(), l.closing_balance.unwrap_or(0))).collect()
+}
+
 async fn read_tally(state: &AppState, company: &str, from: NaiveDate, to: NaiveDate) -> Result<TallySide> {
     let live = state.tally.resolve_company(company).await?;
-    let year_start = reports::year_start(from, live.books_from);
-    let before = state.tally.ledgers_as_of(company, from - Duration::days(1)).await?;
-    let at_end = state.tally.ledgers_as_of(company, to).await?;
-    let groups = state.tally.fetch_account_groups(company).await?;
+    let books = live.books_from;
+    let year_start = reports::year_start(from, books);
+    let day = Duration::days(1);
+    let before = ledgers_at(state, company, from - day, books).await?;
+    let at_end = ledgers_at(state, company, to, books).await?;
+    let at_year_start =
+        if year_start < from { Some(ledgers_at(state, company, year_start - day, books).await?) } else { None };
+    let groups = state.tally.fetch_group_natures(company).await?;
     let vouchers = state.tally.fetch_vouchers(company, year_start, to).await?;
-    let end: HashMap<&str, i64> =
-        at_end.iter().map(|l| (l.guid.as_str(), l.closing_balance.unwrap_or(0))).collect();
+    let end = balances(&at_end);
+    let ys = at_year_start.as_deref().map(balances);
     // Tally's sign is debit-negative; the report's is debit-positive.
     let figures = before
         .iter()
@@ -55,10 +83,12 @@ async fn read_tally(state: &AppState, company: &str, from: NaiveDate, to: NaiveD
             parent: reports::clean_parent(l.parent.as_deref().unwrap_or("")),
             balance_before: -l.closing_balance.unwrap_or(0),
             balance_at_end: -end.get(l.guid.as_str()).copied().unwrap_or(0),
+            balance_year_start: ys.as_ref().map(|m| -m.get(l.guid.as_str()).copied().unwrap_or(0)),
         })
         .collect();
-    let parents = groups.iter().map(|g| (g.name.clone(), reports::clean_parent(g.parent.as_deref().unwrap_or("")))).collect();
-    Ok(TallySide { figures, parents, vouchers, year_start, books_from: live.books_from })
+    let parents = groups.iter().map(|g| (g.name.clone(), g.parent.clone())).collect();
+    let natures = groups.iter().filter_map(|g| g.revenue.map(|r| (g.name.clone(), r))).collect();
+    Ok(TallySide { figures, parents, natures, vouchers, year_start, books_from: books })
 }
 
 /// When the cached masters stand in for Tally (Tally down): no figures, but
@@ -77,7 +107,24 @@ fn cached_side(conn: &rusqlite::Connection, company: &str, from: NaiveDate) -> R
             ..Default::default()
         })
         .collect();
-    Ok(TallySide { figures, parents, vouchers: Vec::new(), year_start: reports::year_start(from, None), books_from: None })
+    Ok(TallySide {
+        figures,
+        parents,
+        natures: HashMap::new(),
+        vouchers: Vec::new(),
+        year_start: reports::year_start(from, None),
+        books_from: None,
+    })
+}
+
+const PUSHED_MEANWHILE: &str =
+    "A push to Tally finished while the report was being read, so an entry may be counted twice or not at all. Refresh (Ctrl+R).";
+
+/// Did an entry that was unpushed when the postings were read get pushed
+/// before Tally answered (it may now be in both)?
+fn pushed_meanwhile(state: &AppState, company: &str, to: NaiveDate, postings: &[Posting]) -> Result<bool> {
+    let now = with_db(state, |conn| db::reports::unpushed_ids(conn, company, to))?;
+    Ok(postings.iter().any(|p| !now.contains(&p.entry_id)))
 }
 
 fn tally_down(e: &Error) -> String {
@@ -91,38 +138,76 @@ fn tally_down(e: &Error) -> String {
 pub async fn report_trial_balance(state: State<'_, AppState>, args: ReportArgs) -> Result<TrialBalanceReport> {
     let ReportArgs { company, from, to } = args;
     check_period(from, to)?;
-    let (postings, trade_groups, company_name) = with_db(&state, |conn| {
-        Ok((
-            db::reports::unpushed_postings(conn, &company, to)?,
-            db::reports::unpushed_trade_groups(conn, &company, from, to)?,
-            db::reports::company_name(conn, &company),
-        ))
-    })?;
     let mut warnings = Vec::new();
-    let (side, tally_ok) = match read_tally(&state, &company, from, to).await {
-        Ok(s) => (s, true),
-        Err(e) => {
-            warnings.push(tally_down(&e));
-            (with_db(&state, |conn| cached_side(conn, &company, from))?, false)
+    let mut attempt = 0;
+    let (postings, trade_groups, company_name, side, tally_ok) = loop {
+        let (postings, trade_groups, company_name) = with_db(&state, |conn| {
+            Ok((
+                db::reports::unpushed_postings(conn, &company, to)?,
+                db::reports::unpushed_trade_groups(conn, &company, from, to)?,
+                db::reports::company_name(conn, &company),
+            ))
+        })?;
+        match read_tally(&state, &company, from, to).await {
+            Ok(s) => {
+                if pushed_meanwhile(&state, &company, to, &postings)? {
+                    attempt += 1;
+                    if attempt < 2 {
+                        continue; // read both again
+                    }
+                    warnings.push(PUSHED_MEANWHILE.to_string());
+                }
+                break (postings, trade_groups, company_name, s, true);
+            }
+            Err(e) => {
+                warnings.push(tally_down(&e));
+                let side = with_db(&state, |conn| cached_side(conn, &company, from))?;
+                break (postings, trade_groups, company_name, side, false);
+            }
         }
     };
     let inputs = reports::Inputs {
         tally: &side.figures,
         parents: &side.parents,
+        natures: &side.natures,
         vouchers: &side.vouchers,
         postings: &postings,
         from,
         to,
         year_start: side.year_start,
     };
-    let (ledgers, unknown) = reports::build_ledgers(&inputs);
+    let reports::Built { rows: ledgers, unknown, early_mismatched } = reports::build_ledgers(&inputs);
     let mismatched = if tally_ok { reports::mismatched(&ledgers) } else { Vec::new() };
     if !mismatched.is_empty() {
         warnings.push(format!(
-            "Tally's own closing balance doesn't equal opening + debit − credit for {} ledger(s): {}. Some of its vouchers may not have been read (for example invoice-mode sales).",
+            "Tally's own closing balance doesn't equal opening + debit − credit for {} ledger(s): {}. Some of its vouchers in the period weren't read, so these ledgers' figures (and the income / expense heads on the other side) may be wrong.",
             mismatched.len(),
             mismatched.join(", ")
         ));
+    }
+    if tally_ok && !early_mismatched.is_empty() {
+        warnings.push(format!(
+            "Tally's balances from {} to {} don't agree with the vouchers it sent for {} ledger(s): {}. Vouchers before the period weren't all read, so income and expense openings may be short.",
+            side.year_start.format("%d %b %Y"),
+            (from - Duration::days(1)).format("%d %b %Y"),
+            early_mismatched.len(),
+            early_mismatched.join(", ")
+        ));
+    }
+    if tally_ok {
+        let (n, named) = reports::unbalanced(&side.vouchers, side.year_start, to);
+        if n > 0 {
+            warnings.push(format!(
+                "{n} of Tally's vouchers don't balance as read (a line whose ledger or amount couldn't be read, e.g. a foreign-currency amount): {}{}. Their ledgers' figures may be wrong.",
+                named.join(", "),
+                if n > named.len() { format!(" and {} more", n - named.len()) } else { String::new() }
+            ));
+        }
+        if side.natures.is_empty() {
+            warnings.push(
+                "Tally didn't say which groups hold income and expense heads, so they are judged by their primary group's name (a group you created yourself may be treated as a balance-sheet group).".into(),
+            );
+        }
     }
     if !unknown.is_empty() {
         warnings.push(format!("Tally's vouchers name ledgers its ledger list doesn't have: {}.", unknown.join(", ")));
@@ -174,11 +259,11 @@ pub async fn report_ledger_vouchers(
     to: NaiveDate,
 ) -> Result<LedgerVoucherReport> {
     check_period(from, to)?;
-    let postings = with_db(&state, |conn| db::reports::unpushed_postings(conn, &company, to))?;
-    let mut lines = reports::unpushed_lines(&postings, &ledger_guid, from, to);
+    let mut postings = with_db(&state, |conn| db::reports::unpushed_postings(conn, &company, to))?;
     let mut warnings = Vec::new();
     let mut tally_ok = false;
-    if ledger_guid != reports::UNCLASSIFIED {
+    let mut tally_lines = Vec::new();
+    if ledger_guid != reports::UNCLASSIFIED && ledger_guid != reports::EARLIER_PL {
         let read = async {
             let ledgers = state.tally.ledgers_as_of(&company, to).await?;
             let Some(name) = ledgers.iter().find(|l| l.guid == ledger_guid).map(|l| l.name.clone()) else {
@@ -190,7 +275,12 @@ pub async fn report_ledger_vouchers(
         match read.await {
             Ok(Some(t)) => {
                 tally_ok = true;
-                lines.extend(t);
+                tally_lines = t;
+                if pushed_meanwhile(&state, &company, to, &postings)? {
+                    // Pushed before Tally was read: it is in Tally's lines now.
+                    postings = with_db(&state, |conn| db::reports::unpushed_postings(conn, &company, to))?;
+                    warnings.push(PUSHED_MEANWHILE.to_string());
+                }
             }
             Ok(None) => {
                 tally_ok = true;
@@ -199,6 +289,8 @@ pub async fn report_ledger_vouchers(
             Err(e) => warnings.push(tally_down(&e)),
         }
     }
+    let mut lines = reports::unpushed_lines(&postings, &ledger_guid, from, to);
+    lines.extend(tally_lines);
     lines.sort_by_key(|l| (l.date, l.source != "tally"));
     Ok(LedgerVoucherReport { tally_ok, warnings, lines })
 }

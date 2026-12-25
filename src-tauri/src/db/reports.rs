@@ -43,6 +43,18 @@ fn voucher_type(dl: bool, cl: bool) -> &'static str {
     }
 }
 
+/// Ids of `company`'s unpushed entries dated on or before `to` (to notice a
+/// push that finished while a report was being read).
+pub fn unpushed_ids(conn: &Connection, company: &str, to: NaiveDate) -> Result<HashSet<i64>> {
+    let sql = format!(
+        "SELECT e.id FROM ledger_entries e JOIN statements s ON s.id = e.statement_id
+         WHERE {ACTIVE_UNPUSHED} AND e.entry_date <= ?2"
+    );
+    let mut st = conn.prepare(&sql)?;
+    let ids = st.query_map(params![company, to], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+    Ok(ids)
+}
+
 /// Unpushed postings of `company` dated on or before `to`.
 pub fn unpushed_postings(conn: &Connection, company: &str, to: NaiveDate) -> Result<Vec<Posting>> {
     let sql = format!(

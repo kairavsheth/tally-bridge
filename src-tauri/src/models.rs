@@ -3064,6 +3064,9 @@ pub struct TallyVoucher {
     pub number: String,
     pub narration: String,
     pub lines: Vec<TallyVoucherLine>,
+    /// Lines whose amount couldn't be read (e.g. a foreign-currency form).
+    #[serde(default)]
+    pub unread_lines: u32,
 }
 
 /// One ledger line of a [`TallyVoucher`] (paise, Tally's sign).

@@ -473,7 +473,27 @@ impl TallyClient {
     pub async fn ledgers_as_of(&self, company_guid: &str, as_of: chrono::NaiveDate) -> Result<Vec<TallyLedger>> {
         let company = self.company_name_for_read(company_guid).await?;
         let response = self.post_xml(super::xml::ledgers_request_as_of(&company, as_of)).await?;
-        super::xml::parse_ledgers(&response)
+        let ledgers = super::xml::parse_ledgers(&response)?;
+        // A company always has ledgers (Cash, Profit & Loss A/c): an empty
+        // list is a refusal or a reply that isn't Tally's.
+        if ledgers.is_empty() {
+            let why = super::xml::masters_reply_error(&response).unwrap_or_else(|| "it sent no ledgers".into());
+            return Err(Error::Tally(format!("the ledger list for {company} as of {}: {why}", as_of.format("%d %b %Y"))));
+        }
+        Ok(ledgers)
+    }
+
+    /// Account groups with Tally's IsRevenue (the reports). An empty list is
+    /// an error: every company has Tally's reserved groups.
+    pub async fn fetch_group_natures(&self, company_guid: &str) -> Result<Vec<super::xml::GroupNature>> {
+        let company = self.company_name_for_read(company_guid).await?;
+        let response = self.post_xml(super::xml::group_natures_request(&company)).await?;
+        let groups = super::xml::parse_group_natures(&response)?;
+        if groups.is_empty() {
+            let why = super::xml::masters_reply_error(&response).unwrap_or_else(|| "it sent no groups".into());
+            return Err(Error::Tally(format!("the group list for {company}: {why}")));
+        }
+        Ok(groups)
     }
 
     /// A company's vouchers dated `from ..= to` with their ledger lines (the

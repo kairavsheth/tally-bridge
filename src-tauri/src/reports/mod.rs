@@ -31,6 +31,13 @@ use crate::models::{ReportGroup, ReportLedger, ReportSums, ReportVoucherLine, Ta
 pub const UNCLASSIFIED: &str = "__unclassified__";
 pub const UNCLASSIFIED_NAME: &str = "Not classified";
 
+/// The pseudo-ledger holding unpushed income / expense postings of earlier
+/// financial years: they sit in the Profit & Loss A/c by the period's start
+/// (their bank side is in the balance-sheet openings), so the openings still
+/// net to zero.
+pub const EARLIER_PL: &str = "__earlier_pl__";
+pub const EARLIER_PL_NAME: &str = "Profit & Loss A/c (not pushed, earlier years)";
+
 /// Tally's primary groups whose ledgers are income / expense heads (the
 /// reserved names and Tally's alternative spellings).
 const REVENUE_PRIMARY: &[&str] = &[
@@ -101,16 +108,31 @@ pub fn primary_of(group: &str, parents: &HashMap<String, String>) -> String {
     cur
 }
 
-/// Does a ledger under `group` hold an income / expense head?
-pub fn is_revenue(group: &str, parents: &HashMap<String, String>) -> bool {
+/// Does a ledger under `group` hold an income / expense head? Tally's own
+/// IsRevenue of the group (or its nearest ancestor that has one) decides;
+/// without one, the primary group's name.
+pub fn is_revenue(group: &str, parents: &HashMap<String, String>, natures: &HashMap<String, bool>) -> bool {
+    let mut cur = group.to_string();
+    let mut seen = HashSet::new();
+    loop {
+        if let Some(&r) = natures.get(&cur) {
+            return r;
+        }
+        match parents.get(&cur) {
+            Some(p) if !p.is_empty() && seen.insert(cur.clone()) => cur = p.clone(),
+            _ => break,
+        }
+    }
     let primary = primary_of(group, parents).to_lowercase();
     REVENUE_PRIMARY.contains(&primary.as_str())
 }
 
 /// Tally's movement per ledger name: `(before, dr, cr)` where `before` is the
-/// net of vouchers dated `year_start ..< from` (only an income / expense head
-/// uses it) and `dr` / `cr` are the period's. Vouchers outside
-/// `year_start ..= to` are ignored (Tally may send more than asked).
+/// net of vouchers dated `year_start ..< from` (an income / expense head's
+/// opening; the early self-check of a balance-sheet ledger) and `dr` / `cr`
+/// are the period's. A ledger on both sides of one voucher is netted within
+/// that voucher, as Tally does. Vouchers outside `year_start ..= to` are
+/// ignored (Tally may send more than asked).
 pub fn tally_movement(
     vouchers: &[TallyVoucher],
     year_start: NaiveDate,
@@ -122,15 +144,22 @@ pub fn tally_movement(
         if v.date < year_start || v.date > to {
             continue;
         }
+        // Net per ledger within the voucher (Tally's sign: negative = debit).
+        let mut net: Vec<(&str, i64)> = Vec::new();
         for l in &v.lines {
-            // Tally's sign: negative = debit.
-            let e = out.entry(l.ledger.clone()).or_default();
+            match net.iter_mut().find(|(n, _)| *n == l.ledger) {
+                Some(e) => e.1 += l.amount,
+                None => net.push((&l.ledger, l.amount)),
+            }
+        }
+        for (ledger, amount) in net {
+            let e = out.entry(ledger.to_string()).or_default();
             if v.date < from {
-                e.0 -= l.amount;
-            } else if l.amount < 0 {
-                e.1 += -l.amount;
+                e.0 -= amount;
+            } else if amount < 0 {
+                e.1 += -amount;
             } else {
-                e.2 += l.amount;
+                e.2 += amount;
             }
         }
     }
@@ -139,7 +168,8 @@ pub fn tally_movement(
 
 /// Sum unpushed postings per ledger GUID for `from ..= to`. A posting before
 /// the period goes into `before` — for an income / expense head only when it
-/// is on or after `year_start`. Postings after `to` are ignored. Returns
+/// is on or after `year_start`; an earlier one goes into [`EARLIER_PL`]'s
+/// `before`. Postings after `to` are ignored. Returns
 /// (every unpushed entry, reviewed entries only).
 pub fn unpushed_sums(
     postings: &[Posting],
@@ -155,11 +185,13 @@ pub fn unpushed_sums(
             continue;
         }
         let add = |m: &mut HashMap<String, ReportSums>| {
+            if p.date < year_start && revenue(&p.ledger_guid) {
+                m.entry(EARLIER_PL.to_string()).or_default().before += p.dr - p.cr;
+                return;
+            }
             let s = m.entry(p.ledger_guid.clone()).or_default();
             if p.date < from {
-                if !revenue(&p.ledger_guid) || p.date >= year_start {
-                    s.before += p.dr - p.cr;
-                }
+                s.before += p.dr - p.cr;
             } else {
                 s.dr += p.dr;
                 s.cr += p.cr;
@@ -184,12 +216,17 @@ pub struct TallyLedgerFigures {
     pub balance_before: i64,
     /// Balance at the close of `to`, debit-positive.
     pub balance_at_end: i64,
+    /// Balance at the close of `year_start − 1`, debit-positive, when the
+    /// period starts after the year start (the early self-check).
+    pub balance_year_start: Option<i64>,
 }
 
 /// Everything [`build_ledgers`] combines.
 pub struct Inputs<'a> {
     pub tally: &'a [TallyLedgerFigures],
     pub parents: &'a HashMap<String, String>,
+    /// Tally's IsRevenue per group name (empty when not read).
+    pub natures: &'a HashMap<String, bool>,
     pub vouchers: &'a [TallyVoucher],
     pub postings: &'a [Posting],
     pub from: NaiveDate,
@@ -197,19 +234,37 @@ pub struct Inputs<'a> {
     pub year_start: NaiveDate,
 }
 
+/// What [`build_ledgers`] found.
+#[derive(Debug, Default)]
+pub struct Built {
+    pub rows: Vec<ReportLedger>,
+    /// Voucher ledger names Tally's ledger list doesn't have.
+    pub unknown: Vec<String>,
+    /// Balance-sheet ledgers whose balance at `from − 1` isn't the one at
+    /// `year_start − 1` plus the vouchers read in between — so vouchers before
+    /// the period are missing, and the income / expense openings are short.
+    pub early_mismatched: Vec<String>,
+}
+
 /// The report's ledger rows (Tally's ledgers, plus any ledger only unpushed
-/// entries name, plus [`UNCLASSIFIED`] when needed), and the voucher ledger
-/// names Tally didn't list.
-pub fn build_ledgers(i: &Inputs) -> (Vec<ReportLedger>, Vec<String>) {
+/// entries name, plus [`UNCLASSIFIED`] / [`EARLIER_PL`] when needed), the
+/// voucher ledger names Tally didn't list, and the early self-check.
+pub fn build_ledgers(i: &Inputs) -> Built {
     let movement = tally_movement(i.vouchers, i.year_start, i.from, i.to);
     let by_guid: HashMap<&str, &TallyLedgerFigures> = i.tally.iter().map(|l| (l.guid.as_str(), l)).collect();
-    let revenue_guid = |g: &str| by_guid.get(g).is_some_and(|l| is_revenue(&l.parent, i.parents));
+    let revenue_guid = |g: &str| by_guid.get(g).is_some_and(|l| is_revenue(&l.parent, i.parents, i.natures));
     let (all, rev) = unpushed_sums(i.postings, i.from, i.to, i.year_start, revenue_guid);
 
     let mut rows = Vec::new();
+    let mut early_mismatched = Vec::new();
     for l in i.tally {
-        let revenue = is_revenue(&l.parent, i.parents);
+        let revenue = is_revenue(&l.parent, i.parents, i.natures);
         let (before, dr, cr) = movement.get(&l.name).copied().unwrap_or_default();
+        if let (false, Some(b)) = (revenue, l.balance_year_start) {
+            if b + before != l.balance_before {
+                early_mismatched.push(l.name.clone());
+            }
+        }
         let opening = if revenue { before } else { l.balance_before };
         rows.push(ReportLedger {
             guid: l.guid.clone(),
@@ -250,10 +305,40 @@ pub fn build_ledgers(i: &Inputs) -> (Vec<ReportLedger>, Vec<String>) {
             ..Default::default()
         });
     }
+    if let Some(sums) = all.get(EARLIER_PL).filter(|s| s.before != 0) {
+        rows.push(ReportLedger {
+            guid: EARLIER_PL.into(),
+            name: EARLIER_PL_NAME.into(),
+            in_tally: false,
+            unpushed: sums.clone(),
+            reviewed: rev.get(EARLIER_PL).cloned().unwrap_or_default(),
+            ..Default::default()
+        });
+    }
     let listed: HashSet<&str> = i.tally.iter().map(|l| l.name.as_str()).collect();
     let mut unknown: Vec<String> = movement.keys().filter(|n| !listed.contains(n.as_str())).cloned().collect();
     unknown.sort();
-    (rows, unknown)
+    early_mismatched.sort();
+    Built { rows, unknown, early_mismatched }
+}
+
+/// Vouchers dated `from ..= to` that don't net to zero, or have a line whose
+/// amount couldn't be read: `(how many, a few of them described)`.
+pub fn unbalanced(vouchers: &[TallyVoucher], from: NaiveDate, to: NaiveDate) -> (usize, Vec<String>) {
+    let bad: Vec<&TallyVoucher> = vouchers
+        .iter()
+        .filter(|v| v.date >= from && v.date <= to)
+        .filter(|v| v.unread_lines > 0 || v.lines.iter().map(|l| l.amount).sum::<i64>() != 0)
+        .collect();
+    let named = bad
+        .iter()
+        .take(5)
+        .map(|v| {
+            let no = if v.number.is_empty() { String::new() } else { format!(" #{}", v.number) };
+            format!("{} {}{}", v.voucher_type, v.date.format("%d %b %Y"), no).trim().to_string()
+        })
+        .collect();
+    (bad.len(), named)
 }
 
 /// Ledgers whose Tally balance at the period's end isn't opening + debit −
@@ -356,6 +441,7 @@ mod tests {
             number: "1".into(),
             narration: String::new(),
             lines: lines.iter().map(|(l, a)| TallyVoucherLine { ledger: l.to_string(), amount: *a }).collect(),
+            unread_lines: 0,
         }
     }
 
@@ -389,16 +475,33 @@ mod tests {
     #[test]
     fn revenue_follows_the_primary_group() {
         let p = parents();
-        assert!(is_revenue("Household", &p));
-        assert!(is_revenue("Indirect Expenses", &p));
-        assert!(!is_revenue("Bank Accounts", &p));
-        assert!(!is_revenue("Unknown Group", &p));
+        let none = HashMap::new();
+        assert!(is_revenue("Household", &p, &none));
+        assert!(is_revenue("Indirect Expenses", &p, &none));
+        assert!(!is_revenue("Bank Accounts", &p, &none));
+        assert!(!is_revenue("Unknown Group", &p, &none));
         assert_eq!(primary_of("Bank Accounts", &p), "Current Assets");
         // A loop doesn't hang.
         let mut l = HashMap::new();
         l.insert("A".to_string(), "B".to_string());
         l.insert("B".to_string(), "A".to_string());
         let _ = primary_of("A", &l);
+    }
+
+    #[test]
+    fn tallys_is_revenue_beats_the_group_name() {
+        let mut p = parents();
+        p.insert("Pocket Money".into(), String::new()); // a user's own primary group
+        p.insert("Kids".into(), "Pocket Money".into());
+        p.insert("Office Costs".into(), String::new()); // "Indirect Expenses", renamed
+        let natures: HashMap<String, bool> =
+            [("Pocket Money", true), ("Office Costs", true), ("Bank Accounts", false)].iter().map(|(a, b)| (a.to_string(), *b)).collect();
+        assert!(is_revenue("Kids", &p, &natures)); // the nearest ancestor's flag
+        assert!(is_revenue("Office Costs", &p, &natures));
+        assert!(!is_revenue("Bank Accounts", &p, &natures));
+        // A group Tally sent no flag for falls back to the name.
+        assert!(is_revenue("Household", &p, &natures));
+        assert!(!is_revenue("Pocket Money", &p, &HashMap::new()));
     }
 
     #[test]
@@ -423,9 +526,32 @@ mod tests {
     }
 
     #[test]
+    fn movement_nets_a_ledger_on_both_sides_of_one_voucher() {
+        let vs = vec![v(d(2026, 12, 2), &[("Bank", -300), ("Bank", 100), ("Food", 200)])];
+        let m = tally_movement(&vs, d(2026, 4, 1), d(2026, 12, 1), d(2026, 12, 31));
+        assert_eq!(m["Bank"], (0, 200, 0));
+        assert_eq!(m["Food"], (0, 0, 200));
+    }
+
+    #[test]
+    fn unbalanced_counts_vouchers_that_dont_net_or_have_unread_lines() {
+        let mut odd = v(d(2026, 12, 4), &[("Bank", -100), ("Food", 100)]);
+        odd.unread_lines = 1;
+        let vs = vec![
+            v(d(2026, 12, 2), &[("Bank", -100), ("Food", 100)]),
+            v(d(2026, 12, 3), &[("Party", -118)]), // invoice line not read
+            odd,
+            v(d(2026, 3, 3), &[("Party", -1)]), // outside
+        ];
+        let (n, named) = unbalanced(&vs, d(2026, 4, 1), d(2026, 12, 31));
+        assert_eq!(n, 2);
+        assert_eq!(named, vec!["Payment 03 Dec 2026 #1".to_string(), "Payment 04 Dec 2026 #1".to_string()]);
+    }
+
+    #[test]
     fn unpushed_before_period_counts_for_balance_sheet_only_this_year_for_revenue() {
         let ps = vec![
-            post(1, d(2026, 3, 1), "food", 70, 0, true), // last year, revenue: dropped
+            post(1, d(2026, 3, 1), "food", 70, 0, true), // last year, revenue: to the P&L A/c row
             post(1, d(2026, 3, 1), "bank", 0, 70, true), // last year, balance sheet: kept
             post(2, d(2026, 11, 1), "food", 30, 0, false),
             post(3, d(2026, 12, 5), "food", 10, 0, true),
@@ -436,10 +562,18 @@ mod tests {
         assert_eq!(all["food"], ReportSums { before: 30, dr: 10, cr: 0, count: 1 });
         assert_eq!(all["bank"], ReportSums { before: -70, dr: 0, cr: 10, count: 1 });
         assert_eq!(rev["food"], ReportSums { before: 0, dr: 10, cr: 0, count: 1 });
+        assert_eq!(all[EARLIER_PL], ReportSums { before: 70, ..Default::default() });
     }
 
     fn tl(guid: &str, name: &str, parent: &str, before: i64, end: i64) -> TallyLedgerFigures {
-        TallyLedgerFigures { guid: guid.into(), name: name.into(), parent: parent.into(), balance_before: before, balance_at_end: end }
+        TallyLedgerFigures {
+            guid: guid.into(),
+            name: name.into(),
+            parent: parent.into(),
+            balance_before: before,
+            balance_at_end: end,
+            balance_year_start: None,
+        }
     }
 
     #[test]
@@ -460,9 +594,10 @@ mod tests {
             post(10, d(2026, 12, 11), UNCLASSIFIED, 15, 0, false),
             post(10, d(2026, 12, 11), "g-bank", 0, 15, false),
         ];
-        let i = Inputs { tally: &tally, parents: &p, vouchers: &vs, postings: &ps, from: d(2026, 12, 1), to: d(2026, 12, 31), year_start: d(2026, 4, 1) };
-        let (rows, unknown) = build_ledgers(&i);
+        let i = Inputs { tally: &tally, parents: &p, natures: &HashMap::new(), vouchers: &vs, postings: &ps, from: d(2026, 12, 1), to: d(2026, 12, 31), year_start: d(2026, 4, 1) };
+        let Built { rows, unknown, early_mismatched } = build_ledgers(&i);
         assert!(unknown.is_empty());
+        assert!(early_mismatched.is_empty());
         let r = |g: &str| rows.iter().find(|x| x.guid == g).unwrap().clone();
         let bank = r("g-bank");
         assert_eq!((bank.tally_opening, bank.tally_dr, bank.tally_cr), (1000, 0, 200));
@@ -494,8 +629,8 @@ mod tests {
         let p = parents();
         let tally = vec![tl("g-bank", "HDFC Bank", "Bank Accounts", 0, 0)];
         let vs = vec![v(d(2026, 12, 2), &[("Ghost", -200), ("HDFC Bank", 200)])];
-        let i = Inputs { tally: &tally, parents: &p, vouchers: &vs, postings: &[], from: d(2026, 12, 1), to: d(2026, 12, 31), year_start: d(2026, 4, 1) };
-        let (_, unknown) = build_ledgers(&i);
+        let i = Inputs { tally: &tally, parents: &p, natures: &HashMap::new(), vouchers: &vs, postings: &[], from: d(2026, 12, 1), to: d(2026, 12, 31), year_start: d(2026, 4, 1) };
+        let unknown = build_ledgers(&i).unknown;
         assert_eq!(unknown, vec!["Ghost".to_string()]);
     }
 
@@ -503,11 +638,41 @@ mod tests {
     fn ledger_only_unpushed_entries_name_is_listed_once() {
         let p = parents();
         let ps = vec![post(1, d(2026, 12, 5), "g-gone", 10, 0, false), post(2, d(2026, 12, 6), "g-gone", 5, 0, false)];
-        let i = Inputs { tally: &[], parents: &p, vouchers: &[], postings: &ps, from: d(2026, 12, 1), to: d(2026, 12, 31), year_start: d(2026, 4, 1) };
-        let (rows, _) = build_ledgers(&i);
+        let i = Inputs { tally: &[], parents: &p, natures: &HashMap::new(), vouchers: &[], postings: &ps, from: d(2026, 12, 1), to: d(2026, 12, 31), year_start: d(2026, 4, 1) };
+        let rows = build_ledgers(&i).rows;
         assert_eq!(rows.len(), 1);
         assert!(!rows[0].in_tally);
         assert_eq!(rows[0].unpushed.dr, 15);
+    }
+
+    #[test]
+    fn early_check_flags_vouchers_missing_before_the_period() {
+        let p = parents();
+        // Bank: 500 at 31 Mar, 400 at 30 Nov; the vouchers read in between
+        // only move it by −50, so 50 is missing.
+        let mut bank = tl("g-bank", "HDFC Bank", "Bank Accounts", 400, 400);
+        bank.balance_year_start = Some(500);
+        let mut ok = tl("g-cash", "Cash", "Current Assets", 100, 100);
+        ok.balance_year_start = Some(100);
+        let tally = vec![bank, ok];
+        let vs = vec![v(d(2026, 6, 1), &[("Food", -50), ("HDFC Bank", 50)])];
+        let i = Inputs { tally: &tally, parents: &p, natures: &HashMap::new(), vouchers: &vs, postings: &[], from: d(2026, 12, 1), to: d(2026, 12, 31), year_start: d(2026, 4, 1) };
+        assert_eq!(build_ledgers(&i).early_mismatched, vec!["HDFC Bank".to_string()]);
+    }
+
+    #[test]
+    fn earlier_year_unpushed_revenue_gets_its_own_row() {
+        let p = parents();
+        let tally = vec![tl("g-bank", "HDFC Bank", "Bank Accounts", 0, 0), tl("g-food", "Food", "Household", 0, 0)];
+        let ps = vec![post(1, d(2026, 2, 1), "g-food", 70, 0, true), post(1, d(2026, 2, 1), "g-bank", 0, 70, true)];
+        let i = Inputs { tally: &tally, parents: &p, natures: &HashMap::new(), vouchers: &[], postings: &ps, from: d(2026, 12, 1), to: d(2026, 12, 31), year_start: d(2026, 4, 1) };
+        let rows = build_ledgers(&i).rows;
+        let pl = rows.iter().find(|r| r.guid == EARLIER_PL).unwrap();
+        assert_eq!(pl.name, EARLIER_PL_NAME);
+        assert_eq!(pl.unpushed.before, 70);
+        // The openings net to zero.
+        let net: i64 = rows.iter().map(|r| r.tally_opening + r.unpushed.before).sum();
+        assert_eq!(net, 0);
     }
 
     #[test]
