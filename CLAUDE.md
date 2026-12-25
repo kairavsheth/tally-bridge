@@ -1924,8 +1924,14 @@ Done — voucher generation & push (the **Push to Tally** screen, **Alt+P**):
   reaches Tally blank; a cross-posting mirror carries its source's original).
 - **`push_summary(cutoff?)`** (`commands::vouchers`) drives the home/summary
   page: per bank account it reports statement coverage (interior gaps + short
-  coverage vs. the cutoff), the closing balance per imported statements vs. the
-  Tally book balance (for manual matching), and entry readiness counts, plus
+  coverage vs. the cutoff), a **balance check** — the latest statement's
+  closing (`store::statement_closing`: its last row's running balance, read
+  from the top when the file lists newest first) vs **Tally after the push** =
+  Tally's book balance now + `net_pending` of every unpushed entry (whatever the
+  cutoff); before a push the raw balances always differ by exactly the pending
+  net, so the column reads "Will match after push" and only a gap that remains
+  after the push is a ⚠ (balances re-read live on load and after a push by
+  `refresh_push_balances`, else the cache) — and entry readiness counts, plus
   **per-company** readiness (`companies: PushCompanyStatus[]`). Push is
   **hard-gated per company**: a company pushes on its own (`push_vouchers(cutoff,
   company)`) once its in-scope entries are all valid — no incomplete (a

@@ -2200,13 +2200,24 @@ pub struct PushAccountStatus {
     pub confirmed_gaps: Vec<ConfirmedGap>,
     /// The latest imported statement reaches at least the cutoff date.
     pub covered_to_cutoff: bool,
-    /// Closing balance per the imported statements as of the cutoff: the
-    /// running balance of the last active entry on/before the cutoff. The user
-    /// matches this against the actual statement they open alongside.
+    /// Closing balance printed on the latest imported statement (its last
+    /// row's running balance), whatever the cutoff.
     pub computed_closing: Option<i64>,
-    /// The Tally book (closing) balance, negated into the statement's sign
-    /// convention (positive = funds available), for reference.
+    /// The Tally book (closing) balance now, negated into the statement's sign
+    /// convention (positive = funds available).
     pub tally_closing_balance: Option<i64>,
+    /// Net of the account's active, not-yet-pushed entries (deposit positive),
+    /// whatever the cutoff — what a full push adds to Tally's balance.
+    #[serde(default)]
+    pub pending_net: i64,
+    /// What Tally will hold once every pending entry is pushed
+    /// (`tally_closing_balance + pending_net`): the figure that should equal
+    /// `computed_closing`. A gap here is a real difference.
+    #[serde(default)]
+    pub tally_after_push: Option<i64>,
+    /// When the Tally balance was last read from Tally (cache time).
+    #[serde(default)]
+    pub tally_balance_at: Option<NaiveDateTime>,
     /// Active, in-scope entries up to the cutoff.
     pub total: i64,
     /// Entries ready to push (valid, both sides set, not a potential transfer).

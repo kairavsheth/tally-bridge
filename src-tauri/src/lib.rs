@@ -162,6 +162,7 @@ pub fn run() {
             commands::group_roles::get_group_roles,
             commands::group_roles::set_group_roles,
             commands::vouchers::push_summary,
+            commands::vouchers::refresh_push_balances,
             commands::vouchers::push_vouchers,
             commands::trade_vouchers::trade_push_overview,
             commands::trade_vouchers::push_trade_vouchers,

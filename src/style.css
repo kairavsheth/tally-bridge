@@ -5108,6 +5108,12 @@ body.col-resizing * {
 .verdict.bad {
   color: #b00020;
 }
+.verdict-sub {
+  display: block;
+  font-weight: 400;
+  font-size: 0.85em;
+  color: #57606a;
+}
 button.push-badge.link,
 button.push-card.link {
   font: inherit;

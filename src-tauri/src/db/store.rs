@@ -3063,6 +3063,37 @@ fn cutoff_param(cutoff: Option<chrono::NaiveDate>) -> String {
 /// Whole-book push readiness, per bank account, up to an optional cutoff date.
 /// Pure read; the command layer turns this into the home/summary screen and
 /// uses `ready_to_push` to gate the Push button.
+/// The closing balance printed on an account's latest imported statement:
+/// the running balance of its last row in date order. Every row of the
+/// statement counts (a skipped duplicate or a contra's superseded side is
+/// still a printed row), and a statement listed newest-first is read from its
+/// top. `None` when the statement carries no running balances.
+pub fn statement_closing(conn: &Connection, bank_guid: &str) -> Result<Option<i64>> {
+    let latest: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM statements
+             WHERE bank_ledger_guid = ?1 AND voided = 0
+               AND file_hash NOT LIKE '__generated__:%'
+             ORDER BY to_date DESC, id DESC LIMIT 1",
+            [bank_guid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(stmt_id) = latest else { return Ok(None) };
+    let mut q = conn.prepare(
+        "SELECT entry_date, running_balance FROM ledger_entries
+         WHERE statement_id = ?1 AND is_mirror = 0 ORDER BY id",
+    )?;
+    let rows: Vec<(chrono::NaiveDate, Option<i64>)> = q
+        .query_map([stmt_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    let (Some(first), Some(last)) = (rows.first(), rows.last()) else { return Ok(None) };
+    let newest_first = first.0 > last.0;
+    let last_day = rows.iter().map(|r| r.0).max();
+    let on_last_day = rows.iter().filter(|r| Some(r.0) == last_day && r.1.is_some());
+    Ok(if newest_first { on_last_day.map(|r| r.1).next() } else { on_last_day.map(|r| r.1).next_back() }.flatten())
+}
+
 pub fn push_summary(conn: &Connection, cutoff: Option<chrono::NaiveDate>) -> Result<PushSummary> {
     let cut = cutoff_param(cutoff);
 
@@ -3084,14 +3115,20 @@ pub fn push_summary(conn: &Connection, cutoff: Option<chrono::NaiveDate>) -> Res
     let total_to_review = unreviewed.len() as i64;
 
     for (guid, company) in accounts {
-        let (name, tally_closing) = conn
+        let (name, tally_closing, tally_balance_at) = conn
             .query_row(
-                "SELECT name, closing_balance FROM tally_ledgers WHERE guid = ?1",
+                "SELECT name, closing_balance, fetched_at FROM tally_ledgers WHERE guid = ?1",
                 [&guid],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, Option<chrono::NaiveDateTime>>(2)?,
+                    ))
+                },
             )
             .optional()?
-            .unwrap_or((guid.clone(), None));
+            .unwrap_or((guid.clone(), None, None));
         let account_tail = ledger_account_digits(conn, &guid)?
             .map(|d| d[d.len().saturating_sub(4)..].to_string());
 
@@ -3123,19 +3160,14 @@ pub fn push_summary(conn: &Connection, cutoff: Option<chrono::NaiveDate>) -> Res
             },
         )?;
 
-        // Closing per imported statements: last active entry's running balance.
-        let computed_closing: Option<i64> = conn
-            .query_row(
-                "SELECT e.running_balance FROM ledger_entries e
-                 JOIN statements s ON s.id = e.statement_id
-                 WHERE s.bank_ledger_guid = ?1 AND e.deleted = 0 AND e.is_mirror = 0
-                   AND (?2 = '' OR e.entry_date <= ?2)
-                 ORDER BY e.entry_date DESC, e.id DESC LIMIT 1",
-                params![guid, cut],
-                |r| r.get::<_, Option<i64>>(0),
-            )
-            .optional()?
-            .flatten();
+        // The balance check: the latest statement's closing vs what Tally will
+        // hold once every pending entry is pushed (today's book balance + the
+        // net of the unpushed entries). Before a push the two raw balances
+        // always differ by exactly the pending net, which is not a problem.
+        let computed_closing = statement_closing(conn, &guid)?;
+        let pending_net = net_pending(conn, &guid, None)?;
+        let tally_balance = tally_closing.map(|b| -b);
+        let tally_after_push = tally_balance.map(|b| b + pending_net);
 
         let covered_to_cutoff = match (cutoff, statement_to) {
             (Some(c), Some(to)) => to >= c,
@@ -3172,8 +3204,11 @@ pub fn push_summary(conn: &Connection, cutoff: Option<chrono::NaiveDate>) -> Res
             confirmed_gaps,
             covered_to_cutoff,
             computed_closing,
-            // Negate the book balance into the statement's sign convention.
-            tally_closing_balance: tally_closing.map(|b| -b),
+            // Negated into the statement's sign convention.
+            tally_closing_balance: tally_balance,
+            pending_net,
+            tally_after_push,
+            tally_balance_at,
             total,
             ready,
             incomplete,
@@ -3799,6 +3834,63 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(deleted, 1);
         assert_eq!(comment.as_deref(), Some("duplicate of January import"));
+    }
+
+    #[test]
+    fn push_balance_check_counts_unpushed_entries() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        // Tally holds ₹1,000 in the bank (a debit, so negative) before any push.
+        let bank = crate::models::TallyLedger { closing_balance: Some(-100_000), ..ledger("bank-guid-1", "A Bank", "Bank Accounts") };
+        crate::db::cache::upsert_ledgers(&conn, "Demo Co", &[bank]).unwrap();
+        let with_bal = |amount, p: &str, k: &str, bal| ConfirmRow { running_balance: Some(bal), ..row(amount, p, k) };
+        save_import(
+            &mut conn,
+            &bank_args(
+                "bank-guid-1",
+                "A Bank",
+                "h-bal",
+                vec![with_bal(50_000, "SALARY", "k1", 150_000), with_bal(-20_000, "RENT", "k2", 130_000)],
+            ),
+            &[],
+        )
+        .unwrap();
+
+        // Before the push the raw balances differ by the pending net, but Tally
+        // after the push lands exactly on the statement's closing.
+        let a = &push_summary(&conn, None).unwrap().accounts[0];
+        assert_eq!(a.computed_closing, Some(130_000));
+        assert_eq!(a.tally_closing_balance, Some(100_000));
+        assert_eq!(a.pending_net, 30_000);
+        assert_eq!(a.tally_after_push, Some(130_000));
+
+        // A cutoff before the last row doesn't move the check.
+        let a = &push_summary(&conn, NaiveDate::from_ymd_opt(2026, 4, 30)).unwrap().accounts[0];
+        assert_eq!((a.computed_closing, a.tally_after_push), (Some(130_000), Some(130_000)));
+
+        // After the push Tally holds it all and nothing is pending.
+        conn.execute("UPDATE ledger_entries SET tally_voucher_id = 'TALLYBRIDGE-' || id", []).unwrap();
+        conn.execute("UPDATE tally_ledgers SET closing_balance = -130000 WHERE guid = 'bank-guid-1'", []).unwrap();
+        let a = &push_summary(&conn, None).unwrap().accounts[0];
+        assert_eq!((a.pending_net, a.tally_after_push), (0, Some(130_000)));
+    }
+
+    #[test]
+    fn statement_closing_reads_a_newest_first_statement_from_the_top() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        let on = |day, amount, p: &str, k: &str, bal| ConfirmRow {
+            txn_date: NaiveDate::from_ymd_opt(2026, 5, day).unwrap(),
+            running_balance: Some(bal),
+            ..row(amount, p, k)
+        };
+        // Listed newest first: the closing is the top row.
+        save_import(
+            &mut conn,
+            &args(vec![on(3, -20_000, "RENT", "k2", 130_000), on(1, 50_000, "SALARY", "k1", 150_000)]),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(statement_closing(&conn, "bank-guid-1").unwrap(), Some(130_000));
+        assert_eq!(statement_closing(&conn, "no-such-ledger").unwrap(), None);
     }
 
     #[test]

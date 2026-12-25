@@ -39,6 +39,56 @@ pub async fn push_summary(
     store::push_summary(conn, cutoff)
 }
 
+/// Re-read the ledgers (so the closing balances) of every company with an
+/// imported statement from Tally, for the push screen's balance check — the
+/// cache is otherwise up to a day old, and a push leaves it holding the
+/// balances from before the push. Best effort: a company Tally can't answer
+/// for keeps its cached balances and comes back as a warning.
+#[tauri::command]
+pub async fn refresh_push_balances(state: State<'_, AppState>) -> Result<Vec<String>> {
+    let companies: Vec<String> = {
+        let guard = state.db.lock().unwrap();
+        let conn = guard
+            .as_ref()
+            .ok_or_else(|| Error::Auth("database is locked".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT company FROM statements
+             WHERE file_hash NOT LIKE '__generated__:%' AND voided = 0",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    let mut warnings = Vec::new();
+    for company in companies {
+        match state.tally.fetch_ledgers(&company).await {
+            Ok(ledgers) => {
+                let guard = state.db.lock().unwrap();
+                if let Some(conn) = guard.as_ref() {
+                    cache::upsert_ledgers(conn, &company, &ledgers)?;
+                }
+            }
+            Err(e) => {
+                let name = {
+                    let guard = state.db.lock().unwrap();
+                    guard
+                        .as_ref()
+                        .and_then(|c| {
+                            c.query_row("SELECT name FROM tally_companies WHERE guid = ?1", [&company], |r| {
+                                r.get::<_, String>(0)
+                            })
+                            .ok()
+                        })
+                        .unwrap_or_else(|| company.clone())
+                };
+                warnings.push(format!(
+                    "{name}: couldn't read balances from Tally ({e}); showing the last balances read"
+                ));
+            }
+        }
+    }
+    Ok(warnings)
+}
+
 /// Whether a ledger is "money" (cash, or a non-OD bank) per its cached group
 /// roles — the voucher-type input. Unknown ledgers are not money.
 fn ledger_is_money(conn: &rusqlite::Connection, guid: Option<&str>) -> Result<bool> {

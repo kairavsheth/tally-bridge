@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { DateInput } from "../../components/DateInput";
-import { endOfLastMonthIso, formatDate, rupee, todayIso } from "../../lib/format";
-import { pushSummary, pushVouchers } from "../../lib/ipc";
+import { endOfLastMonthIso, formatDate, formatDateTime, rupee, signedRupee, todayIso } from "../../lib/format";
+import { pushSummary, pushVouchers, refreshPushBalances } from "../../lib/ipc";
 import type { QueryItem as BankQueryItem } from "../bank/filterQuery";
 import { requestIntercompanyCheck } from "../../lib/intercompanyMonitor";
 import type { PushAccountStatus, PushSummary, VoucherResult } from "../../lib/types";
@@ -12,25 +12,58 @@ import { companyName } from "../../lib/companies";
 const review = (value: string): BankQueryItem => ({ field: "review", op: "eq", key: null, value, negate: false });
 const clause = (field: string, value: string): BankQueryItem => ({ field, op: "eq", key: null, value, negate: false });
 
-/** The statements' closing vs Tally's book balance as one verdict. Both are
- *  in the statement's sign convention (the backend negates Tally's), so
- *  equal means they agree — no Dr/Cr to compare by eye. */
-function BalanceVerdict({ a }: { a: PushAccountStatus }) {
-  if (a.computedClosing == null || a.tallyClosingBalance == null) {
-    return <span class="hints" title="One of the two balances isn't known (no statement, or Tally unreachable)">—</span>;
+/** A balance (may be negative, e.g. an overdraft) / a net movement. */
+const bal = (p: number) => (p < 0 ? "−" : "") + rupee(p);
+const net = (p: number) => signedRupee(p, p >= 0);
+
+/** The statement's closing vs what Tally will hold once this account's
+ *  pending entries are pushed. Before a push Tally's own balance always
+ *  differs by exactly those entries, which is normal, so that is never shown
+ *  as a problem; only a gap that remains after the push is. All figures are
+ *  in the statement's sign convention (the backend negates Tally's). */
+function BalanceVerdict({ a, checking }: { a: PushAccountStatus; checking: boolean }) {
+  if (a.computedClosing == null || a.tallyAfterPush == null || a.tallyClosingBalance == null) {
+    const why =
+      a.computedClosing == null
+        ? "The statement has no running balance to compare"
+        : "Tally's balance for this account isn't known (Tally unreachable?)";
+    return <span class="hints" title={why}>—</span>;
   }
-  const diff = a.computedClosing - a.tallyClosingBalance;
-  const title = `Statements: ${rupee(a.computedClosing)} · Tally: ${rupee(a.tallyClosingBalance)} (Tally's balance is today's; the statements' is as of the date above)`;
+  const read = a.tallyBalanceAt ? ` (read from Tally ${formatDateTime(a.tallyBalanceAt + "Z")})` : "";
+  const lines =
+    `Statement closing: ${bal(a.computedClosing)}\n` +
+    `Tally now: ${bal(a.tallyClosingBalance)}${read}\n` +
+    `Waiting to push: ${net(a.pendingNet)}\n` +
+    `Tally after the push: ${bal(a.tallyAfterPush)}`;
+  const diff = a.computedClosing - a.tallyAfterPush;
   if (Math.abs(diff) < 1) {
+    const pending = Math.abs(a.pendingNet) >= 1;
     return (
-      <span class="verdict ok" title={title}>
-        ✓ matches · {rupee(a.computedClosing)}
+      <span class="verdict ok" title={lines}>
+        {pending ? "✓ Will match after push" : "✓ Matches Tally"}
+        <span class="verdict-sub">
+          {pending
+            ? `${net(a.pendingNet)} to push → ${bal(a.computedClosing)}`
+            : bal(a.computedClosing)}
+        </span>
       </span>
     );
   }
   return (
-    <span class="verdict bad" title={title}>
-      ✗ differs by {rupee(diff)}
+    <span
+      class="verdict bad"
+      title={
+        lines +
+        `\n\nAfter pushing everything, Tally would still be ${rupee(diff)} away from the statement. ` +
+        "Usual causes: an entry deleted or skipped that really happened, a voucher entered directly in Tally " +
+        "for this account, or a statement that is missing." +
+        (checking ? " (Still re-reading Tally's balance…)" : "")
+      }
+    >
+      ⚠ Off by {rupee(diff)} after push
+      <span class="verdict-sub">
+        Statement {bal(a.computedClosing)} · Tally after push {bal(a.tallyAfterPush)}
+      </span>
     </span>
   );
 }
@@ -91,6 +124,22 @@ export function VouchersView({
   const [error, setError] = useState<string | null>(null);
   const [pushing, setPushing] = useState(false);
   const [results, setResults] = useState<VoucherResult[] | null>(null);
+  // Re-reading the balances from Tally (the cache can be a day old, and a push
+  // leaves it holding the pre-push balances).
+  const [checking, setChecking] = useState(false);
+  const [balanceWarnings, setBalanceWarnings] = useState<string[]>([]);
+
+  const refreshBalances = async (date: string) => {
+    setChecking(true);
+    try {
+      setBalanceWarnings(await refreshPushBalances());
+      setSummary(await pushSummary(date || null));
+    } catch (e) {
+      setBalanceWarnings([`Couldn't read balances from Tally (${String(e)}); showing the last balances read`]);
+    } finally {
+      setChecking(false);
+    }
+  };
 
   const load = async (date: string) => {
     setLoading(true);
@@ -116,6 +165,8 @@ export function VouchersView({
         const d = defaultCutoff(first);
         setCutoff(d);
         setSummary(await pushSummary(d));
+        setLoading(false);
+        await refreshBalances(d);
       } catch (e) {
         setError(String(e));
       } finally {
@@ -160,6 +211,7 @@ export function VouchersView({
       const res = await pushVouchers(cutoff, company);
       setResults(res);
       await load(cutoff); // pushed entries drop out of the summary
+      await refreshBalances(cutoff); // Tally's balances now include the push
     } catch (e) {
       setError(String(e));
     } finally {
@@ -219,9 +271,9 @@ export function VouchersView({
             </div>
           </div>
 
-          {summary.warnings.length > 0 && (
+          {summary.warnings.length + balanceWarnings.length > 0 && (
             <ul class="push-warnings">
-              {summary.warnings.map((w, i) => (
+              {[...summary.warnings, ...balanceWarnings].map((w, i) => (
                 <li key={i}>⚠ {w}</li>
               ))}
             </ul>
@@ -233,7 +285,9 @@ export function VouchersView({
                 <th>Company</th>
                 <th>Account</th>
                 <th>Coverage</th>
-                <th>Balance vs Tally</th>
+                <th title="The statement's closing balance against what Tally will hold once this account's waiting entries are pushed">
+                  Balance after push{checking && <span class="hints"> · checking Tally…</span>}
+                </th>
                 <th>Status</th>
                 <th class="num">To push</th>
               </tr>
@@ -270,7 +324,7 @@ export function VouchersView({
                     )}
                   </td>
                   <td>
-                    <BalanceVerdict a={a} />
+                    <BalanceVerdict a={a} checking={checking} />
                   </td>
                   <td>{readiness(a, onOpenDaybook)}</td>
                   <td class="num">{a.toPush}</td>

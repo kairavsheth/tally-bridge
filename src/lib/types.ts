@@ -974,10 +974,16 @@ export interface PushAccountStatus {
   /** Gaps confirmed to have had no transactions (can be undone). */
   confirmedGaps: ConfirmedGap[];
   coveredToCutoff: boolean;
-  /** Closing per imported statements as of the cutoff (paise, statement sign). */
+  /** Closing printed on the latest imported statement (paise, statement sign). */
   computedClosing: number | null;
-  /** Tally book balance, negated into the statement's sign convention (paise). */
+  /** Tally book balance now, negated into the statement's sign convention (paise). */
   tallyClosingBalance: number | null;
+  /** Net of the account's unpushed entries (deposit positive), whatever the cutoff. */
+  pendingNet: number;
+  /** Tally's balance once every pending entry is pushed; should equal computedClosing. */
+  tallyAfterPush: number | null;
+  /** When the Tally balance was last read from Tally. */
+  tallyBalanceAt: string | null;
   total: number;
   ready: number;
   incomplete: number;

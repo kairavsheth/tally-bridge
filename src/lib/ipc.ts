@@ -479,6 +479,12 @@ export function pushSummary(cutoff?: string | null): Promise<PushSummary> {
   return invoke("push_summary", { cutoff: cutoff ?? null });
 }
 
+/** Re-read the bank balances from Tally for the push screen's balance check;
+ *  returns a warning per company Tally couldn't answer for. */
+export function refreshPushBalances(): Promise<string[]> {
+  return invoke("refresh_push_balances");
+}
+
 /**
  * Create vouchers in Tally for every ready entry on/before `cutoff`,
  * chronologically. Resumable: each created voucher is acknowledged in the DB
