@@ -14,6 +14,13 @@ import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { lockDatabase } from "./ipc";
 
+/**
+ * A side-by-side test build (`npm run tauri build -- --config
+ * src-tauri/tauri.test.conf.json`, docs/test-builds.md) never updates itself:
+ * the release feed carries the real app, whose installer would replace it.
+ */
+export const IS_TEST_BUILD = import.meta.env.VITE_BUILD_CHANNEL === "test";
+
 export const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const FIRST_CHECK_DELAY_MS = 20 * 1000;
 const AUTO_KEY = "app.autoUpdateCheck";
@@ -74,6 +81,7 @@ export function setAutoCheck(on: boolean) {
 
 /** Ask the release feed for a newer version (coalesces concurrent calls). */
 export function checkForUpdate(): Promise<void> {
+  if (IS_TEST_BUILD) return Promise.resolve();
   if (inFlight) return inFlight;
   if (state.installing) return Promise.resolve();
   update({ checking: true, error: null });
@@ -90,7 +98,7 @@ export function checkForUpdate(): Promise<void> {
 /** Download, close the database, install and restart. */
 export async function installUpdate(): Promise<void> {
   const u = state.update;
-  if (!u || state.installing) return;
+  if (IS_TEST_BUILD || !u || state.installing) return;
   update({ installing: { done: 0, total: null, stage: "downloading" }, error: null });
   let locked = false;
   try {
@@ -141,6 +149,7 @@ export function startUpdateMonitor(): () => void {
   getVersion()
     .then((v) => update({ current: v }))
     .catch(() => undefined);
+  if (IS_TEST_BUILD) return () => undefined;
   const tick = () => {
     if (autoCheckEnabled()) checkForUpdate();
   };

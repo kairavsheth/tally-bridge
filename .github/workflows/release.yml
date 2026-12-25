@@ -5,6 +5,12 @@
 # doesn't bump the version still builds (and keeps the installers as a
 # workflow artifact) but publishes nothing.
 #
+# Only `main` publishes. Started by hand on any other branch (Actions › Build &
+# release › Run workflow), it builds the side-by-side **test** variant
+# (src-tauri/tauri.test.conf.json: its own app id, data folder and name, no
+# updater) and keeps it as a workflow artifact — never a release, so the
+# installed apps' updater can't pick it up. See docs/test-builds.md.
+#
 # Releases are published to this (public) repo. Each release carries
 # `latest.json`, the feed the in-app updater reads (`plugins.updater.endpoints`
 # in tauri.conf.json). Secrets needed — see docs/updates.md:
@@ -50,6 +56,7 @@ jobs:
       # Updater bundles must be signed, and the app must carry the matching
       # public key — fail early with a clear message rather than mid-build.
       - name: Check updater signing setup
+        if: github.ref == 'refs/heads/main'
         shell: bash
         run: |
           if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
@@ -67,7 +74,11 @@ jobs:
         run: |
           version=$(node -p "require('./src-tauri/tauri.conf.json').version")
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          if gh release view "v$version" >/dev/null 2>&1; then
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "Not main ($GITHUB_REF) — test build only, nothing is published."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "test=true" >> "$GITHUB_OUTPUT"
+          elif gh release view "v$version" >/dev/null 2>&1; then
             echo "Release v$version already exists — build only."
             echo "publish=false" >> "$GITHUB_OUTPUT"
           else
@@ -76,7 +87,7 @@ jobs:
 
       # Vendored OpenSSL (SQLCipher) needs Perl: the runner's Strawberry Perl.
       - name: Build and publish release
-        if: steps.version.outputs.publish == 'true'
+        if: steps.version.outputs.publish == 'true' && github.ref == 'refs/heads/main'
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -91,12 +102,20 @@ jobs:
           uploadUpdaterJson: true
 
       - name: Build only
-        if: steps.version.outputs.publish != 'true'
+        if: steps.version.outputs.publish != 'true' && steps.version.outputs.test != 'true'
         run: npm run tauri build
+
+      # Unsigned for the updater on purpose: a test build never updates itself.
+      - name: Build the side-by-side test variant
+        if: steps.version.outputs.test == 'true'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ""
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: npm run tauri build -- --config src-tauri/tauri.test.conf.json
 
       - uses: actions/upload-artifact@v4
         with:
-          name: tally-bridge-${{ steps.version.outputs.version }}-windows
+          name: tally-bridge-${{ steps.version.outputs.version }}-windows${{ steps.version.outputs.test == 'true' && '-test' || '' }}
           path: |
             src-tauri/target/release/bundle/msi/*.msi
             src-tauri/target/release/bundle/nsis/*.exe

@@ -38,7 +38,7 @@ import { HomeView } from "./features/home/HomeView";
 import { StatementsView } from "./features/import/StatementsView";
 import { PhoneTransactionsView } from "./features/mobile/PhoneTransactionsView";
 import { refreshAttention, sectionBadges, startAttentionMonitor, useAttention } from "./lib/attention";
-import { dismissUpdate, startUpdateMonitor, useUpdater } from "./lib/updater";
+import { dismissUpdate, IS_TEST_BUILD, startUpdateMonitor, useUpdater } from "./lib/updater";
 
 /** Pages of the four sections. */
 type Screen =
@@ -399,7 +399,7 @@ export function App() {
   return (
     <div class="tally-app" tabindex={-1}>
       <header class="titlebar">
-        <span class="title-brand">TALLY&nbsp;BRIDGE</span>
+        <span class="title-brand">TALLY&nbsp;BRIDGE{IS_TEST_BUILD && <span class="title-test"> · TEST BUILD</span>}</span>
         <span class="title-sep">
           {currentSection.items.length > 1 ? `${currentSection.label} › ${current.label}` : current.label}
         </span>
