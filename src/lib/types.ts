@@ -2145,3 +2145,76 @@ export interface TradeToolCheck {
   /** A test run happened (vs only the command line described). */
   tested: boolean;
 }
+
+// --- Reports (read-only; mirrors models.rs Report*) -------------------------
+
+/** Unpushed movement of one ledger, paise, debit-positive. */
+export interface ReportSums {
+  before: number;
+  dr: number;
+  cr: number;
+  count: number;
+}
+
+export interface ReportLedger {
+  guid: string;
+  name: string;
+  parent: string;
+  inTally: boolean;
+  revenue: boolean;
+  tallyOpening: number;
+  tallyDr: number;
+  tallyCr: number;
+  tallyClosingCheck: number | null;
+  unpushed: ReportSums;
+  reviewed: ReportSums;
+}
+
+export interface ReportGroup {
+  name: string;
+  parent: string;
+}
+
+export interface TrialBalanceReport {
+  company: string;
+  companyName: string;
+  from: string | null;
+  to: string | null;
+  yearStart: string | null;
+  tallyOk: boolean;
+  tallyReadAt: string;
+  warnings: string[];
+  groups: ReportGroup[];
+  ledgers: ReportLedger[];
+  unpushedCount: number;
+  unreviewedCount: number;
+  unclassifiedCount: number;
+  unpushedTradeGroups: number;
+  mismatched: string[];
+}
+
+export interface ReportVoucherLine {
+  date: string | null;
+  source: "tally" | "unpushed";
+  entryId: number | null;
+  voucherType: string;
+  voucherNo: string;
+  particulars: string;
+  narration: string;
+  dr: number;
+  cr: number;
+  reviewed: boolean;
+  status: string;
+}
+
+export interface LedgerVoucherReport {
+  tallyOk: boolean;
+  warnings: string[];
+  lines: ReportVoucherLine[];
+}
+
+export interface UnpushedSpan {
+  from: string | null;
+  to: string | null;
+  count: number;
+}

@@ -24,6 +24,7 @@ import { BankImportPage } from "./features/import/BankImportPage";
 import { PassbookEntryView } from "./features/passbook/PassbookEntryView";
 import { SplitwiseImportView } from "./features/splitwise/SplitwiseImportView";
 import { AuditView } from "./features/audit/AuditView";
+import { ReportsView } from "./features/reports/ReportsView";
 import { ManualTradeEntryView } from "./features/trades/ManualTradeEntryView";
 import { statementClause, type QueryItem as BankQueryItem } from "./features/bank/filterQuery";
 import { TradeImportView } from "./features/trades/TradeImportView";
@@ -54,10 +55,11 @@ type Screen =
   | "tradeClassify"
   | "corporateActions"
   | "tradeVouchers"
+  | "reports"
   | "audit"
   | "settings";
 
-type SectionId = "home" | "bank" | "trades" | "audit" | "settings";
+type SectionId = "home" | "bank" | "trades" | "reports" | "settings";
 
 interface MenuItem {
   id: Screen;
@@ -127,7 +129,21 @@ const SECTIONS: Section[] = [
       { id: "tradeVouchers", label: "Push to Tally", access: "u" },
     ],
   },
-  { id: "audit", label: "Audit", ctrl: "3", icon: "A", items: [{ id: "audit", label: "Audit", access: "", parked: true }] },
+  {
+    id: "reports",
+    label: "Reports",
+    ctrl: "3",
+    icon: "R",
+    items: [
+      {
+        id: "reports",
+        label: "Trial balance",
+        access: "y",
+        hint: "↑/↓ row · Enter open group / ledger / entry · Esc back · B basis · V reviewed only · Ctrl+R re-read Tally",
+      },
+      { id: "audit", label: "Audit", access: "", parked: true },
+    ],
+  },
   {
     id: "settings",
     label: "Settings",
@@ -168,7 +184,7 @@ export function App() {
     home: "home",
     bank: "import",
     trades: "trades",
-    audit: "audit",
+    reports: "reports",
     settings: "settings",
   });
   /** Settings' open section (deep links: alerts → Intercompany, Alt+M → devices). */
@@ -603,6 +619,7 @@ export function App() {
           )}
           {screen === "corporateActions" && <CorporateActionsView onOpenPush={() => go("tradeVouchers")} />}
           {screen === "tradeVouchers" && <TradeVouchersView />}
+          {screen === "reports" && <ReportsView onOpenDaybook={openDaybook} />}
           {screen === "audit" && <AuditView />}
           {screen === "settings" && <SettingsView section={settingsSection} onSection={setSettingsSection} onOpenPhoneTxns={openPhone} />}
         </main>

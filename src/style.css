@@ -5368,3 +5368,29 @@ button.push-card.link:disabled {
 .splitwise-screen .segmented { align-self: flex-start; }
 .splitwise-screen .grid-wrap { min-height: 180px; }
 .sw-howto .help-body { max-height: 30vh; overflow: auto; }
+
+/* --- Reports (Trial Balance / Group Summary / Ledger Vouchers) ----------- */
+.reports-screen { display: flex; flex-direction: column; gap: 6px; min-height: 0; }
+.reports-controls { display: flex; flex-wrap: wrap; gap: 12px 18px; align-items: flex-end; }
+.reports-controls kbd { font-size: 10px; padding: 0 4px; border: 1px solid #c9cfd2; border-radius: 3px; color: #56636a; }
+.reports-check { display: flex; align-items: center; gap: 6px; padding-bottom: 6px; }
+.reports-strip { margin: 4px 0; color: #4a5a62; font-size: 13px; }
+.reports-crumbs { margin-top: 6px; font-size: 14px; }
+.reports-crumbs .link-btn { font-weight: 600; }
+.reports-period { color: #56636a; }
+.reports-table { width: 100%; max-width: 1100px; }
+.reports-table th.rp-name, .reports-table td.rp-name { text-align: left; min-width: 260px; }
+.reports-table tbody tr { cursor: default; }
+.reports-table tbody tr.active, .reports-table tbody tr:focus { background: #fff4c8; outline: none; }
+.reports-table tr.rp-group td.rp-name .link-btn { font-weight: 700; }
+.reports-table tr.rp-ledger td.rp-name .link-btn { padding-left: 14px; font-weight: 400; }
+.reports-table td.rp-closing { font-weight: 600; }
+.reports-table tfoot tr.rp-total td { border-top: 2px solid #3b4a52; font-weight: 700; }
+.reports-table tr.rp-opening td { color: #4a5a62; font-style: italic; }
+.reports-table tr.rp-unpushed { background: #f3f8ff; }
+.rp-part { font-size: 11px; color: #2f6fb0; }
+.rp-tag { margin-left: 8px; font-size: 11px; padding: 0 6px; border-radius: 8px; background: #e8eef3; color: #3b4a52; white-space: nowrap; }
+.rp-tag.st-check { background: #fff1d6; color: #7a5200; }
+.rp-tag.st-needs-ledger { background: #fde4e1; color: #8a1c10; }
+.rp-tag.st-done { background: #e2f3e6; color: #1f6a35; }
+.rp-narration { font-size: 12px; color: #56636a; }
