@@ -539,7 +539,12 @@ pub async fn confirm_import(
     // Anchor the expected opening on the first kept row (see `anchor_point`).
     let point =
         anchor_point(args.rows.iter().map(|r| (r.txn_date, r.amount, r.skip)));
-    let anchor = opening_anchor(&state, &args.company, &args.bank_ledger_guid, point.from_date).await;
+    // A Splitwise import has no balances to chain (the preview skips Tally too).
+    let anchor = if args.file_hash.starts_with(crate::ingest::splitwise::HASH_PREFIX) {
+        OpeningAnchor { book: None, before: None, warning: None }
+    } else {
+        opening_anchor(&state, &args.company, &args.bank_ledger_guid, point.from_date).await
+    };
 
     let mut guard = state.db.lock().unwrap();
     let conn = guard

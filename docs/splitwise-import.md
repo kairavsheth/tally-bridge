@@ -71,6 +71,7 @@ Paid and share are not printed separately, only their difference.
 | Exactly one member positive (one payer) | the payer paid the whole cost → share = paid − net (`expense`, or `notInvolved` when 0) |
 | Several payers, you not positive | assumed you paid nothing → share = −net (note says so) |
 | Several payers, you among them | **Type your share** — Review is blocked until typed |
+| A refund (negative cost) | worked out as the mirror of an expense; your share is negative and books as a deposit back onto the Splitwise ledger |
 | Every net zero | `notInvolved` (type a share if it was yours) |
 | Settle-up | left out — the bank has it |
 | Other currency than the file's main one | left out — Tally Bridge books rupees |

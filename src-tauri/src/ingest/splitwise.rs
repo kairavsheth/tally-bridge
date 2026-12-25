@@ -186,6 +186,16 @@ pub enum Inference {
 }
 
 pub fn infer(cost: i64, nets: &[i64], me: usize) -> Inference {
+    // A refund (negative cost) is the mirror of an expense: whoever got the
+    // money back is the "payer". Infer it as the expense and flip the result.
+    if cost < 0 {
+        let flipped: Vec<i64> = nets.iter().map(|n| -n).collect();
+        return match infer(-cost, &flipped, me) {
+            Inference::Known { paid, share } => Inference::Known { paid: -paid, share: -share },
+            Inference::AssumedNothingPaid { share } => Inference::AssumedNothingPaid { share: -share },
+            other => other,
+        };
+    }
     let mine = nets[me];
     let payers: Vec<usize> = (0..nets.len()).filter(|&i| nets[i] > 0).collect();
     match payers.as_slice() {
@@ -196,7 +206,7 @@ pub fn infer(cost: i64, nets: &[i64], me: usize) -> Inference {
         [p] => {
             let paid = if *p == me { cost } else { 0 };
             let share = paid - mine;
-            if (cost >= 0 && (share < 0 || share > cost)) || (cost < 0 && (share > 0 || share < cost)) {
+            if share < 0 || share > cost {
                 Inference::Unknown
             } else {
                 Inference::Known { paid, share }
@@ -290,12 +300,22 @@ pub fn analyse(
                 (None, Inference::Known { paid, share: 0 }) => (
                     Some(0),
                     "notInvolved",
-                    if paid > 0 { "You paid for others — no share of yours".into() } else { "Not your expense".into() },
+                    if paid != 0 { "Paid or refunded for others — no share of yours".into() } else { "Not your expense".into() },
                 ),
                 (None, Inference::Known { paid, share }) => (
                     Some(share),
                     "expense",
-                    if paid > 0 {
+                    if r.cost < 0 {
+                        if paid < 0 {
+                            format!(
+                                "Refund of {} came to you; your share of it is {}",
+                                decimal(-paid),
+                                decimal(-share)
+                            )
+                        } else {
+                            format!("Refund to someone else; your share of it is {}", decimal(-share))
+                        }
+                    } else if paid > 0 {
                         format!(
                             "You paid {}; the others owe you {}, so your share is {}",
                             decimal(paid),
@@ -652,4 +672,69 @@ mod tests {
         assert_eq!(money("abc"), None);
         assert_eq!(money("1.234"), None);
     }
+
+    #[test]
+    fn a_refund_is_the_mirror_of_an_expense() {
+        // Asha got a 600 refund back, split three ways: everyone's share is −200.
+        let nets = [-40_000, 20_000, 20_000];
+        assert_eq!(infer(-60_000, &nets, 0), Inference::Known { paid: -60_000, share: -20_000 });
+        assert_eq!(infer(-60_000, &nets, 1), Inference::Known { paid: 0, share: -20_000 });
+        let text = "Date,Description,Category,Cost,Currency,Asha Rao,Ravi Iyer,Neel Shah\r\n\r\n\
+2026-12-01,Dinner,Dining out,3000.00,INR,2000.00,-1000.00,-1000.00\r\n\
+2026-12-04,Dinner refund,Dining out,-600.00,INR,-400.00,200.00,200.00\r\n";
+        let f = parse(text).unwrap();
+        let a = analyse(&f, 1, None, &[]).unwrap();
+        assert_eq!(a.shares_total, 100_000 - 20_000);
+        let st = build(&a).unwrap();
+        // The refund share is a deposit back onto the Splitwise ledger.
+        assert_eq!(st.transactions.iter().map(|t| t.amount).collect::<Vec<_>>(), vec![-100_000, 20_000]);
+        // Asha: paid 3,000 and got 600 back; shares 1,000 − 200.
+        let a = analyse(&f, 0, None, &[]).unwrap();
+        assert_eq!(a.paid_total, 300_000 - 60_000);
+        assert_eq!(a.shares_total, 80_000);
+        assert_eq!(a.paid_total - a.shares_total, a.total_balance);
+    }
+
+    #[test]
+    fn reads_crlf_files_without_a_bom_or_totals_row() {
+        let text = "Date,Description,Category,Cost,Currency,\"Rao, Asha\",Ravi Iyer\r\n\r\n\
+2026-12-01,\"Cafe \"\"Blue\"\", Goa\",Dining out,1000.00,INR,500.00,-500.00\r\n";
+        let f = parse(text).unwrap();
+        assert_eq!(f.members, vec!["Rao, Asha", "Ravi Iyer"]);
+        assert_eq!(f.rows[0].description, "Cafe \"Blue\", Goa");
+        let a = analyse(&f, 1, None, &[]).unwrap();
+        assert_eq!(a.shares_total, 50_000);
+        // No totals row: the balance is the sum of the nets.
+        assert_eq!(a.total_balance, -50_000);
+    }
+
+    #[test]
+    fn a_settle_up_between_others_is_not_yours() {
+        let f = parse(SAMPLE).unwrap();
+        let a = analyse(&f, 2, None, &[]).unwrap(); // Neel: not in "Ravi paid Asha"
+        let pay = a.rows.iter().find(|r| r.description.contains("paid")).unwrap();
+        assert_eq!(pay.kind, "settlement");
+        assert_eq!(a.settlements_net, 0);
+    }
+
+    #[test]
+    fn a_newer_export_repeats_the_old_rows_with_the_same_identity() {
+        let f = parse(SAMPLE).unwrap();
+        let typed = [SplitwiseShareOverride { line: 5, share: 200_000 }];
+        let old = build(&analyse(&f, 1, None, &typed).unwrap()).unwrap();
+        let newer_text = SAMPLE.replace(
+            "\n\n2026-12-23,Total balance",
+            "\n2026-12-20,Lunch,Dining out,600.00,INR,-200.00,400.00,-200.00\n\n2026-12-24,Total balance",
+        );
+        let f2 = parse(&newer_text).unwrap();
+        let newer = build(&analyse(&f2, 1, None, &typed).unwrap()).unwrap();
+        let ko = crate::ingest::dedupe::compute("sw", &old.transactions);
+        let kn = crate::ingest::dedupe::compute("sw", &newer.transactions);
+        let old_keys: Vec<_> = ko.iter().map(|k| k.dedupe_key.clone()).collect();
+        let fresh: Vec<_> = kn.iter().filter(|k| !old_keys.contains(&k.dedupe_key)).collect();
+        assert_eq!(kn.len(), ko.len() + 1);
+        assert_eq!(fresh.len(), 1, "only the new lunch row is new");
+        assert_eq!(newer.transactions.last().unwrap().amount, -20_000);
+    }
+
 }
