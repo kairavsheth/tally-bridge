@@ -182,10 +182,19 @@ export function ReportsView({ onOpenDaybook }: { onOpenDaybook: (items: QueryIte
     if (!drilled) return;
     requestAnimationFrame(() => tableRef.current?.querySelector<HTMLTableRowElement>('tr[data-i="0"]')?.focus());
   }, [group, view, ledger?.guid, drilled, lv]);
+  // The table had focus and its focused row went away (e.g. a basis change
+  // dropped it): focus goes back to the row at the same place, not the body.
+  const tableFocused = useRef(false);
   useEffect(() => {
     const n = ledger ? lines.length : rows.length;
     if (active >= n && n > 0) setActive(n - 1);
-  }, [rows.length, lines.length]);
+    if (n === 0 || !tableFocused.current) return;
+    requestAnimationFrame(() => {
+      const el = document.activeElement;
+      if (el && el !== document.body) return;
+      tableRef.current?.querySelector<HTMLTableRowElement>(`tr[data-i="${Math.min(active, n - 1)}"]`)?.focus();
+    });
+  }, [rows, lines]);
   // Opened with a company already chosen: the first report lands focused on
   // its first row (the company picker isn't focused), so the keys work at once.
   const focusOnLoad = useRef(!!company);
@@ -464,7 +473,7 @@ export function ReportsView({ onOpenDaybook }: { onOpenDaybook: (items: QueryIte
 
       {report && !ledger && (
         <div class="grid-wrap">
-          <table class="txn-table grid reports-table" ref={tableRef}>
+          <table class="txn-table grid reports-table" ref={tableRef} onFocusIn={() => (tableFocused.current = true)} onFocusOut={(e) => (tableFocused.current = !(e as FocusEvent).relatedTarget)}>
             <thead>
               <tr>
                 <th class="rp-name">Particulars</th>
@@ -530,6 +539,7 @@ export function ReportsView({ onOpenDaybook }: { onOpenDaybook: (items: QueryIte
             active={active}
             setActive={setActive}
             tableRef={tableRef}
+            tableFocused={tableFocused}
             onOpen={(d, p) => openUnpushed(d, p)}
           />
         </div>
@@ -573,6 +583,7 @@ function LedgerTable({
   active,
   setActive,
   tableRef,
+  tableFocused,
   onOpen,
 }: {
   lines: ReturnType<typeof voucherLines>;
@@ -580,13 +591,14 @@ function LedgerTable({
   active: number;
   setActive: (i: number) => void;
   tableRef: { current: HTMLTableElement | null };
+  tableFocused: { current: boolean };
   onOpen: (dateIso: string, paise: number) => void;
 }) {
   let run = fig.opening;
   const dr = lines.reduce((a, l) => a + l.dr, 0);
   const cr = lines.reduce((a, l) => a + l.cr, 0);
   return (
-    <table class="txn-table grid reports-table" ref={tableRef}>
+    <table class="txn-table grid reports-table" ref={tableRef} onFocusIn={() => (tableFocused.current = true)} onFocusOut={(e) => (tableFocused.current = !(e as FocusEvent).relatedTarget)}>
       <thead>
         <tr>
           <th>Date</th>
