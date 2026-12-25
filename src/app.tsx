@@ -22,6 +22,7 @@ import type { AuthStatus } from "./lib/types";
 import { UnlockView } from "./features/auth/UnlockView";
 import { BankImportPage } from "./features/import/BankImportPage";
 import { PassbookEntryView } from "./features/passbook/PassbookEntryView";
+import { SplitwiseImportView } from "./features/splitwise/SplitwiseImportView";
 import { AuditView } from "./features/audit/AuditView";
 import { ManualTradeEntryView } from "./features/trades/ManualTradeEntryView";
 import { statementClause, type QueryItem as BankQueryItem } from "./features/bank/filterQuery";
@@ -45,6 +46,7 @@ type Screen =
   | "statements"
   | "phoneTxns"
   | "passbook"
+  | "splitwise"
   | "bankClassify"
   | "vouchers"
   | "trades"
@@ -101,6 +103,7 @@ const SECTIONS: Section[] = [
       { id: "import", label: "Import statement", access: "s", hint: "Preview: ↑/↓ row · Space skip · Enter reason · Ctrl+Enter save a clean import" },
       { id: "statements", label: "Statements", access: "e", hint: "↑/↓ statement · Enter opens its entries in the Daybook" },
       { id: "passbook", label: "Passbook entry", access: "k" },
+      { id: "splitwise", label: "Splitwise import", access: "w", hint: "Type a share to correct it · 0 leaves a row out · Review → saves like a statement" },
       { id: "bankClassify", label: "Daybook", access: "d", aliases: ["b"], hint: "↑/↓ row · Enter open · A accept · L ledger · N narration · Space select · Ctrl+Z undo · Esc close — in the entry: Enter ✓ row · Shift+Enter all · 1–9 chip · E edit" },
       { id: "phoneTxns", label: "Phone transactions", access: "o", hint: "↑/↓ transaction · Enter open · 1–5 tab · Esc close" },
       { id: "vouchers", label: "Push to Tally", access: "p" },
@@ -580,6 +583,7 @@ export function App() {
             />
           )}
           {screen === "passbook" && <PassbookEntryView onSaved={openImportedStatement} />}
+          {screen === "splitwise" && <SplitwiseImportView onSaved={openImportedStatement} />}
           {screen === "bankClassify" && (
             <ClassifyBankView key={daybookOpen?.n ?? 0} initialItems={daybookOpen?.items} />
           )}

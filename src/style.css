@@ -5342,3 +5342,29 @@ button.push-card.link:disabled {
 .source-account p {
   margin: 2px 0;
 }
+
+/* Bank › Splitwise import. */
+.sw-howto { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; color: #4a5263; flex-wrap: wrap; }
+.sw-howto .help-body { flex-basis: 100%; }
+.sw-steps { margin: 4px 0 0; padding-left: 20px; line-height: 1.5; }
+.sw-file { display: flex; align-items: center; gap: 10px; min-height: 32px; }
+.import-inputs .field.sw-start { flex: 0 1 200px; min-width: 180px; }
+.sw-summary { display: flex; gap: 10px; flex-wrap: wrap; flex: none; }
+.sw-card { flex: 1 1 200px; display: flex; flex-direction: column; gap: 2px; background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; }
+.sw-card-main { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
+.sw-k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: #6b7384; }
+.sw-v { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.sw-s { font-size: 12px; color: #6b7384; }
+.sw-grid td { vertical-align: top; }
+.sw-grid .nowrap { white-space: nowrap; }
+.sw-grid .sw-share { width: 7.5em; text-align: right; font-variant-numeric: tabular-nums; padding: 2px 6px; }
+.sw-grid .sw-share.sw-typed { border-color: var(--accent); background: #effaf8; }
+.sw-pos { color: #1b5e20; }
+.sw-neg { color: #9a2a1a; }
+.sw-note { font-size: 11px; color: #7a8090; margin-top: 2px; max-width: 30em; }
+.sw-pill-book { background: #e6f4ea; color: #1b5e20; border-color: #b9dfc4; }
+.sw-pill-bank { background: #e3f0ff; color: #0b4a8f; border-color: #b8d3f5; }
+.splitwise-screen .segmented, .sw-howto { flex: none; }
+.splitwise-screen .segmented { align-self: flex-start; }
+.splitwise-screen .grid-wrap { min-height: 180px; }
+.sw-howto .help-body { max-height: 30vh; overflow: auto; }

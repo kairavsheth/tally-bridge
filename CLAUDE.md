@@ -111,8 +111,8 @@ reason prompt.
 status dot — no fixed slogan), a left **Gateway** menu (collapsible to an icon
 rail, `app.gatewayRail` in browser storage) of **Home + four sections** —
 `SECTIONS`: **Home** (Alt+H, the landing screen), **Bank** (Import statement ·
-Statements · Passbook entry · Daybook · Phone transactions · Push to
-Tally), **Trades** (Import trades · Manual entry · Trade review · Corporate
+Statements · Passbook entry · Splitwise import · Daybook · Phone transactions ·
+Push to Tally), **Trades** (Import trades · Manual entry · Trade review · Corporate
 actions · Push to Tally), **Audit** *(parked)* and **Settings** — where only
 the open section lists its pages, and a bottom status bar (the page's key
 hints). Section buttons carry **count badges** (Bank / Trades: work waiting;
@@ -143,7 +143,15 @@ sign flip, account "matched"), shown in `ImportView`'s `preset` mode and saved
 by `confirm_import` — so duplicates, transfers, balance overrides and the
 Daybook hand-off are identical. File hash `passbook:<sha256 of the rows>`
 (the account learner skips it); the draft lives in settings
-`passbook.draft.<ledger GUID>` + `passbook.lastLedger`), **Alt+D** (alias Alt+B) Daybook
+`passbook.draft.<ledger GUID>` + `passbook.lastLedger`), **Alt+W** Splitwise import
+(`SplitwiseImportView`, `docs/splitwise-import.md`: a Splitwise CSV export →
+your **share** of each expense as a statement of the user's *Splitwise*
+ledger — bank entries for what you paid / settle-ups are booked to the same
+ledger on the Daybook, so it equals your Splitwise balance; `ingest::splitwise`
+parses + infers shares, `preview_splitwise` runs `preview_parsed` with
+`PreviewSource::Splitwise` (no balance continuity, no transfer detection), saved
+by `confirm_import`, which records the Splitwise category as
+`metadata.expense`), **Alt+D** (alias Alt+B) Daybook
 (`ClassifyBankView`), **Alt+O** Phone transactions (`PhoneTransactionsView`:
 accounts to bind, then every phone txn by tab — Needs you / Waiting for
 statement / Matched / Dismissed / All, `mobile_txn_list` → `MobileTxnRow` — and

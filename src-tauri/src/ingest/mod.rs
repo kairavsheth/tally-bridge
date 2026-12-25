@@ -14,3 +14,4 @@ pub mod dedupe;
 pub mod entity;
 pub mod fund_transfer;
 pub mod passbook;
+pub mod splitwise;

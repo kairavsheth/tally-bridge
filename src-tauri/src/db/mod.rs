@@ -17,6 +17,7 @@ pub mod mobile;
 pub mod mobile_match;
 mod migrations;
 pub mod split;
+pub mod splitwise;
 pub mod store;
 pub mod trades;
 pub mod undo;

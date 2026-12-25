@@ -61,6 +61,9 @@ import type {
   ImportPreview,
   PassbookOpening,
   PassbookRow,
+  SplitwiseAnalysis,
+  SplitwiseFileInfo,
+  SplitwiseShareOverride,
   ImportSaveResult,
   ConfirmTradeImportArgs,
   TallyMasterList,
@@ -280,6 +283,38 @@ export function previewPassbook(
   rows: PassbookRow[]
 ): Promise<ImportPreview> {
   return invoke("preview_passbook", { company, bankLedgerGuid, label, opening, rows });
+}
+
+/** Bank › Splitwise import: read an export's members and span. */
+export function readSplitwise(path: string): Promise<SplitwiseFileInfo> {
+  return invoke("read_splitwise", { path });
+}
+
+/** The member whose name matches the company's, if exactly one does. */
+export function guessSplitwiseMember(members: string[], companyName: string): Promise<string | null> {
+  return invoke("guess_splitwise_member", { members, companyName });
+}
+
+/** Every row of the export from `member`'s side (share, booked or why not). */
+export function analyseSplitwise(
+  path: string,
+  member: string,
+  startDate: string | null,
+  overrides: SplitwiseShareOverride[]
+): Promise<SplitwiseAnalysis> {
+  return invoke("analyse_splitwise", { path, member, startDate, overrides });
+}
+
+/** Preview your shares as a statement of the Splitwise ledger (save with `confirmImport`). */
+export function previewSplitwise(
+  path: string,
+  company: string,
+  ledgerGuid: string,
+  member: string,
+  startDate: string | null,
+  overrides: SplitwiseShareOverride[]
+): Promise<ImportPreview> {
+  return invoke("preview_splitwise", { path, company, ledgerGuid, member, startDate, overrides });
 }
 
 /**
