@@ -79,6 +79,7 @@ Strict layering in the Rust backend (`src-tauri/src/lib.rs` documents it):
 | `ingest/` | Import reconciliation (pure logic, given DB/Tally context by the command layer): `account` (which company · bank ledger a statement file belongs to — account number / last-4 / learned memory of earlier imports), `entity` (mask-aware account matching), `dedupe` (idempotency keys), `balance` (continuity + per-row running-balance flags, kept-rows-only), `contra` (same-company inter-account transfer detection — narration mentions another account by masked last-4 or full account number, via `account_in_runs`), `fund_transfer` (cross-company transfer detection — same account-number narration signal as contra, counterpart in another company). |
 | `daybook/` | **Bank-entry classification** (pure): `narration` (bank narration → channel UPI/NEFT/ACH/POS/ATM/… + cleaned **counterparty** + VPA / IFSC handles; `@field` narration **templates**: `derive` reverse-substitutes an entry's own values, `render` fills them for another), `classify` (the learner adapter: `EntryFacts` → `slots` per type, `query` feature bags per field, `feasible_types`, `type_config`, `review_slot` / `entry_status` incl. the implicit type row), `seed` (the starting-knowledge file of `docs/daybook-seed.md` → examples). DB context `db::daybook`, commands `commands::bank_classify`. See *Classify Bank*. |
 | `learn/` | **Human-in-the-loop assignment learner** (pure, domain-agnostic, reusable): `clean` (noise stripping + keyword extraction; `name_keywords` keeps short numbers like FY suffixes), `features` (namespaced, weighted, L2-normalised sparse context vectors), `knn` (kNN vote over remembered decisions + idf name match vs the candidate masters; **abstains** on doubt and returns ranked suggestions), `Outcome`/`rewards_for` (review action → signed reward). Masters are labels by **Tally GUID**. Domain adapter for trades: `trades::classify`; persistence: `db::learn`. See *Auto-classify (assignment learner)*. |
+| `reports/` | **Reports** (pure, read-only): Tally's Trial Balance / Group Summary / Ledger Vouchers with the **unpushed** entries added. `year_start` (1 Apr or a later books-beginning), `is_revenue` (primary group Sales / Purchase / Direct·Indirect Incomes·Expenses), `tally_movement` (period Dr / Cr + an income/expense head's opening from its vouchers since the year start), `unpushed_sums` (all vs reviewed-only), `build_ledgers`, `mismatched` (Tally's as-of closing ≠ opening + Dr − Cr), `tally_lines` / `unpushed_lines`. Debit-positive paise. Postings from `db::reports`, commands `commands::reports`. See *Reports*. |
 | `vouchers/` | Classified entry → Tally voucher `<TALLYMESSAGE>` (`render_tally_message`): voucher type from **both ledgers' group roles** via `tally::xml::voucher_type(debit_money, credit_money)` (money=Cash/Bank-not-OD, `group_roles::is_money`: money↔money=Contra, money debit=Receipt, money credit=Payment, else Journal); stable `REMOTEID` for idempotent re-push. Driven by `commands/vouchers` (`push_summary` + chronological, resumable `push_vouchers`). `vouchers/trade.rs` renders a trade group as a Journal voucher (verified template shape; consumed once trade push wires in). |
 | `tally/` | HTTP client + XML envelope builders/parsers. **Every `TallyClient` method takes a company GUID** and resolves its current name (writes: always live; reads: a ≤20 s memo); writes take names only from a live `LiveMasters` snapshot (`live_masters(company, MasterSet)` → `ledger(guid)` / `stock_item(guid)` / `godown(guid)`, an error if the GUID is gone from Tally) — see *Tally entity identity*. `xml.rs` builds the company/ledger export envelopes and parses GUID, `<BANKDETAILS>` account no, parent group, opening/closing balances, plus the account-/stock-group trees (`account_groups_request`, `stock_groups_request`, `PARENT` on every master). The parsed bank/cash/link flags are only provisional guesses — the cache re-derives them from the user's **group roles**. All Tally XML quirks stay here. **Verified against a live Tally version.** |
 | `sync/` | **Mobile sync daemon** (phase 3b; wire contract `docs/mobile-protocol/PROTOCOL.md`): HTTPS on the LAN (hyper 1 over tokio-rustls, self-signed desktop cert, client certs requested but authenticated at the route layer by SHA-256 pin) that runs whenever the app is open, locked or unlocked. `identity` (`sync_identity.json` beside `vault.json`: cert + key — DPAPI-wrapped on Windows, 0600 elsewhere —, device allowlist, port, spool **public** key; started at launch only if it exists, created by `ensure_identity`), `routes` (thin handlers over `db::mobile`; db mutex held only inside `spawn_blocking`), `spool` (locked `POST /v1/txns` bodies sealed to the spool public key — X25519 + HKDF + XChaCha20-Poly1305 — appended to `sync_spool.bin`, 64 MiB cap; the private key lives only in the DB, setting `mobile.spoolKey`; `drain_spool` replays on unlock), `mdns` (`_tallybridge._tcp`), `tls`, `server`. `install_connection` publishes the unlocked connection (allowlist rewrite + spool drain under the db mutex). |
@@ -113,7 +114,7 @@ rail, `app.gatewayRail` in browser storage) of **Home + four sections** —
 `SECTIONS`: **Home** (Alt+H, the landing screen), **Bank** (Import statement ·
 Statements · Passbook entry · Splitwise import · Daybook · Phone transactions ·
 Push to Tally), **Trades** (Import trades · Manual entry · Trade review · Corporate
-actions · Push to Tally), **Audit** *(parked)* and **Settings** — where only
+actions · Push to Tally), **Reports** (Trial balance · Audit *(parked)*) and **Settings** — where only
 the open section lists its pages, and a bottom status bar (the page's key
 hints). Section buttons carry **count badges** (Bank / Trades: work waiting;
 Settings: intercompany mismatches) from `lib/attention.ts`. Design:
@@ -156,7 +157,7 @@ by `confirm_import`, which records the Splitwise category as
 accounts to bind, then every phone txn by tab — Needs you / Waiting for
 statement / Matched / Dismissed / All, `mobile_txn_list` → `MobileTxnRow` — and
 a drawer with the SMS, link / tied candidates and Dismiss), **Alt+P** Push to
-Tally, **Alt+T** Import trades, **Alt+N** Manual entry (`ManualTradeEntryView`:
+Tally, **Alt+Y** Reports › Trial balance (`ReportsView`, see *Reports*), **Alt+T** Import trades, **Alt+N** Manual entry (`ManualTradeEntryView`:
 IPO / FPO / OFS and Off-market & gifts), **Alt+R** (alias Alt+C) Trade review
 (`TradeClassifyView`, formerly "Classify trades"), **Alt+A** Corporate actions
 (inbox: To do / Done / Skipped / All, detail in steps, Stock mapping as a
@@ -1460,6 +1461,62 @@ live Tally 2026-12-23; the masters' own parent groups are offered too).
   role is set: the fetch skips the rest (`db::corporate_actions::
   non_share_items`) and the Stock mapping list hides them (`mappings` joins
   `tally_stock_items.roles`; an item Tally no longer has still shows).
+
+## Reports (Reports › Trial balance, **Alt+Y**, Ctrl+3)
+
+Read-only (`features/reports/ReportsView.tsx` + pure `reportMath.ts`;
+commands `commands/reports.rs`: `report_trial_balance({company, from, to})`,
+`report_ledger_vouchers(company, ledgerGuid, from, to)`,
+`report_unpushed_span(company)`, `save_report_csv(path, contents)` — `.csv`
+only). Nothing writes to Tally or changes an entry. One company, a period
+(this / last month, this / last FY, the **unpushed period** = first..last
+unpushed entry date, or custom), a **basis** (B): *Tally + not pushed*
+(default) / *Tally only* / *Not pushed only*, and the unpushed entries **All**
+or **Reviewed only** (V, what the next push would send). Views: **By group**
+(Group Summary — groups → sub-groups → ledgers, breadcrumb, Enter / Esc) and
+**All ledgers**; a ledger opens **Ledger Vouchers** (Tally's voucher lines +
+the unpushed lines with their status, running balance); Enter on an unpushed
+line opens the Daybook on its date · amount · company. Columns: opening ·
+debit · credit · net · closing (Dr / Cr), the not-pushed part shown under the
+debit / credit ("incl. ₹x not pushed"). CSV export of the current view.
+
+- **Tally side** (per load, live): `resolve_company` (books-from), ledgers
+  **as of `from − 1`** (balance-sheet openings, the verified as-of read; a
+  date before the books begin uses the ledger masters' `OPENINGBALANCE`
+  instead — `commands::reports::ledgers_at`), as of `to` (self-check) and as
+  of `year_start − 1` (early self-check), account groups with Tally's
+  **IsRevenue** (`group_natures_request`; decides income / expense heads,
+  falling back to the primary group's name), and the **vouchers** from the
+  year start to `to` (`tally::xml::vouchers_request` — a `Voucher`
+  collection with `AllLedgerEntries` / `LedgerEntries` plus the invoice-mode
+  `AllInventoryEntries` / `InventoryEntries` › `AccountingAllocations`, no
+  filter formula, dates filtered in Rust; cancelled / optional vouchers
+  dropped; an unreadable amount counted in `unread_lines` —
+  `parse_vouchers`). Period Dr / Cr come from those vouchers by ledger name,
+  netted per voucher; an income / expense head's opening = its vouchers from
+  the year start to `from − 1`. Warnings: a balance-sheet ledger whose as-of
+  closing ≠ opening + Dr − Cr, or whose `from − 1` balance ≠ the
+  `year_start − 1` one + the vouchers in between (vouchers before the period
+  missing), vouchers that don't net to zero (`reports::unbalanced`), Tally
+  sending no IsRevenue, and the whole company's Dr ≠ Cr / openings ≠ 0 (on
+  every view). An empty ledger / group list is an error. Tally down ⇒ only
+  the unpushed side, grouped by the cached masters, with a warning. A push
+  that finishes while the report reads (an unpushed id gone afterwards,
+  `db::reports::unpushed_ids`) re-reads once, then warns.
+  **Not yet verified against a live Tally**: the voucher export, Dr / Cr from
+  it, mid-year income / expense openings, invoice-mode vouchers, IsRevenue on
+  groups, the master openings before the books begin.
+- **Unpushed side** (`db::reports::unpushed_postings`): every active entry of
+  the company with no `tally_voucher_id` (pushed ones are already in Tally's
+  vouchers — never counted twice), dated ≤ `to`; both sides as postings, a
+  split = the bank side in full + a line per split line (negative lines on
+  the bank's side), an empty open side → the **Not classified** pseudo-ledger
+  (`__unclassified__`) so the report still balances; before `from` it moves
+  the opening (an income / expense head only within the year; an earlier
+  year's goes to the **Profit & Loss A/c (not pushed, earlier years)** row,
+  `__earlier_pl__`, so the openings still net to zero). Reviewed =
+  not in `db::daybook::unreviewed`. Unpushed **trade groups** are only
+  counted on the strip (phase 2: stock summary + trades via the FIFO replay).
 
 ## Domain conventions
 

@@ -3050,3 +3050,152 @@ pub struct MobileMatchItem {
     /// The tied entries (ambiguous rows only).
     pub candidates: Vec<EntryRef>,
 }
+
+// --- Reports (read-only Trial Balance / Group Summary / Ledger Vouchers) ---
+
+/// One voucher as Tally holds it, for the reports. `lines` keep Tally's sign
+/// (negative = debit).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TallyVoucher {
+    pub guid: String,
+    pub date: chrono::NaiveDate,
+    pub voucher_type: String,
+    pub number: String,
+    pub narration: String,
+    pub lines: Vec<TallyVoucherLine>,
+    /// Lines whose amount couldn't be read (e.g. a foreign-currency form).
+    #[serde(default)]
+    pub unread_lines: u32,
+}
+
+/// One ledger line of a [`TallyVoucher`] (paise, Tally's sign).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TallyVoucherLine {
+    pub ledger: String,
+    pub amount: i64,
+}
+
+/// The period a report covers (both ends inclusive) for one company.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportArgs {
+    pub company: String,
+    pub from: chrono::NaiveDate,
+    pub to: chrono::NaiveDate,
+}
+
+/// Unpushed movement of one ledger. Every amount is paise, debit-positive.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportSums {
+    /// Net (debit − credit) of what is dated before the period.
+    pub before: i64,
+    pub dr: i64,
+    pub cr: i64,
+    /// Entries in the period.
+    pub count: i64,
+}
+
+/// One ledger's figures. `tally_*` are Tally's own (debit-positive paise);
+/// `unpushed` counts every unpushed entry, `reviewed` only the fully reviewed
+/// ones (what the next push would send). The frontend combines them by basis.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportLedger {
+    pub guid: String,
+    pub name: String,
+    /// The group it sits under ("" = a primary ledger).
+    pub parent: String,
+    /// The ledger exists in Tally (false: known only from unpushed entries).
+    pub in_tally: bool,
+    /// An income / expense head (its balance starts at zero each year).
+    pub revenue: bool,
+    pub tally_opening: i64,
+    pub tally_dr: i64,
+    pub tally_cr: i64,
+    /// Tally's own balance at the period's end (balance-sheet ledgers), for
+    /// the self-check: it must equal opening + debit − credit.
+    pub tally_closing_check: Option<i64>,
+    pub unpushed: ReportSums,
+    pub reviewed: ReportSums,
+}
+
+/// A group of the company's tree ("" parent = a primary group).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportGroup {
+    pub name: String,
+    pub parent: String,
+}
+
+/// The data behind the Trial Balance, Group Summary and Ledger Vouchers of one
+/// company and period.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrialBalanceReport {
+    pub company: String,
+    pub company_name: String,
+    pub from: Option<chrono::NaiveDate>,
+    pub to: Option<chrono::NaiveDate>,
+    /// Where income / expense heads start from (1 April, or the books-
+    /// beginning date when later).
+    pub year_start: Option<chrono::NaiveDate>,
+    /// Tally answered; when false every `tally_*` figure is 0.
+    pub tally_ok: bool,
+    /// When Tally was read (local time, "25 Dec 2026, 09:12").
+    pub tally_read_at: String,
+    pub warnings: Vec<String>,
+    pub groups: Vec<ReportGroup>,
+    pub ledgers: Vec<ReportLedger>,
+    /// Unpushed entries in the period, how many aren't fully reviewed, and how
+    /// many have no counterpart ledger yet.
+    pub unpushed_count: i64,
+    pub unreviewed_count: i64,
+    pub unclassified_count: i64,
+    /// Unpushed trade groups in the period (not counted in this version).
+    pub unpushed_trade_groups: i64,
+    /// Ledgers whose Tally closing doesn't equal opening + debit − credit.
+    pub mismatched: Vec<String>,
+}
+
+/// One line of a Ledger Vouchers report.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportVoucherLine {
+    pub date: Option<chrono::NaiveDate>,
+    /// `tally` or `unpushed`.
+    pub source: String,
+    pub entry_id: Option<i64>,
+    pub voucher_type: String,
+    pub voucher_no: String,
+    /// The other ledger(s) of the voucher.
+    pub particulars: String,
+    pub narration: String,
+    pub dr: i64,
+    pub cr: i64,
+    /// Unpushed lines: fully reviewed (would go in the next push).
+    pub reviewed: bool,
+    /// Unpushed lines: "Done", "Check" or "Needs ledger".
+    pub status: String,
+}
+
+/// The lines of one ledger in a period (the opening comes from the Trial
+/// Balance row).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LedgerVoucherReport {
+    pub tally_ok: bool,
+    pub warnings: Vec<String>,
+    pub lines: Vec<ReportVoucherLine>,
+}
+
+/// First and last date of a company's unpushed entries (None when none).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnpushedSpan {
+    pub from: Option<chrono::NaiveDate>,
+    pub to: Option<chrono::NaiveDate>,
+    pub count: i64,
+}

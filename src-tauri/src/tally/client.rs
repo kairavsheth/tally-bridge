@@ -467,6 +467,55 @@ impl TallyClient {
             .and_then(|l| l.closing_balance))
     }
 
+    /// Every ledger of a company with its balance at the close of `as_of`
+    /// (Tally's sign: negative = debit). Valid for balance-sheet ledgers; an
+    /// income / expense head reports only that day's movement.
+    pub async fn ledgers_as_of(&self, company_guid: &str, as_of: chrono::NaiveDate) -> Result<Vec<TallyLedger>> {
+        let company = self.company_name_for_read(company_guid).await?;
+        let response = self.post_xml(super::xml::ledgers_request_as_of(&company, as_of)).await?;
+        let ledgers = super::xml::parse_ledgers(&response)?;
+        // A company always has ledgers (Cash, Profit & Loss A/c): an empty
+        // list is a refusal or a reply that isn't Tally's.
+        if ledgers.is_empty() {
+            let why = super::xml::masters_reply_error(&response).unwrap_or_else(|| "it sent no ledgers".into());
+            return Err(Error::Tally(format!("the ledger list for {company} as of {}: {why}", as_of.format("%d %b %Y"))));
+        }
+        Ok(ledgers)
+    }
+
+    /// Account groups with Tally's IsRevenue (the reports). An empty list is
+    /// an error: every company has Tally's reserved groups.
+    pub async fn fetch_group_natures(&self, company_guid: &str) -> Result<Vec<super::xml::GroupNature>> {
+        let company = self.company_name_for_read(company_guid).await?;
+        let response = self.post_xml(super::xml::group_natures_request(&company)).await?;
+        let groups = super::xml::parse_group_natures(&response)?;
+        if groups.is_empty() {
+            let why = super::xml::masters_reply_error(&response).unwrap_or_else(|| "it sent no groups".into());
+            return Err(Error::Tally(format!("the group list for {company}: {why}")));
+        }
+        Ok(groups)
+    }
+
+    /// A company's vouchers dated `from ..= to` with their ledger lines (the
+    /// reports). Tally may send vouchers outside the period: callers filter by
+    /// date. An empty list that is really a refusal is an error.
+    pub async fn fetch_vouchers(
+        &self,
+        company_guid: &str,
+        from: chrono::NaiveDate,
+        to: chrono::NaiveDate,
+    ) -> Result<Vec<crate::models::TallyVoucher>> {
+        let company = self.company_name_for_read(company_guid).await?;
+        let response = self.post_xml(super::xml::vouchers_request(&company, from, to)).await?;
+        let vouchers = super::xml::parse_vouchers(&response)?;
+        if vouchers.is_empty() {
+            if let Some(why) = super::xml::masters_reply_error(&response) {
+                return Err(Error::Tally(format!("the voucher list for {company}: {why}")));
+            }
+        }
+        Ok(vouchers)
+    }
+
     /// Stock items of a company (trade import: per-trade stock item picker).
     pub async fn fetch_stock_items(&self, company_guid: &str) -> Result<Vec<TallyMasterRef>> {
         let company = self.company_name_for_read(company_guid).await?;

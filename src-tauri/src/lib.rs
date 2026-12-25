@@ -32,6 +32,7 @@ mod ingest;
 mod intercompany;
 mod learn;
 mod models;
+mod reports;
 mod mobile;
 mod state;
 mod sync;
@@ -165,6 +166,10 @@ pub fn run() {
             commands::tally::fetch_godowns,
             commands::group_roles::get_group_roles,
             commands::group_roles::set_group_roles,
+            commands::reports::report_trial_balance,
+            commands::reports::report_ledger_vouchers,
+            commands::reports::report_unpushed_span,
+            commands::reports::save_report_csv,
             commands::vouchers::push_summary,
             commands::vouchers::refresh_push_balances,
             commands::vouchers::push_vouchers,

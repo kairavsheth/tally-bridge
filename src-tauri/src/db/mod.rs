@@ -15,6 +15,7 @@ pub mod offmarket;
 pub mod learn;
 pub mod mobile;
 pub mod mobile_match;
+pub mod reports;
 mod migrations;
 pub mod split;
 pub mod splitwise;

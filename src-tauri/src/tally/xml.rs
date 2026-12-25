@@ -198,6 +198,109 @@ pub fn account_groups_request(company: &str) -> String {
     masters_request(company, "TB List of Groups", "Group")
 }
 
+/// Account groups with their parent and Tally's own **IsRevenue** (does the
+/// group hold income / expense heads — true for a user-made primary group of
+/// Income / Expense nature, and whatever a reserved group was renamed to).
+/// Parsed by [`parse_group_natures`]. Not yet verified against a live Tally.
+pub fn group_natures_request(company: &str) -> String {
+    format!(
+        r#"<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>TB Report Groups</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+        <SVCURRENTCOMPANY>{company}</SVCURRENTCOMPANY>
+      </STATICVARIABLES>
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION NAME="TB Report Groups" ISMODIFY="No">
+            <TYPE>Group</TYPE>
+            <NATIVEMETHOD>NAME</NATIVEMETHOD>
+            <NATIVEMETHOD>PARENT</NATIVEMETHOD>
+            <NATIVEMETHOD>ISREVENUE</NATIVEMETHOD>
+          </COLLECTION>
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>"#,
+        company = escape(company)
+    )
+}
+
+/// One account group as [`group_natures_request`] reads it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GroupNature {
+    pub name: String,
+    /// Empty for a primary group.
+    pub parent: String,
+    /// Tally's IsRevenue; `None` when Tally didn't send it.
+    pub revenue: Option<bool>,
+}
+
+/// Parse [`group_natures_request`]'s reply (`<GROUP NAME=…>` with `PARENT` /
+/// `ISREVENUE` children).
+pub fn parse_group_natures(xml: &str) -> Result<Vec<GroupNature>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut out = Vec::new();
+    let mut buf = Vec::new();
+    let mut cur: Option<GroupNature> = None;
+    let mut g_depth = 0usize;
+    let mut depth = 0usize;
+    let mut field: Option<String> = None;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Err(e) => return Err(Error::Tally(format!("malformed group XML: {e}"))),
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(e)) => {
+                depth += 1;
+                let tag = local_name(e.name().as_ref());
+                if tag == "GROUP" && cur.is_none() {
+                    g_depth = depth;
+                    cur = Some(GroupNature { name: attr(&e, "NAME").unwrap_or_default(), ..Default::default() });
+                } else if cur.is_some() && depth == g_depth + 1 {
+                    field = Some(tag);
+                }
+            }
+            Ok(Event::Text(t)) => {
+                let (Some(g), Some(f)) = (cur.as_mut(), field.as_deref()) else { continue };
+                let val = t.unescape().unwrap_or_default().trim().to_string();
+                match f {
+                    "NAME" if g.name.is_empty() => g.name = val,
+                    "PARENT" => {
+                        let p = val.trim_matches(|c: char| c.is_control() || c.is_whitespace());
+                        if !p.eq_ignore_ascii_case("primary") {
+                            g.parent = p.to_string();
+                        }
+                    }
+                    "ISREVENUE" => g.revenue = tally_bool(&val),
+                    _ => {}
+                }
+            }
+            Ok(Event::End(e)) => {
+                let tag = local_name(e.name().as_ref());
+                if tag == "GROUP" && depth == g_depth {
+                    if let Some(g) = cur.take().filter(|g| !g.name.is_empty()) {
+                        out.push(g);
+                    }
+                }
+                field = None;
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(out)
+}
+
 /// CREATE a stock item shaped like the user's existing investment stock items
 /// — **taken from a live Tally export** of every company's Shares / ETF items,
 /// which are all identical apart from the group: `Nos`, batch-wise with a
@@ -681,6 +784,201 @@ fn parse_tally_date(s: &str) -> Option<chrono::NaiveDate> {
         }
     }
     None
+}
+
+/// Envelope requesting every voucher of a company with its ledger lines, for
+/// the read-only reports. The period is sent as `SVFROMDATE` / `SVTODATE`, but
+/// no formula filter is used (a bad formula pops a modal in Tally): if Tally
+/// returns vouchers outside the period anyway, the caller drops them by date.
+/// Cancelled and optional vouchers are dropped by [`parse_vouchers`].
+/// **Not yet verified against a live Tally.**
+pub fn vouchers_request(company: &str, from: chrono::NaiveDate, to: chrono::NaiveDate) -> String {
+    format!(
+        r#"<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>TB Report Vouchers</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+        <SVCURRENTCOMPANY>{company}</SVCURRENTCOMPANY>
+        <SVFROMDATE TYPE="Date">{from}</SVFROMDATE>
+        <SVTODATE TYPE="Date">{to}</SVTODATE>
+      </STATICVARIABLES>
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION NAME="TB Report Vouchers" ISMODIFY="No">
+            <TYPE>Voucher</TYPE>
+            <FETCH>Date, Guid, VoucherTypeName, VoucherNumber, Narration, IsCancelled, IsOptional</FETCH>
+            <FETCH>AllLedgerEntries.LedgerName, AllLedgerEntries.Amount</FETCH>
+            <FETCH>LedgerEntries.LedgerName, LedgerEntries.Amount</FETCH>
+            <FETCH>AllInventoryEntries.AccountingAllocations.LedgerName, AllInventoryEntries.AccountingAllocations.Amount</FETCH>
+            <FETCH>InventoryEntries.AccountingAllocations.LedgerName, InventoryEntries.AccountingAllocations.Amount</FETCH>
+          </COLLECTION>
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>"#,
+        company = escape(company),
+        from = from.format("%Y%m%d"),
+        to = to.format("%Y%m%d"),
+    )
+}
+
+/// Parse the vouchers response: each `<VOUCHER>` with its date, type, number,
+/// narration and ledger lines — `ALLLEDGERENTRIES.LIST` (else
+/// `LEDGERENTRIES.LIST`) plus, for a voucher in invoice mode, the ledgers of
+/// `ALLINVENTORYENTRIES.LIST` (else `INVENTORYENTRIES.LIST`) ›
+/// `ACCOUNTINGALLOCATIONS.LIST`, where Tally keeps the sales / purchase
+/// ledger. Amounts keep Tally's sign (negative = debit). A line whose amount
+/// can't be read is counted in `unread_lines`, not dropped silently.
+/// Cancelled and optional vouchers are skipped, as is a voucher with no date.
+pub fn parse_vouchers(xml: &str) -> Result<Vec<crate::models::TallyVoucher>> {
+    use crate::models::{TallyVoucher, TallyVoucherLine};
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut out = Vec::new();
+    let mut buf = Vec::new();
+    // Current voucher fields.
+    let mut in_voucher = false;
+    let mut v = TallyVoucher::default();
+    let mut date: Option<chrono::NaiveDate> = None;
+    let mut skip = false;
+    // Lines per source: 0 = ALLLEDGERENTRIES, 1 = LEDGERENTRIES,
+    // 2 = ALLINVENTORYENTRIES › allocations, 3 = INVENTORYENTRIES › allocations.
+    let mut lines: [Vec<TallyVoucherLine>; 4] = Default::default();
+    let mut unread: [u32; 4] = [0; 4];
+    // The inventory list we're in (2 / 3) and its depth.
+    let mut inv: Option<usize> = None;
+    let mut inv_depth = 0usize;
+    // The ledger line list we're in and its depth, and its current line.
+    let mut list: Option<usize> = None;
+    let mut list_depth = 0usize;
+    let mut line_name: Option<String> = None;
+    let mut line_amount: Option<i64> = None;
+    let mut line_bad = false;
+    let mut depth = 0usize;
+    let mut v_depth = 0usize;
+    let mut field: Option<String> = None;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Err(e) => return Err(Error::Tally(format!("malformed voucher XML: {e}"))),
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(e)) => {
+                depth += 1;
+                let tag = local_name(e.name().as_ref());
+                if tag == "VOUCHER" && !in_voucher {
+                    in_voucher = true;
+                    v_depth = depth;
+                    v = TallyVoucher::default();
+                    date = None;
+                    skip = false;
+                    lines.iter_mut().for_each(Vec::clear);
+                    unread = [0; 4];
+                    inv = None;
+                    if let Some(vt) = attr(&e, "VCHTYPE") {
+                        v.voucher_type = vt;
+                    }
+                } else if in_voucher && list.is_none() && inv.is_none() && depth == v_depth + 1
+                    && (tag == "ALLINVENTORYENTRIES.LIST" || tag == "INVENTORYENTRIES.LIST")
+                {
+                    inv = Some(if tag == "ALLINVENTORYENTRIES.LIST" { 2 } else { 3 });
+                    inv_depth = depth;
+                } else if in_voucher && list.is_none() && inv.is_some() && depth == inv_depth + 1
+                    && tag == "ACCOUNTINGALLOCATIONS.LIST"
+                {
+                    list = inv;
+                    list_depth = depth;
+                    line_name = None;
+                    line_amount = None;
+                    line_bad = false;
+                } else if in_voucher && list.is_none() && inv.is_none() && depth == v_depth + 1
+                    && (tag == "ALLLEDGERENTRIES.LIST" || tag == "LEDGERENTRIES.LIST")
+                {
+                    list = Some(if tag == "ALLLEDGERENTRIES.LIST" { 0 } else { 1 });
+                    list_depth = depth;
+                    line_name = None;
+                    line_amount = None;
+                    line_bad = false;
+                } else if in_voucher {
+                    field = Some(tag);
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if !in_voucher {
+                    continue;
+                }
+                let Some(f) = field.as_deref() else { continue };
+                let val = t.unescape().unwrap_or_default().trim().to_string();
+                if val.is_empty() {
+                    continue;
+                }
+                if list.is_some() {
+                    // Only the ledger line's own fields, not nested allocations.
+                    if depth == list_depth + 1 {
+                        match f {
+                            "LEDGERNAME" => line_name = Some(val),
+                            "AMOUNT" => {
+                                line_amount = parse_amount(&val);
+                                line_bad = line_amount.is_none();
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                // The voucher's own fields, not those of nested lists.
+                if depth != v_depth + 1 {
+                    continue;
+                }
+                match f {
+                    "DATE" => date = parse_tally_date(&val),
+                    "GUID" => v.guid = val,
+                    "VOUCHERTYPENAME" => v.voucher_type = val,
+                    "VOUCHERNUMBER" => v.number = val,
+                    "NARRATION" => v.narration = val,
+                    "ISCANCELLED" | "ISOPTIONAL" if tally_bool(&val) == Some(true) => skip = true,
+                    _ => {}
+                }
+            }
+            Ok(Event::End(e)) => {
+                let tag = local_name(e.name().as_ref());
+                if let (Some(k), true) = (list, depth == list_depth) {
+                    match (line_name.take(), line_amount.take()) {
+                        (Some(ledger), Some(amount)) => lines[k].push(TallyVoucherLine { ledger, amount }),
+                        (Some(_), None) if line_bad => unread[k] += 1,
+                        _ => {}
+                    }
+                    list = None;
+                } else if inv.is_some() && list.is_none() && depth == inv_depth {
+                    inv = None;
+                } else if tag == "VOUCHER" && in_voucher && list.is_none() && depth == v_depth {
+                    in_voucher = false;
+                    if let (Some(d), false) = (date, skip) {
+                        v.date = d;
+                        let pick = |a: usize, b: usize| if lines[a].is_empty() && unread[a] == 0 { b } else { a };
+                        let (l, i) = (pick(0, 1), pick(2, 3));
+                        v.unread_lines = unread[l] + unread[i];
+                        let mut all = std::mem::take(&mut lines[l]);
+                        all.append(&mut lines[i]);
+                        v.lines = all;
+                        out.push(std::mem::take(&mut v));
+                    }
+                }
+                field = None;
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Empty(_)) => {}
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(out)
 }
 
 /// Parse a name-only master collection response (`tag` = the object element,
@@ -1359,6 +1657,97 @@ pub fn import_vouchers_envelope(company: &str, tally_messages: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vouchers_request_asks_for_the_period_without_a_filter_formula() {
+        let r = vouchers_request("Demo & Co", d(2026, 4, 1), d(2026, 12, 31));
+        assert!(r.contains("<SVFROMDATE TYPE=\"Date\">20260401</SVFROMDATE>"));
+        assert!(r.contains("<SVTODATE TYPE=\"Date\">20261231</SVTODATE>"));
+        assert!(r.contains("Demo &amp; Co"));
+        assert!(r.contains("<TYPE>Voucher</TYPE>"));
+        assert!(!r.contains("<FILTER"));
+    }
+
+    fn d(y: i32, m: u32, day: u32) -> chrono::NaiveDate {
+        chrono::NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn parse_vouchers_reads_lines_and_skips_cancelled_and_optional() {
+        let xml = r#"<ENVELOPE><BODY><DATA><COLLECTION>
+          <VOUCHER REMOTEID="x" VCHTYPE="Payment" OBJVIEW="Accounting Voucher View">
+            <DATE TYPE="Date">20261202</DATE><GUID>v-1</GUID>
+            <VOUCHERTYPENAME>Payment</VOUCHERTYPENAME><VOUCHERNUMBER>12</VOUCHERNUMBER>
+            <NARRATION>Groceries &amp; milk</NARRATION><ISCANCELLED>No</ISCANCELLED><ISOPTIONAL>No</ISOPTIONAL>
+            <ALLLEDGERENTRIES.LIST><LEDGERNAME>Food</LEDGERNAME><AMOUNT>-250.50</AMOUNT>
+              <BILLALLOCATIONS.LIST><NAME>bill</NAME><AMOUNT>-1.00</AMOUNT></BILLALLOCATIONS.LIST>
+            </ALLLEDGERENTRIES.LIST>
+            <ALLLEDGERENTRIES.LIST><LEDGERNAME>HDFC Bank</LEDGERNAME><AMOUNT>250.50</AMOUNT></ALLLEDGERENTRIES.LIST>
+          </VOUCHER>
+          <VOUCHER VCHTYPE="Journal"><DATE TYPE="Date">20261203</DATE><GUID>v-2</GUID><ISCANCELLED>Yes</ISCANCELLED>
+            <ALLLEDGERENTRIES.LIST><LEDGERNAME>Food</LEDGERNAME><AMOUNT>-5</AMOUNT></ALLLEDGERENTRIES.LIST></VOUCHER>
+          <VOUCHER VCHTYPE="Journal"><DATE TYPE="Date">20261203</DATE><GUID>v-3</GUID><ISOPTIONAL>Yes</ISOPTIONAL>
+            <ALLLEDGERENTRIES.LIST><LEDGERNAME>Food</LEDGERNAME><AMOUNT>-5</AMOUNT></ALLLEDGERENTRIES.LIST></VOUCHER>
+          <VOUCHER VCHTYPE="Sales"><DATE TYPE="Date">20261204</DATE><GUID>v-4</GUID>
+            <LEDGERENTRIES.LIST><LEDGERNAME>Cash</LEDGERNAME><AMOUNT>-100</AMOUNT></LEDGERENTRIES.LIST>
+            <LEDGERENTRIES.LIST><LEDGERNAME>Sales</LEDGERNAME><AMOUNT>100</AMOUNT></LEDGERENTRIES.LIST></VOUCHER>
+        </COLLECTION></DATA></BODY></ENVELOPE>"#;
+        let v = parse_vouchers(xml).unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].guid, "v-1");
+        assert_eq!(v[0].date, d(2026, 12, 2));
+        assert_eq!(v[0].voucher_type, "Payment");
+        assert_eq!(v[0].number, "12");
+        assert_eq!(v[0].narration, "Groceries & milk");
+        assert_eq!(v[0].lines.len(), 2);
+        assert_eq!((v[0].lines[0].ledger.as_str(), v[0].lines[0].amount), ("Food", -25050));
+        assert_eq!((v[0].lines[1].ledger.as_str(), v[0].lines[1].amount), ("HDFC Bank", 25050));
+        assert_eq!(v[1].guid, "v-4");
+        assert_eq!(v[1].lines.len(), 2);
+        assert!(parse_vouchers("<ENVELOPE></ENVELOPE>").unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_vouchers_reads_invoice_mode_allocations_and_counts_unread_amounts() {
+        let xml = r#"<ENVELOPE><BODY><DATA><COLLECTION>
+          <VOUCHER VCHTYPE="Sales"><DATE TYPE="Date">20261205</DATE><GUID>v-5</GUID>
+            <ALLLEDGERENTRIES.LIST><LEDGERNAME>Navin Desai</LEDGERNAME><AMOUNT>-118.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+            <ALLLEDGERENTRIES.LIST><LEDGERNAME>Output GST</LEDGERNAME><AMOUNT>18.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+            <ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>Widget</STOCKITEMNAME><AMOUNT>100.00</AMOUNT>
+              <BATCHALLOCATIONS.LIST><AMOUNT>100.00</AMOUNT></BATCHALLOCATIONS.LIST>
+              <ACCOUNTINGALLOCATIONS.LIST><LEDGERNAME>Sales</LEDGERNAME><AMOUNT>100.00</AMOUNT></ACCOUNTINGALLOCATIONS.LIST>
+            </ALLINVENTORYENTRIES.LIST>
+          </VOUCHER>
+          <VOUCHER VCHTYPE="Payment"><DATE TYPE="Date">20261206</DATE><GUID>v-6</GUID>
+            <ALLLEDGERENTRIES.LIST><LEDGERNAME>Travel</LEDGERNAME><AMOUNT>-$100.00 @ ₹ 83.00/$ = -₹ 8300.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+            <ALLLEDGERENTRIES.LIST><LEDGERNAME>HDFC Bank</LEDGERNAME><AMOUNT>8300.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+          </VOUCHER>
+        </COLLECTION></DATA></BODY></ENVELOPE>"#;
+        let v = parse_vouchers(xml).unwrap();
+        assert_eq!(v.len(), 2);
+        let names: Vec<(&str, i64)> = v[0].lines.iter().map(|l| (l.ledger.as_str(), l.amount)).collect();
+        assert_eq!(names, vec![("Navin Desai", -11800), ("Output GST", 1800), ("Sales", 10000)]);
+        assert_eq!(v[0].unread_lines, 0);
+        assert_eq!(v[1].lines.len(), 1);
+        assert_eq!(v[1].unread_lines, 1);
+        assert!(vouchers_request("Acme", d(2026, 4, 1), d(2026, 12, 31)).contains("AllInventoryEntries.AccountingAllocations.LedgerName"));
+    }
+
+    #[test]
+    fn group_natures_read_is_revenue_and_parent() {
+        assert!(group_natures_request("Acme").contains("<NATIVEMETHOD>ISREVENUE</NATIVEMETHOD>"));
+        let xml = r#"<ENVELOPE><COLLECTION>
+            <GROUP NAME="Pocket Money"><PARENT>&#4; Primary</PARENT><ISREVENUE>Yes</ISREVENUE></GROUP>
+            <GROUP NAME="Bank Accounts"><PARENT>Current Assets</PARENT><ISREVENUE>No</ISREVENUE></GROUP>
+            <GROUP NAME="Old"><PARENT>Primary</PARENT></GROUP>
+        </COLLECTION></ENVELOPE>"#;
+        let g = parse_group_natures(xml).unwrap();
+        assert_eq!(g.len(), 3);
+        assert_eq!(g[0], GroupNature { name: "Pocket Money".into(), parent: String::new(), revenue: Some(true) });
+        assert_eq!(g[1].parent, "Current Assets");
+        assert_eq!(g[1].revenue, Some(false));
+        assert_eq!(g[2].revenue, None);
+    }
 
     #[test]
     fn companies_carry_their_books_beginning_date() {

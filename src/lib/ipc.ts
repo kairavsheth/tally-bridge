@@ -102,6 +102,9 @@ import type {
   MobilePairStatus,
   MobileSyncStatus,
   MobileUnboundAccount,
+  TrialBalanceReport,
+  LedgerVoucherReport,
+  UnpushedSpan,
 } from "./types";
 
 // --- Auth / database lock --------------------------------------------------
@@ -1027,4 +1030,26 @@ export function mobileLinkManual(uuid: string, entryId: number): Promise<void> {
 /** Dismiss from the work list (status ignored, reason dismissed); a comment is required. */
 export function mobileDismissTxn(uuid: string, comment: string): Promise<void> {
   return invoke("mobile_dismiss_txn", { uuid, comment });
+}
+
+// --- Reports (read-only) -----------------------------------------------------
+
+/** Trial Balance data of one company and period (Tally + unpushed entries). */
+export function reportTrialBalance(company: string, from: string, to: string): Promise<TrialBalanceReport> {
+  return invoke("report_trial_balance", { args: { company, from, to } });
+}
+
+/** One ledger's lines in a period: Tally's vouchers and the unpushed entries. */
+export function reportLedgerVouchers(company: string, ledgerGuid: string, from: string, to: string): Promise<LedgerVoucherReport> {
+  return invoke("report_ledger_vouchers", { company, ledgerGuid, from, to });
+}
+
+/** First and last date of a company's unpushed entries. */
+export function reportUnpushedSpan(company: string): Promise<UnpushedSpan> {
+  return invoke("report_unpushed_span", { company });
+}
+
+/** Write an exported report (.csv only). */
+export function saveReportCsv(path: string, contents: string): Promise<void> {
+  return invoke("save_report_csv", { path, contents });
 }
