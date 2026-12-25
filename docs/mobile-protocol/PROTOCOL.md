@@ -142,6 +142,7 @@ Response 200:
 | company | object `{guid, name}` | when unlocked | Absent when locked (read from the database). |
 | seq | integer | when unlocked | Current desktop change sequence. **Absent when locked** (the sequence lives in the database); the phone keeps its stored cursors and must not treat absence as a reset. |
 | serverTime | integer | yes | Epoch ms, for display only; no logic may depend on clock agreement. |
+| txnSources | array of string | no | The `facts.source` values this desktop accepts, e.g. `["sms","manual","mail"]`. Sent whether locked or not. **Absent from older desktops**, which accept only `sms` and `manual`: the phone MUST treat a missing list as `["sms","manual"]` and keep rows of any other source queued (not refused, not errors) until a hello lists it. A row with a source the desktop doesn't accept makes the whole `POST /v1/txns` page fail with `400`. |
 
 If `request.protocol != desktop protocol`, or `appVersion < minAppVersion`:
 `426 protocolMismatch`.
@@ -189,8 +190,8 @@ Facts (written by the phone's parser, never edited by the user):
 
 | Field | Type | Required | Meaning |
 | --- | --- | --- | --- |
-| source | string | yes | `sms` or `manual`. |
-| institution | string | nullable | Bank/issuer display name from the SMS rule; null for manual. |
+| source | string | yes | `sms`, `manual` or `mail` (a bank's payment alert mail, read for the phone; only to a desktop whose hello lists it, section 3.2). A row the phone folded from an SMS and a mail for one payment says `sms` and carries both `sms` and `mail`. |
+| institution | string | nullable | Bank/issuer display name from the SMS rule (or the mail's bank); null for manual. |
 | accountTail | string | nullable | Last 4 (or more) digits of the account/card; null for manual cash. |
 | accountKind | string | yes | `bank`, `creditCard`, `debitCard`, `prepaid`, `wallet`, `upi`, `unknown`. |
 | amountPaise | integer > 0 | yes | Absolute amount, paise. |
@@ -206,8 +207,24 @@ Facts (written by the phone's parser, never edited by the user):
 | balancePaise | integer | nullable | Balance after the transaction, if the SMS stated one. Signed. |
 | patternUid | string | nullable | Engine pattern id that parsed the SMS. |
 | sms | object | no | Raw SMS. Present only if the per-device switch allows it (default on). Absent/null for manual rows. |
+| mail | object | no | The bank alert mail, for `mail` rows and folded rows. Absent otherwise. |
 
 `facts.sms`: `{ "sender": string, "body": string, "receivedAt": integer }`.
+
+`facts.mail`: `{ "sender": string, "subject": string, "receivedAt": integer,
+"messageId"?: string, "body"?: string }`. `sender` is the From address,
+`receivedAt` epoch ms. `messageId` is the mail's `Message-ID` header, so a copy
+of one alert in two mailboxes is recognisable. `body` is plain text, present
+only if the per-device body switch allows it, and at most **4,096 characters**:
+the phone truncates; a longer body makes the desktop reject that row only
+(`rejected`, `invalidField`).
+
+A `mail` row is matched exactly like an `sms` row (binding by institution and
+tail, then reference, amount and date). It waits for the statement like any
+other phone row; nothing is created in the Daybook before the statement is
+imported. A later rev that changes `source` (the phone folding an SMS into a
+mail row: `mail` -> `sms`, `facts.sms` added) is a matcher-facts change: the
+link is released and matching re-runs.
 
 Facts are written only by the phone's parser, never by the user, but they may
 change when the phone re-parses a stored SMS (e.g. after an app update ships
@@ -347,7 +364,11 @@ bound but no entry yet (statement not imported, or window not covered);
 `ambiguous` several equally good candidates (needs desktop work list);
 `matched` linked to a statement entry; `unmatched` statement coverage extends
 past the window and nothing matched; `duplicate` same spend reported by another
-device; `ignored` not for matching (`notExpense`, deleted, or cash/manual with
+device, or by the same device once as an SMS and once as a mail (desktop
+fallback for rows the phone did not fold: same match ledger, amount and
+direction, and the same reference or `txnAt` within 2 minutes; each original
+absorbs at most one row of the other source from its own device; two rows of
+the same source from one device are never duplicates); `ignored` not for matching (`notExpense`, deleted, or cash/manual with
 no bank side).
 
 ### 3.5 GET /v1/reference?since=n
@@ -471,7 +492,7 @@ authentication (`unknownDevice`, `revoked`; identical while locked), then
 | receiptType | `income`, `settlement` |
 | matchStatus | `unbound`, `pending`, `ambiguous`, `matched`, `unmatched`, `duplicate`, `ignored` |
 | accountKind | `bank`, `creditCard`, `debitCard`, `prepaid`, `wallet`, `upi`, `unknown` |
-| source (txn) | `sms`, `manual` |
+| source (txn) | `sms`, `manual`, `mail` |
 | source (account binding) | `auto`, `phone`, `desktop` |
 | ack status | `accepted`, `stale`, `locked`, `rejected` |
 | delivery state (phone-local) | `pending`, `spooled`, `applied` |

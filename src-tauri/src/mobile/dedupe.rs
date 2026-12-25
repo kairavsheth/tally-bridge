@@ -6,6 +6,14 @@
 //! and either the same reference or a `txnAt` within [`WINDOW_MS`], makes the
 //! new one a duplicate of the earlier. The duplicate keeps its input but does
 //! not compete for a statement entry.
+//!
+//! On the **same** device two rows are duplicates only when one is an SMS and
+//! the other a bank alert mail for the same payment (the phone is meant to fold
+//! them into one row; this is the desktop's fallback). Two SMS rows of one
+//! device are two payments, and an original absorbs at most one row of the
+//! other source from its own device.
+
+use crate::sync::protocol::TxnSource;
 
 use crate::ingest::contra::digit_runs;
 
@@ -29,6 +37,26 @@ pub struct DedupeKey {
     pub active: bool,
     /// Already a duplicate of something else: never an original.
     pub duplicate_of: Option<String>,
+    /// `facts.source`.
+    pub source: TxnSource,
+}
+
+/// May `this` be a duplicate of `o` as far as devices and sources go?
+fn may_pair(this: &DedupeKey, o: &DedupeKey, others: &[DedupeKey]) -> bool {
+    if o.device_id != this.device_id {
+        return true;
+    }
+    let alert = |s: TxnSource| matches!(s, TxnSource::Sms | TxnSource::Mail);
+    alert(this.source)
+        && alert(o.source)
+        && this.source != o.source
+        // `o` has not already absorbed a same-device row of this source.
+        && !others.iter().any(|x| {
+            x.uuid != this.uuid
+                && x.duplicate_of.as_deref() == Some(o.uuid.as_str())
+                && x.device_id == this.device_id
+                && x.source == this.source
+        })
 }
 
 fn same_reference(a: &Option<String>, b: &Option<String>) -> bool {
@@ -49,7 +77,7 @@ fn same_reference(a: &Option<String>, b: &Option<String>) -> bool {
 pub fn find_duplicate_of(this: &DedupeKey, others: &[DedupeKey]) -> Option<String> {
     others
         .iter()
-        .filter(|o| o.uuid != this.uuid && o.device_id != this.device_id)
+        .filter(|o| o.uuid != this.uuid && may_pair(this, o, others))
         .filter(|o| o.active && o.duplicate_of.is_none())
         .filter(|o| o.seq < this.seq)
         .filter(|o| {
@@ -76,7 +104,12 @@ mod tests {
             txn_at: at,
             active: true,
             duplicate_of: None,
+            source: TxnSource::Sms,
         }
+    }
+
+    fn mail_key(uuid: &str, device: &str, seq: i64, at: i64) -> DedupeKey {
+        DedupeKey { source: TxnSource::Mail, ..key(uuid, device, seq, at) }
     }
 
     #[test]
@@ -150,5 +183,48 @@ mod tests {
         a.reference = Some("abc".into());
         b.reference = Some("ABC ".into());
         assert_eq!(find_duplicate_of(&b, &[a]).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn same_device_sms_and_mail_for_one_payment_are_duplicates() {
+        let sms = key("a", "d1", 1, 1_000_000);
+        let mail = mail_key("b", "d1", 2, 1_000_000 + 60_000);
+        assert_eq!(find_duplicate_of(&mail, std::slice::from_ref(&sms)).as_deref(), Some("a"));
+        // Either arrival order.
+        let mail_first = mail_key("a", "d1", 1, 1_000_000);
+        let sms_later = key("b", "d1", 2, 1_000_000);
+        assert_eq!(find_duplicate_of(&sms_later, &[mail_first]).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn same_device_same_source_is_never_a_duplicate() {
+        let a = mail_key("a", "d1", 1, 0);
+        let b = mail_key("b", "d1", 2, 0);
+        assert_eq!(find_duplicate_of(&b, &[a]), None);
+    }
+
+    #[test]
+    fn manual_rows_never_pair_on_one_device() {
+        let sms = key("a", "d1", 1, 0);
+        let manual = DedupeKey { source: TxnSource::Manual, ..key("b", "d1", 2, 0) };
+        assert_eq!(find_duplicate_of(&manual, &[sms]), None);
+    }
+
+    #[test]
+    fn an_original_absorbs_one_row_per_source_from_its_device() {
+        // Two equal payments a minute apart, each with an SMS and a mail.
+        let s1 = key("s1", "d1", 1, 0);
+        let mut m1 = mail_key("m1", "d1", 2, 10_000);
+        m1.duplicate_of = Some("s1".into());
+        let s2 = key("s2", "d1", 3, 60_000);
+        let m2 = mail_key("m2", "d1", 4, 70_000);
+        assert_eq!(find_duplicate_of(&m2, &[s1, m1, s2]).as_deref(), Some("s2"));
+    }
+
+    #[test]
+    fn same_device_pairing_still_needs_reference_or_time() {
+        let sms = key("a", "d1", 1, 0);
+        let mail = mail_key("b", "d1", 2, 10 * 60_000);
+        assert_eq!(find_duplicate_of(&mail, &[sms]), None);
     }
 }

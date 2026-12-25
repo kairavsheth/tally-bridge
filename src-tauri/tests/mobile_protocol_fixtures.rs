@@ -41,7 +41,7 @@ fn route_fixtures_have_required_keys() {
 fn txns_fixtures_are_consistent() {
     let req = load("fixtures/txns.request.json");
     let txns = req["txns"].as_array().expect("txns array");
-    assert_eq!(txns.len(), 5);
+    assert_eq!(txns.len(), 7);
     for t in txns {
         has(t, &["uuid", "rev", "facts", "input"], "txn");
         has(&t["facts"], &["source", "accountKind", "amountPaise", "direction", "txnDate", "txnAt", "merchantKey"], "facts");
@@ -52,7 +52,22 @@ fn txns_fixtures_are_consistent() {
         if let Some(src) = t["facts"].get("directionSource") {
             assert!(matches!(src.as_str(), Some("table" | "keyword" | "fallback")));
         }
+        assert!(matches!(t["facts"]["source"].as_str(), Some("sms" | "manual" | "mail")));
+        if let Some(m) = t["facts"].get("mail") {
+            has(m, &["sender", "subject", "receivedAt"], "facts.mail");
+            if let Some(b) = m.get("body").and_then(Value::as_str) {
+                assert!(b.chars().count() <= 4096, "facts.mail.body is capped at 4,096 characters");
+            }
+        }
     }
+    assert!(
+        txns.iter().any(|t| t["facts"]["source"] == "mail" && t["facts"]["sms"].is_null()),
+        "one fixture txn must be a mail-only row"
+    );
+    assert!(
+        txns.iter().any(|t| t["facts"]["source"] == "sms" && t["facts"]["sms"].is_object() && t["facts"]["mail"].is_object()),
+        "one fixture txn must be an SMS row folded with its mail"
+    );
     assert!(
         txns.iter().any(|t| t["facts"]["directionSource"] == "fallback"),
         "one fixture txn must exercise directionSource fallback"
@@ -75,6 +90,11 @@ fn txns_fixtures_are_consistent() {
         assert!(matches!(a["status"].as_str(), Some("accepted" | "stale" | "locked" | "rejected")));
     }
     has(&resp, &["accountAcks", "seq", "serverTime"], "txns.response");
+    for f in ["fixtures/hello.response.json", "fixtures/hello.response.locked.json"] {
+        let h = load(f);
+        let sources: Vec<&str> = h["txnSources"].as_array().expect("txnSources").iter().filter_map(Value::as_str).collect();
+        assert_eq!(sources, ["sms", "manual", "mail"], "{f}");
+    }
     let aacks = resp["accountAcks"].as_array().expect("accountAcks");
     assert_eq!(aacks.len(), accounts.len());
     for (a, p) in aacks.iter().zip(accounts) {

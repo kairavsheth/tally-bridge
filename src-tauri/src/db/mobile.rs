@@ -1114,6 +1114,9 @@ pub struct TxnListRow {
     pub dismissed_comment: Option<String>,
     pub input: String,
     pub sms: Option<String>,
+    pub source: String,
+    /// `facts.mail` JSON.
+    pub mail: Option<String>,
 }
 
 pub fn txn_list(conn: &Connection, limit: i64) -> Result<Vec<TxnListRow>> {
@@ -1121,7 +1124,8 @@ pub fn txn_list(conn: &Connection, limit: i64) -> Result<Vec<TxnListRow>> {
         .prepare(
             "SELECT t.uuid, d.name, t.company, t.entry_date, t.txn_at, t.amount, t.deposit, t.counterparty,
                     t.reference, t.currency, t.institution, t.account_tail, t.match_ledger_guid, t.status,
-                    t.status_reason, t.matched_entry_id, t.matched_on, t.dismissed_comment, t.input, t.sms
+                    t.status_reason, t.matched_entry_id, t.matched_on, t.dismissed_comment, t.input, t.sms,
+                    COALESCE(json_extract(t.facts, '$.source'), 'sms'), json_extract(t.facts, '$.mail')
                FROM mobile_txns t JOIN devices d ON d.id = t.device_id
               WHERE t.deleted = 0 AND t.status <> 'rejected'
               ORDER BY t.entry_date DESC, t.txn_at DESC, t.rowid DESC
@@ -1149,6 +1153,8 @@ pub fn txn_list(conn: &Connection, limit: i64) -> Result<Vec<TxnListRow>> {
                 dismissed_comment: r.get(17)?,
                 input: r.get(18)?,
                 sms: r.get(19)?,
+                source: r.get(20)?,
+                mail: r.get(21)?,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;

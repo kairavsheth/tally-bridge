@@ -207,6 +207,94 @@
         "deleted": false,
         "deletedReason": null
       }
+    },
+    {
+      "uuid": "9c4e7b21-3d58-4a6f-b2e9-1f8a6c0d4e73",
+      "rev": 1,
+      "facts": {
+        "source": "mail",
+        "institution": "HDFC Bank",
+        "accountTail": "8890",
+        "accountKind": "bank",
+        "amountPaise": 25000,
+        "direction": "dr",
+        "directionSource": "table",
+        "currency": "INR",
+        "txnDate": "2026-11-14",
+        "txnAt": 1794640200000,
+        "counterpartyRaw": "tea.stall@okbank",
+        "merchantKey": "TEA STALL",
+        "reference": "634512345678",
+        "refType": "upi",
+        "balancePaise": null,
+        "patternUid": null,
+        "sms": null,
+        "mail": {
+          "sender": "alerts@hdfcbank.example",
+          "subject": "You have done a UPI txn. Check details!",
+          "receivedAt": 1794640230000,
+          "messageId": "<a7f3c2@mail.hdfcbank.example>",
+          "body": "Dear Customer, Rs.250.00 has been debited from account 8890 to VPA tea.stall@okbank on 14-11-26. Your UPI transaction reference number is 634512345678."
+        }
+      },
+      "input": {
+        "reviewState": "needsDetails",
+        "givenName": null,
+        "categoryId": null,
+        "proposedCategory": null,
+        "onBehalfOf": null,
+        "notes": null,
+        "tags": [],
+        "kind": null,
+        "deleted": false,
+        "deletedReason": null
+      }
+    },
+    {
+      "uuid": "2b6f8d03-7e91-4c2a-9d54-a0e3b7c1f286",
+      "rev": 2,
+      "facts": {
+        "source": "sms",
+        "institution": "HDFC Bank",
+        "accountTail": "8890",
+        "accountKind": "bank",
+        "amountPaise": 120000,
+        "direction": "dr",
+        "directionSource": "table",
+        "currency": "INR",
+        "txnDate": "2026-11-15",
+        "txnAt": 1794726600000,
+        "counterpartyRaw": "book.shop@okbank",
+        "merchantKey": "BOOK SHOP",
+        "reference": "634598765432",
+        "refType": "upi",
+        "balancePaise": null,
+        "patternUid": "121877",
+        "sms": {
+          "sender": "AX-HDFCBK",
+          "body": "Sent Rs.1200.00 From HDFC Bank A/C *8890 To book.shop@okbank On 15/11/26 Ref 634598765432",
+          "receivedAt": 1794726604000
+        },
+        "mail": {
+          "sender": "alerts@hdfcbank.example",
+          "subject": "You have done a UPI txn. Check details!",
+          "receivedAt": 1794726640000,
+          "messageId": "<b81d09@mail.hdfcbank.example>",
+          "body": "Dear Customer, Rs.1200.00 has been debited from account 8890 to VPA book.shop@okbank on 15-11-26. Your UPI transaction reference number is 634598765432."
+        }
+      },
+      "input": {
+        "reviewState": "needsDetails",
+        "givenName": null,
+        "categoryId": null,
+        "proposedCategory": null,
+        "onBehalfOf": null,
+        "notes": null,
+        "tags": [],
+        "kind": null,
+        "deleted": false,
+        "deletedReason": null
+      }
     }
   ]
 }
