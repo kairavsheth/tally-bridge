@@ -12,6 +12,7 @@ use crate::db;
 use crate::error::{Error, Result};
 use crate::models::{LedgerVoucherReport, ReportArgs, TallyLedger, TallyVoucher, TrialBalanceReport, UnpushedSpan};
 use crate::reports::{self, Posting, TallyLedgerFigures};
+use crate::tally::xml::GroupNature;
 use crate::state::AppState;
 
 fn with_db<T>(state: &AppState, f: impl FnOnce(&rusqlite::Connection) -> Result<T>) -> Result<T> {
@@ -69,7 +70,19 @@ async fn read_tally(state: &AppState, company: &str, from: NaiveDate, to: NaiveD
     let at_end = ledgers_at(state, company, to, books).await?;
     let at_year_start =
         if year_start < from { Some(ledgers_at(state, company, year_start - day, books).await?) } else { None };
-    let groups = state.tally.fetch_group_natures(company).await?;
+    // A refused group list costs only the income / expense judgement: fall
+    // back to the cached tree and the primary-group name rule (warned below,
+    // as Tally then names no nature).
+    let groups = match state.tally.fetch_group_natures(company).await {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("reports: group natures unavailable, using the cached group tree: {e}");
+            with_db(state, |conn| db::reports::cached_groups(conn, company))?
+                .into_iter()
+                .map(|(name, parent)| GroupNature { name, parent: reports::clean_parent(&parent), revenue: None })
+                .collect()
+        }
+    };
     let vouchers = state.tally.fetch_vouchers(company, year_start, to).await?;
     let end = balances(&at_end);
     let ys = at_year_start.as_deref().map(balances);
@@ -198,7 +211,8 @@ pub async fn report_trial_balance(state: State<'_, AppState>, args: ReportArgs) 
         let (n, named) = reports::unbalanced(&side.vouchers, side.year_start, to);
         if n > 0 {
             warnings.push(format!(
-                "{n} of Tally's vouchers don't balance as read (a line whose ledger or amount couldn't be read, e.g. a foreign-currency amount): {}{}. Their ledgers' figures may be wrong.",
+                "{n} of Tally's {} as read (a line whose ledger or amount couldn't be read, e.g. a foreign-currency amount): {}{}. Their ledgers' figures may be wrong.",
+                if n == 1 { "vouchers doesn't balance" } else { "vouchers don't balance" },
                 named.join(", "),
                 if n > named.len() { format!(" and {} more", n - named.len()) } else { String::new() }
             ));

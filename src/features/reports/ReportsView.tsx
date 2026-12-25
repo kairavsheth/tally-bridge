@@ -186,6 +186,15 @@ export function ReportsView({ onOpenDaybook }: { onOpenDaybook: (items: QueryIte
     const n = ledger ? lines.length : rows.length;
     if (active >= n && n > 0) setActive(n - 1);
   }, [rows.length, lines.length]);
+  // Opened with a company already chosen: the first report lands focused on
+  // its first row (the company picker isn't focused), so the keys work at once.
+  const focusOnLoad = useRef(!!company);
+  useEffect(() => {
+    if (!report || !focusOnLoad.current) return;
+    focusOnLoad.current = false;
+    const free = document.activeElement === document.body || document.activeElement === null;
+    if (free) requestAnimationFrame(() => tableRef.current?.querySelector<HTMLTableRowElement>('tr[data-i="0"]')?.focus());
+  }, [report]);
   // Keep the active row in view and focused while the table has focus.
   useEffect(() => {
     const tr = tableRef.current?.querySelector<HTMLTableRowElement>(`tr[data-i="${active}"]`);
@@ -325,7 +334,7 @@ export function ReportsView({ onOpenDaybook }: { onOpenDaybook: (items: QueryIte
           <label for="rp-company">Company</label>
           <Combobox
             id="rp-company"
-            autoFocus
+            autoFocus={!company}
             options={companies.map((c) => ({ value: c.guid, label: c.name }))}
             value={company}
             onChange={setCompany}
