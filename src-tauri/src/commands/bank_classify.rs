@@ -22,7 +22,7 @@ use crate::db::{self, daybook as dbd, learn::AppliedReward, store};
 use crate::error::{Error, Result};
 use crate::learn::{self, Candidate, Config, Example};
 use crate::models::{
-    BankBulkAction, BankBulkResult, BankBulkSkip, BankEntryReview, BankReviewItem, BankReviewPage,
+    BankBulkAction, BankBulkResult, BankBulkSkip, BankEntryReview, BankNarrationPreview, NarrationFieldGap, NarrationSample, BankReviewItem, BankReviewPage,
     BankTypeOptions, EntryQuery, LedgerEntryRow, NarrationSegment, ReviewSlot, SeedImportReport, SeedInfo,
     SimilarDecision, SimilarSource, SlotAssignment, SlotDecision, SlotNeighbours, SlotOptions, SplitLineInput, StatusCount,
     TradeClassifyResult,
@@ -459,13 +459,78 @@ fn bulk_decisions(conn: &Connection, cache: &mut Cache, id: i64, action: &BankBu
         | BankBulkAction::Delete { .. }
         | BankBulkAction::Restore
         | BankBulkAction::Unreview => unreachable!("applied by bulk_change"),
-        BankBulkAction::SetNarration { segments } => {
+        BankBulkAction::SetNarration { segments, blank_missing } => {
             let def = defs.iter().find(|d| d.master == Master::Narration).ok_or("no narration row")?;
-            let text = narration::render(segments, &l.fields).ok_or("a merged field is empty for this entry")?;
+            let text = narration::render_checked(segments, &l.fields, *blank_missing).map_err(|m| missing_reason(&m))?;
+            if text.is_empty() {
+                return Err("the narration would be empty for this entry".into());
+            }
             let c = narration_candidate(&text, &l.row);
             Ok(vec![SlotDecision { slot: def.slot.into(), label_id: Some(c.id), label_name: Some(text), via_chip: false }])
         }
     }
+}
+
+/// Why an entry was skipped: the merged fields that are empty for it.
+fn missing_reason(fields: &[String]) -> String {
+    let names: Vec<String> = fields.iter().map(|f| format!("@{f}")).collect();
+    format!("{} {} empty", names.join(", "), if names.len() == 1 { "is" } else { "are" })
+}
+
+/// How many samples a narration preview carries.
+const PREVIEW_SAMPLES: usize = 5;
+
+/// What a bulk *Set narration* with `segments` would write on each entry —
+/// how many get one, which merged fields are empty where, and a few
+/// rendered samples — so the screen can say so before anything is applied.
+#[tauri::command]
+pub async fn bank_narration_preview(
+    state: State<'_, AppState>,
+    entry_ids: Vec<i64>,
+    segments: Vec<NarrationSegment>,
+    blank_missing: bool,
+) -> Result<BankNarrationPreview> {
+    with_db(&state, |conn| narration_preview(conn, &entry_ids, &segments, blank_missing))
+}
+
+fn narration_preview(conn: &Connection, ids: &[i64], segments: &[NarrationSegment], blank_missing: bool) -> Result<BankNarrationPreview> {
+    let mut out = BankNarrationPreview { total: ids.len(), ..Default::default() };
+    for &id in ids {
+        let l = load(conn, id)?;
+        if read_only(&l) {
+            out.read_only += 1;
+            continue;
+        }
+        let (text, missing) = match narration::render_checked(segments, &l.fields, blank_missing) {
+            Ok(t) => {
+                // With blank_missing the empty fields are still worth naming.
+                let gaps = match narration::render_checked(segments, &l.fields, false) {
+                    Err(m) => m,
+                    Ok(_) => Vec::new(),
+                };
+                (Some(t).filter(|t| !t.is_empty()), gaps)
+            }
+            Err(m) => (None, m),
+        };
+        if text.is_some() {
+            out.ready += 1;
+        }
+        for f in &missing {
+            match out.missing.iter_mut().find(|g| g.field.eq_ignore_ascii_case(f)) {
+                Some(g) => g.count += 1,
+                None => out.missing.push(NarrationFieldGap { field: f.clone(), count: 1 }),
+            }
+        }
+        if out.samples.len() < PREVIEW_SAMPLES {
+            out.samples.push(NarrationSample {
+                entry_id: id,
+                particulars: l.row.statement_narration.clone().unwrap_or_default(),
+                text,
+                missing,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// Apply one bulk action to many entries; an entry it doesn't fit is skipped
@@ -1527,6 +1592,75 @@ mod tests {
     }
 
     #[test]
+    fn bulk_narration_names_an_empty_field_and_can_leave_it_blank() {
+        let mut conn = setup();
+        let ps = ["UPI/411111111111/SWIGGY/swiggy8@ybl/Payment", "NEFT-HDFC0001234-DEMO TRADERS-invoice 12"];
+        let mut rows: Vec<_> = ps.iter().enumerate().map(|(i, p)| row(-10_000 * (i as i64 + 1), p, &format!("n-{i}"))).collect();
+        // Only the first row carries a value in the "Remarks" column.
+        rows[0].raw = vec!["01/05/2026".into(), ps[0].into(), "Lunch".into()];
+        rows[1].raw = vec!["01/05/2026".into(), ps[1].into(), "".into()];
+        let mut a = bank_args("bank-guid-1", "A Bank", "nb", rows);
+        a.headers = vec!["Date".into(), "Narration".into(), "Remarks".into()];
+        store::save_import(&mut conn, &a, &[]).unwrap();
+        classify_all(&mut conn);
+        let ids: Vec<i64> = ps.iter().map(|p| id_of(&conn, p)).collect();
+
+        // A field every entry has, written as the screen offers it (capitalised).
+        let month = vec![
+            NarrationSegment { text: Some("Paid ".into()), field: None },
+            NarrationSegment { text: None, field: Some("Counterparty".into()) },
+            NarrationSegment { text: Some(" for ".into()), field: None },
+            NarrationSegment { text: None, field: Some("Month".into()) },
+        ];
+        let r = bulk_review(&mut conn, &ids, &BankBulkAction::SetNarration { segments: month, blank_missing: false }).unwrap();
+        assert_eq!(r.applied, 2, "{:?}", r.skipped);
+        assert_eq!(review(&conn, ids[0]).entry.narration, "Paid Swiggy for May 2026");
+        assert_eq!(review(&conn, ids[1]).entry.narration, "Paid Demo Traders for May 2026");
+
+        // A column empty on one entry: the preview says so before applying …
+        let remarks = vec![
+            NarrationSegment { text: Some("Food ".into()), field: None },
+            NarrationSegment { text: None, field: Some("Remarks".into()) },
+            NarrationSegment { text: Some(" ".into()), field: None },
+            NarrationSegment { text: None, field: Some("Month".into()) },
+        ];
+        let p = narration_preview(&conn, &ids, &remarks, false).unwrap();
+        assert_eq!((p.total, p.ready, p.read_only), (2, 1, 0));
+        assert_eq!(p.missing.len(), 1);
+        assert_eq!((p.missing[0].field.as_str(), p.missing[0].count), ("Remarks", 1));
+        assert_eq!(p.samples[0].text.as_deref(), Some("Food Lunch May 2026"));
+        assert_eq!((p.samples[1].text.as_deref(), p.samples[1].missing.clone()), (None, vec!["Remarks".to_string()]));
+
+        // … and the skip names the field.
+        let r = bulk_review(&mut conn, &ids, &BankBulkAction::SetNarration { segments: remarks.clone(), blank_missing: false }).unwrap();
+        assert_eq!(r.applied, 1);
+        assert_eq!(r.skipped[0].entry_id, ids[1]);
+        assert_eq!(r.skipped[0].reason, "@Remarks is empty");
+        assert_eq!(review(&conn, ids[1]).entry.narration, "Paid Demo Traders for May 2026");
+
+        // Leaving an empty field blank sets it anyway (no doubled spaces).
+        let p = narration_preview(&conn, &ids, &remarks, true).unwrap();
+        assert_eq!((p.ready, p.missing[0].count), (2, 1));
+        assert_eq!(p.samples[1].text.as_deref(), Some("Food May 2026"));
+        let r = bulk_review(&mut conn, &ids, &BankBulkAction::SetNarration { segments: remarks, blank_missing: true }).unwrap();
+        assert_eq!(r.applied, 2, "{:?}", r.skipped);
+        assert_eq!(review(&conn, ids[1]).entry.narration, "Food May 2026");
+
+        // @Payee without phone data is the payee read from the narration.
+        let payee = vec![NarrationSegment { text: Some("To ".into()), field: None }, NarrationSegment { text: None, field: Some("Payee".into()) }];
+        let r = bulk_review(&mut conn, &ids, &BankBulkAction::SetNarration { segments: payee, blank_missing: false }).unwrap();
+        assert_eq!(r.applied, 2, "{:?}", r.skipped);
+        assert_eq!(review(&conn, ids[0]).entry.narration, "To Swiggy");
+        assert_eq!(review(&conn, ids[1]).entry.narration, "To Demo Traders");
+
+        // A template made only of empty fields never writes a blank narration.
+        let only = vec![NarrationSegment { text: None, field: Some("Comment".into()) }];
+        let r = bulk_review(&mut conn, &ids, &BankBulkAction::SetNarration { segments: only, blank_missing: true }).unwrap();
+        assert_eq!((r.applied, r.skipped.len()), (0, 2));
+        assert!(r.skipped[0].reason.contains("empty"), "{:?}", r.skipped);
+    }
+
+    #[test]
     fn bulk_actions_decide_many_and_similar_decisions_explain_the_next() {
         let mut conn = setup();
         let ps = [
@@ -1554,7 +1688,7 @@ mod tests {
             NarrationSegment { text: Some("Food – ".into()), field: None },
             NarrationSegment { text: None, field: Some("counterparty".into()) },
         ];
-        let r = bulk_review(&mut conn, &ids, &BankBulkAction::SetNarration { segments }).unwrap();
+        let r = bulk_review(&mut conn, &ids, &BankBulkAction::SetNarration { segments, blank_missing: false }).unwrap();
         assert_eq!(r.applied, 3, "{:?}", r.skipped);
         for &id in &ids {
             let rv = review(&conn, id);

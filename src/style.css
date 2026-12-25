@@ -2129,6 +2129,65 @@ button.txn-ref {
   }
 }
 
+/* Bulk Set narration: what each entry would get. */
+.narr-blank {
+  display: block;
+  margin: 8px 0 0;
+  font-size: 13px;
+}
+.narr-preview {
+  margin: 10px 0;
+  padding: 8px 10px;
+  border: 1px solid #b7e2c7;
+  background: #f3fbf6;
+  border-radius: 6px;
+  font-size: 13px;
+}
+.narr-preview.warn {
+  border-color: #f2d49b;
+  background: #fff9ec;
+}
+.narr-preview.none {
+  border-color: #f0bcbc;
+  background: #fdf3f3;
+}
+.narr-preview-head {
+  margin-bottom: 6px;
+}
+.narr-samples {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.narr-samples li {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  padding: 2px 0;
+  min-width: 0;
+}
+.narr-src {
+  flex: 0 0 40%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #666;
+  font-size: 12px;
+}
+.narr-arrow {
+  flex: none;
+  color: #999;
+}
+.narr-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.narr-skip {
+  flex: 1 1 auto;
+  color: #8a1c1c;
+  font-style: italic;
+}
 .template-row {
   display: flex;
   flex-wrap: wrap;
@@ -4696,6 +4755,11 @@ body.col-resizing * {
 }
 .dg-toast .dg-undo:hover {
   background: #f3fbf6;
+}
+.dg-toast.warn {
+  background: #fff7e6;
+  color: #7a4b00;
+  border-color: #f2d49b;
 }
 .dg-toast.err {
   background: #fdecec;

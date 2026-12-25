@@ -44,6 +44,7 @@ import {
   bankReviewList,
   bankSimilarDecisions,
   bulkBankReview,
+  bankNarrationPreview,
   clearBankEntrySplit,
   bankTypeOptions,
   classifyBankEntries,
@@ -76,6 +77,7 @@ import type {
   IntercompanyLink,
   LedgerEntryRow,
   NarrationSegment,
+  BankNarrationPreview,
   ReviewSlot,
   SlotDecision,
   SlotNeighbours,
@@ -83,7 +85,15 @@ import type {
   StatusCount,
 } from "../../lib/types";
 import { MentionInput } from "./MentionInput";
-import { loadTemplates, normalizeSegments, removeTemplate, saveTemplate, templateLabel, type SavedTemplate } from "./narrationTemplates";
+import {
+  loadTemplates,
+  normalizeSegments,
+  removeTemplate,
+  saveTemplate,
+  templateKey,
+  templateLabel,
+  type SavedTemplate,
+} from "./narrationTemplates";
 import { QueryBar } from "./QueryBar";
 import {
   implicitDateDefault,
@@ -403,11 +413,16 @@ function splitReview(items: QueryItem[]) {
  *  columns (`daybook::classify::derived_fields`). */
 const DERIVED_FIELDS = ["Counterparty", "Payee", "Month", "FY", "Channel", "Category", "Tags", "Comment"];
 
-/** "Applied to 12 entries (24 decisions) · 3 skipped: …" */
-function bulkSummary(r: BankBulkResult): string {
+/** "@Counterparty is empty (3); pushed or deleted — read-only (1)" */
+function skipReasons(r: BankBulkResult): string {
   const by = new Map<string, number>();
   for (const s of r.skipped) by.set(s.reason, (by.get(s.reason) ?? 0) + 1);
-  const skipped = [...by].map(([reason, n]) => `${n} ${reason}`).join("; ");
+  return [...by].map(([reason, n]) => `${reason} (${n})`).join("; ");
+}
+
+/** "Applied to 12 entries (24 decisions) · 3 skipped: …" */
+function bulkSummary(r: BankBulkResult): string {
+  const skipped = skipReasons(r);
   return (
     `Applied to ${r.applied} entr${r.applied === 1 ? "y" : "ies"} (${r.decisions} decision${r.decisions === 1 ? "" : "s"} — the classifier learns from them)` +
     (r.skipped.length ? ` · ${r.skipped.length} skipped: ${skipped}` : "")
@@ -415,9 +430,7 @@ function bulkSummary(r: BankBulkResult): string {
 }
 
 function unreviewSummary(r: BankBulkResult): string {
-  const by = new Map<string, number>();
-  for (const s of r.skipped) by.set(s.reason, (by.get(s.reason) ?? 0) + 1);
-  const skipped = [...by].map(([reason, n]) => `${n} ${reason}`).join("; ");
+  const skipped = skipReasons(r);
   return (
     `Un-reviewed ${r.applied} entr${r.applied === 1 ? "y" : "ies"} (${r.decisions} row${r.decisions === 1 ? "" : "s"} back to review — what they taught is taken back)` +
     (r.skipped.length ? ` · ${r.skipped.length} skipped: ${skipped}` : "")
@@ -461,9 +474,12 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
   useEffect(() => {
     bankUndoLabel().then(setUndoLabel).catch(() => setUndoLabel(null));
   }, [notice, error]);
+  /** A notice that must stay until dismissed (a bulk action that skipped
+   *  entries — fading it hid why nothing changed on them). */
+  const stickyNotice = useRef<string | null>(null);
   // A notice (not an error) clears itself, so the grid's toast never lingers.
   useEffect(() => {
-    if (!notice) return;
+    if (!notice || notice === stickyNotice.current) return;
     const t = setTimeout(() => setNotice(null), 4000);
     return () => clearTimeout(t);
   }, [notice]);
@@ -1036,16 +1052,19 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
     return Array.from(new Set(src.map((r) => r.company)));
   }, [rows, checked, matchAll]);
 
+  /** The entries a bulk action applies to: the ticked ones, or every entry
+   *  the filter matches. */
+  const bulkIds = async (): Promise<number[]> => {
+    if (!matchAll) return [...checked];
+    const { query, statuses, exclude } = currentQuery();
+    return bankReviewIds(query, statuses, exclude);
+  };
+
   const runBulk = async (action: BankBulkAction, what: string, danger = false): Promise<boolean> => {
     setError(null);
     let ids: number[];
     try {
-      if (matchAll) {
-        const { query, statuses, exclude } = currentQuery();
-        ids = await bankReviewIds(query, statuses, exclude);
-      } else {
-        ids = [...checked];
-      }
+      ids = await bulkIds();
     } catch (err) {
       setError(String(err));
       return false;
@@ -1078,7 +1097,14 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
         setDetail(d);
       }
       setLearnVersion((v) => v + 1);
-      setNotice(action.kind === "unreview" ? unreviewSummary(r) : bulkSummary(r));
+      const summary = action.kind === "unreview" ? unreviewSummary(r) : bulkSummary(r);
+      if (r.applied === 0 && r.skipped.length) {
+        // Nothing changed: that is a failure, not a success to fade away.
+        setError(summary);
+      } else {
+        stickyNotice.current = r.skipped.length ? summary : null;
+        setNotice(summary);
+      }
       return true;
     } catch (err) {
       setError(String(err));
@@ -2173,7 +2199,10 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
         <div class={`dg-wrap${drawerPane ? (pinned ? " with-pinned" : " with-drawer") : ""}`}>
           {(error || notice) && !drawer && (
             // Floats over the grid (never pushes the table down); a notice fades on its own.
-            <div class={`dg-toast${error ? " err" : ""}`} role={error ? "alert" : "status"}>
+            <div
+              class={`dg-toast${error ? " err" : notice === stickyNotice.current ? " warn" : ""}`}
+              role={error ? "alert" : "status"}
+            >
               <span>{error ?? notice}</span>
               {!error && undoLabel && (
                 <button class="dg-undo" title={`Undo: ${undoLabel} (Ctrl+Z)`} onClick={undo} disabled={busy}>
@@ -2249,7 +2278,8 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
         <BulkNarrationModal
           count={bulkCount}
           busy={busy}
-          onApply={(segments) => runBulk({ kind: "setNarration", segments }, "Set narration")}
+          loadIds={bulkIds}
+          onApply={(segments, blankMissing) => runBulk({ kind: "setNarration", segments, blankMissing }, "Set narration")}
           onClose={() => setBulkModal(null)}
         />
       )}
@@ -2856,19 +2886,52 @@ function BulkLedgerModal(p: {
 function BulkNarrationModal(p: {
   count: number;
   busy: boolean;
-  onApply: (segments: NarrationSegment[]) => void;
+  /** The entries it will apply to (for the live preview). */
+  loadIds: () => Promise<number[]>;
+  onApply: (segments: NarrationSegment[], blankMissing: boolean) => void;
   onClose: () => void;
 }) {
   const [segments, setSegments] = useState<NarrationSegment[]>([]);
   const [fields, setFields] = useState<string[]>(DERIVED_FIELDS);
   const [templates, setTemplates] = useState<SavedTemplate[]>([]);
+  const [blankMissing, setBlankMissing] = useState(false);
+  const [ids, setIds] = useState<number[] | null>(null);
+  const [preview, setPreview] = useState<BankNarrationPreview | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   useEffect(() => {
     narrationFieldOptions()
       .then((f) => setFields([...DERIVED_FIELDS, ...f.filter((x) => !DERIVED_FIELDS.some((d) => d.toLowerCase() === x.toLowerCase()))]))
       .catch(() => {});
     loadTemplates().then(setTemplates).catch(() => {});
+    p.loadIds()
+      .then(setIds)
+      .catch((e) => setPreviewError(String(e)));
   }, []);
   const segs = normalizeSegments(segments);
+  const segsKey = templateKey(segs);
+  const hasField = segs.some((s) => s.field != null);
+  // What each entry would get, re-read as the template changes (debounced).
+  useEffect(() => {
+    if (!ids || !segs.length) {
+      setPreview(null);
+      return;
+    }
+    let live = true;
+    const t = setTimeout(() => {
+      bankNarrationPreview(ids, segs, blankMissing)
+        .then((r) => {
+          if (!live) return;
+          setPreview(r);
+          setPreviewError(null);
+        })
+        .catch((e) => live && setPreviewError(String(e)));
+    }, 250);
+    return () => {
+      live = false;
+      clearTimeout(t);
+    };
+  }, [ids, segsKey, blankMissing]);
+  const nothingToSet = preview != null && preview.ready === 0;
   return (
     <Modal
       open
@@ -2879,17 +2942,29 @@ function BulkNarrationModal(p: {
           <button class="ghost" onClick={p.onClose} disabled={p.busy}>
             Cancel
           </button>
-          <button class="primary" disabled={p.busy || segs.length === 0} onClick={() => p.onApply(segs)}>
-            {p.busy ? "Applying…" : "Apply"}
+          <button
+            class="primary"
+            disabled={p.busy || segs.length === 0 || nothingToSet}
+            title={nothingToSet ? "No selected entry would get a narration — see above" : undefined}
+            onClick={() => p.onApply(segs, blankMissing)}
+          >
+            {p.busy ? "Applying…" : preview && preview.ready > 0 && preview.ready < preview.total ? `Apply to ${preview.ready}` : "Apply"}
           </button>
         </>
       }
     >
       <p class="placeholder small">
-        Type the narration; @ merges a column or a derived field (@Counterparty, @Month…), filled in per entry. Entries where a merged
-        field is empty are skipped.
+        Type the narration; @ merges a column or a derived field (@Counterparty, @Month…), filled in per entry.
       </p>
       <MentionInput fields={fields} value={segments} onChange={setSegments} placeholder="Narration — type, @ to merge a field…" />
+      {hasField && (
+        <label class="narr-blank">
+          <input type="checkbox" checked={blankMissing} onChange={(e) => setBlankMissing((e.target as HTMLInputElement).checked)} />{" "}
+          Leave an empty field blank instead of skipping the entry
+        </label>
+      )}
+      {previewError && <p class="error small">{previewError}</p>}
+      {preview && <NarrationPreviewBox preview={preview} blankMissing={blankMissing} />}
       <div class="template-row">
         <button class="ghost" disabled={segs.length === 0} title="Save this template" onClick={() => saveTemplate(segments).then(setTemplates).catch(() => {})}>
           ☆ Save
@@ -2906,6 +2981,42 @@ function BulkNarrationModal(p: {
         ))}
       </div>
     </Modal>
+  );
+}
+
+/** "Sets 8 of 12 · @Remarks is empty on 4 (skipped)" + a few rendered samples. */
+function NarrationPreviewBox({ preview, blankMissing }: { preview: BankNarrationPreview; blankMissing: boolean }) {
+  const { total, ready, readOnly, missing, samples } = preview;
+  const entries = (n: number) => `${n} entr${n === 1 ? "y" : "ies"}`;
+  const warn = ready < total;
+  return (
+    <div class={`narr-preview${ready === 0 ? " none" : warn ? " warn" : ""}`}>
+      <div class="narr-preview-head">
+        {ready === total ? `Sets the narration on all ${entries(total)}.` : `Sets the narration on ${ready} of ${entries(total)}.`}
+        {missing.map((g) => (
+          <div key={g.field}>
+            @{g.field} is empty on {entries(g.count)}
+            {blankMissing ? " — left blank there." : " — skipped (tick the box above to leave it blank)."}
+          </div>
+        ))}
+        {readOnly > 0 && <div>{entries(readOnly)} pushed or deleted — skipped.</div>}
+      </div>
+      <ul class="narr-samples">
+        {samples.map((s) => (
+          <li key={s.entryId}>
+            <span class="narr-src" title={s.particulars}>
+              {s.particulars || "—"}
+            </span>
+            <span class="narr-arrow">→</span>
+            {s.text != null ? (
+              <span class="narr-text">{s.text}</span>
+            ) : (
+              <span class="narr-skip">skipped — {s.missing.map((m) => `@${m}`).join(", ") || "narration"} empty</span>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 
