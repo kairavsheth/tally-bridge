@@ -2218,3 +2218,9 @@ export interface UnpushedSpan {
   to: string | null;
   count: number;
 }
+
+/** Test build only: the companies it may write to in Tally (GUIDs). */
+export interface TestWriteCompanies {
+  isTestBuild: boolean;
+  companies: string[];
+}

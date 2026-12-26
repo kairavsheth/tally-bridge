@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { rememberCompanies } from "./companies";
 import type {
+  TestWriteCompanies,
   TradeTool,
   TradeToolCheck,
   StatementAccountGuess,
@@ -1052,4 +1053,13 @@ export function reportUnpushedSpan(company: string): Promise<UnpushedSpan> {
 /** Write an exported report (.csv only). */
 export function saveReportCsv(path: string, contents: string): Promise<void> {
   return invoke("save_report_csv", { path, contents });
+}
+
+/** Test build only: the companies it may write to in Tally. */
+export function testWriteCompanies(): Promise<TestWriteCompanies> {
+  return invoke("test_write_companies");
+}
+
+export function setTestWriteCompanies(companies: string[]): Promise<TestWriteCompanies> {
+  return invoke("set_test_write_companies", { companies });
 }

@@ -29,6 +29,26 @@ use crate::error::{Error, Result};
 pub const IDENTITY_FILE: &str = "sync_identity.json";
 pub const DEFAULT_PORT: u16 = 47563;
 
+/// The test build's port (and its fallbacks) — clear of [`DEFAULT_PORT`]'s
+/// fallback range, so a test build started first never takes the real app's
+/// port and paired phones keep syncing to the real app.
+pub const TEST_PORT: u16 = 47583;
+
+/// The port a new identity starts on: [`TEST_PORT`] in the test build.
+pub fn default_port() -> u16 {
+    if crate::build_channel::is_test() { TEST_PORT } else { DEFAULT_PORT }
+}
+
+/// The name shown in the QR code / mDNS: the machine name, with " (test)" in
+/// the test build so the two apps never advertise the same instance.
+pub fn desktop_name() -> String {
+    with_test_suffix(machine_name(), crate::build_channel::is_test())
+}
+
+fn with_test_suffix(name: String, test: bool) -> String {
+    if test { format!("{name} (test)") } else { name }
+}
+
 /// Serialises read-modify-write of the file inside this process.
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -215,6 +235,16 @@ pub fn machine_name() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_build_port_range_and_name_stay_clear_of_the_real_app() {
+        let real_last = DEFAULT_PORT + crate::sync::PORT_FALLBACKS;
+        assert!(TEST_PORT > real_last, "the test port must be past the real app's fallbacks");
+        assert_eq!(with_test_suffix("PC".into(), true), "PC (test)");
+        assert_eq!(with_test_suffix("PC".into(), false), "PC");
+        // Not initialised (unit tests) = the real app.
+        assert_eq!(default_port(), DEFAULT_PORT);
+    }
+
     use super::*;
 
     fn dev(n: u8, revoked: bool) -> AllowedDevice {

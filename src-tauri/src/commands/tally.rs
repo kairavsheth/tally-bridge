@@ -78,8 +78,61 @@ pub fn apply_tally_endpoint(state: &AppState) -> Result<()> {
         // Last known company names, for messages about a company not open in
         // Tally (never used to address one — that is always resolved live).
         state.tally.seed_company_names(&cache::read_all_company_names(conn)?);
+        state.tally.set_write_guard(write_guard(conn)?);
     }
     Ok(())
+}
+
+/// Setting: the company GUIDs the **test build** may write to (JSON array).
+pub const TEST_WRITE_COMPANIES_KEY: &str = "test.tallyWriteCompanies";
+
+/// The write guard for this build: `None` in the real app; in the test build
+/// the companies marked as test companies (none marked = no writes at all).
+fn write_guard(conn: &rusqlite::Connection) -> Result<Option<std::collections::HashSet<String>>> {
+    if !crate::build_channel::is_test() {
+        return Ok(None);
+    }
+    Ok(Some(read_test_write_companies(conn)?.into_iter().collect()))
+}
+
+fn read_test_write_companies(conn: &rusqlite::Connection) -> Result<Vec<String>> {
+    Ok(store::get_setting(conn, TEST_WRITE_COMPANIES_KEY)?
+        .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+        .unwrap_or_default())
+}
+
+/// Test build only: which companies it may write to.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestWriteCompanies {
+    pub is_test_build: bool,
+    pub companies: Vec<String>,
+}
+
+#[tauri::command]
+pub fn test_write_companies(state: State<'_, AppState>) -> Result<TestWriteCompanies> {
+    let guard = state.db.lock().unwrap();
+    let conn = guard.as_ref().ok_or_else(|| Error::Auth("database is locked".into()))?;
+    Ok(TestWriteCompanies {
+        is_test_build: crate::build_channel::is_test(),
+        companies: read_test_write_companies(conn)?,
+    })
+}
+
+/// Mark the companies the test build may write to (replaces the set). Refused
+/// in the real app, which has no guard.
+#[tauri::command]
+pub fn set_test_write_companies(state: State<'_, AppState>, companies: Vec<String>) -> Result<TestWriteCompanies> {
+    if !crate::build_channel::is_test() {
+        return Err(Error::InvalidInput("only the test build has test companies".into()));
+    }
+    {
+        let guard = state.db.lock().unwrap();
+        let conn = guard.as_ref().ok_or_else(|| Error::Auth("database is locked".into()))?;
+        store::set_setting(conn, TEST_WRITE_COMPANIES_KEY, &serde_json::to_string(&companies).map_err(|e| Error::InvalidInput(e.to_string()))?)?;
+    }
+    apply_tally_endpoint(state.inner())?;
+    test_write_companies(state)
 }
 
 /// The **Tally Bridge** companies (the ones the user chose at setup / in

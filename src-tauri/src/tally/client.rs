@@ -79,6 +79,11 @@ pub struct TallyClient {
     /// The last company list seen (GUID → name), for read-path resolution and
     /// friendly errors. Writes always re-fetch.
     companies: RwLock<CompanyMemo>,
+    /// The test build's write guard: `Some(set)` = only these company GUIDs
+    /// (marked as test companies in that build) may be written to; every
+    /// other write is refused before anything is sent. `None` = no guard (the
+    /// real app). Reads are never guarded.
+    write_companies: RwLock<Option<std::collections::HashSet<String>>>,
 }
 
 #[derive(Default)]
@@ -147,6 +152,24 @@ impl TallyClient {
             endpoint: RwLock::new(endpoint.to_string()),
             launch_lock: tokio::sync::Mutex::new(()),
             companies: RwLock::new(CompanyMemo::default()),
+            write_companies: RwLock::new(None),
+        }
+    }
+
+    /// Set (or, with `None`, lift) the test build's write guard.
+    pub fn set_write_guard(&self, companies: Option<std::collections::HashSet<String>>) {
+        *self.write_companies.write().unwrap_or_else(|e| e.into_inner()) = companies;
+    }
+
+    /// Refuse a write to `company_guid` the guard doesn't allow.
+    pub fn check_write(&self, company_guid: &str) -> Result<()> {
+        match &*self.write_companies.read().unwrap_or_else(|e| e.into_inner()) {
+            Some(allowed) if !allowed.contains(company_guid) => Err(Error::Tally(
+                "This is the test build: it only writes to Tally companies marked as test companies \
+                 (Settings › Companies). Nothing was sent."
+                    .into(),
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -591,6 +614,7 @@ impl TallyClient {
     /// company is resolved live; `group` is a stock-group name the user just
     /// picked from a live list, and `name` is the new item's own name.
     pub async fn create_stock_item(&self, company_guid: &str, name: &str, group: &str, nse: &str, bse: &str) -> Result<()> {
+        self.check_write(company_guid)?;
         let company = self.resolve_company(company_guid).await?;
         let envelope = super::xml::create_stock_item_envelope(&company.name, name, group, nse, bse);
         let response = self.post_xml(envelope).await?;
@@ -600,6 +624,7 @@ impl TallyClient {
     /// Write a stock item's NSE/BSE ticker fields (blank clears one). The
     /// company and stock item names are re-fetched live by GUID first.
     pub async fn set_stock_tickers(&self, company_guid: &str, stock_item_guid: &str, nse: &str, bse: &str) -> Result<()> {
+        self.check_write(company_guid)?;
         let live = self.live_masters(company_guid, MasterSet::STOCK_ITEMS).await?;
         let stock_item = live.stock_item(stock_item_guid)?;
         let envelope = super::xml::alter_stock_tickers_envelope(&live.company.name, stock_item, nse, bse);
@@ -613,6 +638,7 @@ impl TallyClient {
     /// [`LiveMasters`] snapshot. One voucher per envelope keeps per-entry
     /// acknowledgment isolated.
     pub async fn push_voucher(&self, company: &LiveCompany, tally_message: &str) -> Result<String> {
+        self.check_write(&company.guid)?;
         let envelope = super::xml::import_vouchers_envelope(&company.name, tally_message);
         self.post_xml(envelope).await
     }
@@ -621,6 +647,7 @@ impl TallyClient {
     /// UDF to the parent card ledger's **GUID**. The ledger's company and
     /// current name are re-fetched live first.
     pub async fn alter_ledger_parent_card(&self, company_guid: &str, ledger_guid: &str, parent: Option<&str>) -> Result<()> {
+        self.check_write(company_guid)?;
         let live = self.live_masters(company_guid, MasterSet::LEDGERS).await?;
         let ledger_name = live.ledger(ledger_guid)?;
         let envelope = super::xml::alter_ledger_parent_card_envelope(
@@ -642,6 +669,7 @@ impl TallyClient {
         ledger_guid: &str,
         linked: Option<(&str, &str)>,
     ) -> Result<()> {
+        self.check_write(company_guid)?;
         let live = self.live_masters(company_guid, MasterSet::LEDGERS).await?;
         let ledger_name = live.ledger(ledger_guid)?;
         let (linked_company_guid, linked_ledger_guid) = linked.unwrap_or(("", ""));
@@ -760,6 +788,39 @@ impl LiveMasters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_write_guard_allows_only_test_companies() {
+        let c = TallyClient::new("http://127.0.0.1:9");
+        // No guard (the real app): every company may be written.
+        assert!(c.check_write("A").is_ok());
+        c.set_write_guard(Some(["T".to_string()].into_iter().collect()));
+        assert!(c.check_write("T").is_ok());
+        assert!(c.check_write("A").unwrap_err().to_string().contains("test build"));
+        // An empty set (nothing marked yet) refuses every write.
+        c.set_write_guard(Some(Default::default()));
+        assert!(c.check_write("T").is_err());
+    }
+
+    /// Every write method refuses a non-test company before anything is sent
+    /// (the endpoint here answers nothing; a sent request would be a network
+    /// error, not the guard's message).
+    #[tokio::test]
+    async fn guarded_writes_send_nothing() {
+        let c = TallyClient::new("http://127.0.0.1:9");
+        c.set_write_guard(Some(Default::default()));
+        let live = LiveCompany { guid: "A".into(), name: "A".into(), books_from: None };
+        let errs = [
+            c.push_voucher(&live, "<TALLYMESSAGE/>").await.unwrap_err(),
+            c.create_stock_item("A", "X", "Shares", "X", "").await.unwrap_err(),
+            c.set_stock_tickers("A", "S", "X", "").await.unwrap_err(),
+            c.alter_ledger_parent_card("A", "L", None).await.unwrap_err(),
+            c.alter_ledger_link("A", "L", None).await.unwrap_err(),
+        ];
+        for e in errs {
+            assert!(e.to_string().contains("test build"), "{e}");
+        }
+    }
 
     /// Live check of `ledger_closing_as_of` against a running Tally, when
     /// TALLY_LIVE_TRUTH names a JSON of hand-computed balances (opening + every

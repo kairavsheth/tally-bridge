@@ -1,4 +1,6 @@
 import { Fragment } from "preact";
+import { IS_TEST_BUILD } from "../../lib/updater";
+import { TestCompaniesSection } from "./TestCompaniesSection";
 import "./settings.css";
 import { DevicesView } from "../mobile/DevicesView";
 import { useEffect, useRef, useState } from "preact/hooks";
@@ -1200,7 +1202,13 @@ function renderSection(
     case "backup": return <BackupRecoverSection />;
     case "deleteData": return <DeleteAllDataSection onBackup={() => openSection?.("backup")} />;
     case "tally": return <TallyConnectionSection heading={false} />;
-    case "companies": return <CompaniesSection />;
+    case "companies":
+      return (
+        <>
+          <CompaniesSection />
+          {IS_TEST_BUILD && <TestCompaniesSection />}
+        </>
+      );
     case "security": return <SecuritySection />;
     case "updates": return <UpdatesSection />;
     case "groups": return <GroupRolesSection />;

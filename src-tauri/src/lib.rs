@@ -20,6 +20,7 @@
 
 mod auth;
 mod backup;
+mod build_channel;
 mod commands;
 mod corporate_actions;
 mod csv_import;
@@ -54,6 +55,8 @@ pub fn run() {
         .manage(state::AppState::new())
         .setup(|app| {
             use tauri::Manager;
+            // Test build or real app (own sync port, Tally write guard).
+            build_channel::init(&app.config().identifier);
             // Mobile sync listener: only when a sync identity already exists.
             if let Ok(dir) = app.path().app_data_dir() {
                 let state = app.state::<state::AppState>();
@@ -157,6 +160,8 @@ pub fn run() {
             commands::tally::tally_ping,
             commands::tally::get_tally_connection,
             commands::tally::set_tally_connection,
+            commands::tally::test_write_companies,
+            commands::tally::set_test_write_companies,
             commands::tally::fetch_companies,
             commands::tally::tally_status,
             commands::tally::company_choices,
