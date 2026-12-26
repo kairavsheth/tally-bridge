@@ -454,8 +454,9 @@ pub fn parse_stock_tickers(xml: &str) -> Result<Vec<StockTickers>> {
             Ok(Event::End(e)) => {
                 let t = local_name(e.name().as_ref());
                 if t == "STOCKITEM" {
-                    if cur.name.is_empty() {
-                        cur.name = attr_name.take().unwrap_or_default();
+                    // The NAME attribute first (see parse_ledgers).
+                    if let Some(n) = attr_name.take().filter(|n| !n.is_empty()) {
+                        cur.name = n;
                     }
                     if !cur.name.is_empty() {
                         out.push(std::mem::replace(&mut cur, StockTickers { name: String::new(), nse: None, bse: None }));
@@ -849,6 +850,7 @@ pub fn parse_vouchers(xml: &str) -> Result<Vec<crate::models::TallyVoucher>> {
     let mut v = TallyVoucher::default();
     let mut date: Option<chrono::NaiveDate> = None;
     let mut skip = false;
+    let mut is_invoice: Option<bool> = None;
     // Lines per source: 0 = ALLLEDGERENTRIES, 1 = LEDGERENTRIES,
     // 2 = ALLINVENTORYENTRIES › allocations, 3 = INVENTORYENTRIES › allocations.
     let mut lines: [Vec<TallyVoucherLine>; 4] = Default::default();
@@ -878,6 +880,7 @@ pub fn parse_vouchers(xml: &str) -> Result<Vec<crate::models::TallyVoucher>> {
                     v = TallyVoucher::default();
                     date = None;
                     skip = false;
+                    is_invoice = None;
                     lines.iter_mut().for_each(Vec::clear);
                     unread = [0; 4];
                     inv = None;
@@ -942,6 +945,7 @@ pub fn parse_vouchers(xml: &str) -> Result<Vec<crate::models::TallyVoucher>> {
                     "VOUCHERTYPENAME" => v.voucher_type = val,
                     "VOUCHERNUMBER" => v.number = val,
                     "NARRATION" => v.narration = val,
+                    "ISINVOICE" => is_invoice = tally_bool(&val),
                     "ISCANCELLED" | "ISOPTIONAL" if tally_bool(&val) == Some(true) => skip = true,
                     _ => {}
                 }
@@ -963,9 +967,23 @@ pub fn parse_vouchers(xml: &str) -> Result<Vec<crate::models::TallyVoucher>> {
                         v.date = d;
                         let pick = |a: usize, b: usize| if lines[a].is_empty() && unread[a] == 0 { b } else { a };
                         let (l, i) = (pick(0, 1), pick(2, 3));
-                        v.unread_lines = unread[l] + unread[i];
+                        // An inventory entry's accounting allocations are
+                        // ledger lines of their own only in invoice mode. An
+                        // accounting-view voucher (ISINVOICE No) with stock on
+                        // a ledger line repeats that line under a top-level
+                        // ALLINVENTORYENTRIES (seen live, Tally ERP 9): count
+                        // it once. Without the flag, the allocations count
+                        // only when the ledger lines alone don't balance.
+                        let ledger_net: i64 = lines[l].iter().map(|x| x.amount).sum();
+                        let use_inv = match is_invoice {
+                            Some(b) => b,
+                            None => ledger_net != 0 || unread[l] > 0,
+                        };
+                        v.unread_lines = unread[l] + if use_inv { unread[i] } else { 0 };
                         let mut all = std::mem::take(&mut lines[l]);
-                        all.append(&mut lines[i]);
+                        if use_inv {
+                            all.append(&mut lines[i]);
+                        }
                         v.lines = all;
                         out.push(std::mem::take(&mut v));
                     }
@@ -1034,7 +1052,8 @@ pub fn parse_masters(xml: &str, tag: &str) -> Result<Vec<crate::models::TallyMas
             Ok(Event::End(e)) => {
                 let t = local_name(e.name().as_ref());
                 if t == tag {
-                    let name = cur_name.take().or_else(|| attr_name.take()).unwrap_or_default();
+                    // The NAME attribute first (see parse_ledgers).
+                    let name = attr_name.take().filter(|n| !n.is_empty()).or_else(|| cur_name.take()).unwrap_or_default();
                     if !name.is_empty() {
                         items.push(crate::models::TallyMasterRef {
                             name,
@@ -1241,7 +1260,10 @@ pub fn parse_ledgers(xml: &str) -> Result<Vec<TallyLedger>> {
             Ok(Event::End(e)) => {
                 let tag = local_name(e.name().as_ref());
                 if tag == "LEDGER" {
-                    let name = name.take().or_else(|| ledger_name_attr.take());
+                    // The NAME attribute is the master's name as vouchers spell
+                    // it; the first <NAME> of LANGUAGENAME.LIST can differ
+                    // (seen live: "SHARES" for the ledger "Shares").
+                    let name = ledger_name_attr.take().filter(|n| !n.is_empty()).or_else(|| name.take());
                     if let (Some(name), Some(guid)) = (name, guid.take()) {
                         let parent = parent.take();
                         // Provisional (built-in guesses only): the cache
@@ -1731,6 +1753,52 @@ mod tests {
         assert_eq!(v[1].lines.len(), 1);
         assert_eq!(v[1].unread_lines, 1);
         assert!(vouchers_request("Acme", d(2026, 4, 1), d(2026, 12, 31)).contains("AllInventoryEntries.AccountingAllocations.LedgerName"));
+    }
+
+    #[test]
+    fn parse_vouchers_counts_an_accounting_view_stock_line_once() {
+        // Shape seen live (Tally ERP 9): a journal in accounting-voucher view
+        // with the stock on the Shares line repeats that line under a
+        // top-level ALLINVENTORYENTRIES with its own accounting allocation.
+        let mirrored = |flag: &str| {
+            format!(
+                r#"<ENVELOPE><VOUCHER VCHTYPE="Journal"><DATE TYPE="Date">20260331</DATE><GUID>v-7</GUID>{flag}
+            <ALLLEDGERENTRIES.LIST><LEDGERNAME>Shares</LEDGERNAME><AMOUNT>-124.00</AMOUNT>
+              <INVENTORYALLOCATIONS.LIST><STOCKITEMNAME>S1</STOCKITEMNAME><AMOUNT>-124.00</AMOUNT></INVENTORYALLOCATIONS.LIST>
+            </ALLLEDGERENTRIES.LIST>
+            <ALLLEDGERENTRIES.LIST><LEDGERNAME>Broker</LEDGERNAME><AMOUNT>124.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+            <ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>S1</STOCKITEMNAME><AMOUNT>-124.00</AMOUNT>
+              <ACCOUNTINGALLOCATIONS.LIST><LEDGERNAME>Shares</LEDGERNAME><AMOUNT>-124.00</AMOUNT></ACCOUNTINGALLOCATIONS.LIST>
+            </ALLINVENTORYENTRIES.LIST>
+          </VOUCHER></ENVELOPE>"#
+            )
+        };
+        for flag in ["<ISINVOICE>No</ISINVOICE>", ""] {
+            let v = parse_vouchers(&mirrored(flag)).unwrap();
+            let names: Vec<(&str, i64)> = v[0].lines.iter().map(|l| (l.ledger.as_str(), l.amount)).collect();
+            assert_eq!(names, vec![("Shares", -12400), ("Broker", 12400)], "flag {flag:?}");
+        }
+        // Invoice mode: the allocations are the stock ledger's lines.
+        let inv = r#"<ENVELOPE><VOUCHER VCHTYPE="Sales"><DATE TYPE="Date">20261205</DATE><GUID>v-8</GUID><ISINVOICE>Yes</ISINVOICE>
+            <ALLLEDGERENTRIES.LIST><LEDGERNAME>Navin Desai</LEDGERNAME><AMOUNT>-100.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+            <ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>Widget</STOCKITEMNAME><AMOUNT>100.00</AMOUNT>
+              <ACCOUNTINGALLOCATIONS.LIST><LEDGERNAME>Sales</LEDGERNAME><AMOUNT>100.00</AMOUNT></ACCOUNTINGALLOCATIONS.LIST>
+            </ALLINVENTORYENTRIES.LIST></VOUCHER></ENVELOPE>"#;
+        assert_eq!(parse_vouchers(inv).unwrap()[0].lines.len(), 2);
+    }
+
+    #[test]
+    fn masters_take_the_name_attribute_over_the_language_name() {
+        // Seen live: LANGUAGENAME.LIST's first <NAME> was "SHARES" for the
+        // ledger "Shares" — vouchers spell it as the attribute does.
+        let xml = r#"<ENVELOPE><LEDGER NAME="Shares"><GUID>g-1</GUID><PARENT>Shares</PARENT>
+            <LANGUAGENAME.LIST><NAME.LIST><NAME>SHARES</NAME></NAME.LIST></LANGUAGENAME.LIST></LEDGER>
+            <LEDGER><GUID>g-2</GUID><LANGUAGENAME.LIST><NAME.LIST><NAME>Cash</NAME></NAME.LIST></LANGUAGENAME.LIST></LEDGER></ENVELOPE>"#;
+        let l = parse_ledgers(xml).unwrap();
+        assert_eq!(l[0].name, "Shares");
+        assert_eq!(l[1].name, "Cash");
+        let m = parse_masters(&xml.replace("LEDGER", "STOCKITEM"), "STOCKITEM").unwrap();
+        assert_eq!(m[0].name, "Shares");
     }
 
     #[test]

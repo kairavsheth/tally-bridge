@@ -259,13 +259,25 @@ pub fn build_ledgers(i: &Inputs) -> Built {
     let mut early_mismatched = Vec::new();
     for l in i.tally {
         let revenue = is_revenue(&l.parent, i.parents, i.natures);
+        // Profit & Loss A/c (the only ledger under Primary): Tally's as-of
+        // balance adds the current year's profit (incl. stock valuation)
+        // to it, which the income / expense heads here already carry. Its
+        // opening is the balance at the year start (earlier years' profit
+        // only), and its as-of figures aren't a self-check (seen live).
+        let pl = l.parent.is_empty();
         let (before, dr, cr) = movement.get(&l.name).copied().unwrap_or_default();
-        if let (false, Some(b)) = (revenue, l.balance_year_start) {
+        if let (false, false, Some(b)) = (revenue, pl, l.balance_year_start) {
             if b + before != l.balance_before {
                 early_mismatched.push(l.name.clone());
             }
         }
-        let opening = if revenue { before } else { l.balance_before };
+        let opening = if revenue {
+            before
+        } else if pl {
+            l.balance_year_start.unwrap_or(l.balance_before) + before
+        } else {
+            l.balance_before
+        };
         rows.push(ReportLedger {
             guid: l.guid.clone(),
             name: l.name.clone(),
@@ -275,7 +287,7 @@ pub fn build_ledgers(i: &Inputs) -> Built {
             tally_opening: opening,
             tally_dr: dr,
             tally_cr: cr,
-            tally_closing_check: (!revenue).then_some(l.balance_at_end),
+            tally_closing_check: (!revenue && !pl).then_some(l.balance_at_end),
             unpushed: all.get(&l.guid).cloned().unwrap_or_default(),
             reviewed: rev.get(&l.guid).cloned().unwrap_or_default(),
         });
@@ -658,6 +670,28 @@ mod tests {
         let vs = vec![v(d(2026, 6, 1), &[("Food", -50), ("HDFC Bank", 50)])];
         let i = Inputs { tally: &tally, parents: &p, natures: &HashMap::new(), vouchers: &vs, postings: &[], from: d(2026, 12, 1), to: d(2026, 12, 31), year_start: d(2026, 4, 1) };
         assert_eq!(build_ledgers(&i).early_mismatched, vec!["HDFC Bank".to_string()]);
+    }
+
+    #[test]
+    fn profit_and_loss_opens_at_the_year_start_and_is_no_self_check() {
+        // Seen live: Tally's as-of balance of Profit & Loss A/c (the ledger
+        // under Primary) adds the year's profit / stock valuation, e.g. 4,157
+        // on 30 Nov against 4,057 at 31 Mar.
+        let p = parents();
+        let mut pl = tl("g-pl", "Profit & Loss A/c", "", -415_763, -415_763);
+        pl.balance_year_start = Some(-405_763);
+        let tally = vec![pl];
+        let i = Inputs { tally: &tally, parents: &p, natures: &HashMap::new(), vouchers: &[], postings: &[], from: d(2026, 12, 1), to: d(2026, 12, 31), year_start: d(2026, 4, 1) };
+        let b = build_ledgers(&i);
+        assert!(b.early_mismatched.is_empty());
+        assert_eq!(b.rows[0].tally_opening, -405_763);
+        assert_eq!(b.rows[0].tally_closing_check, None);
+        // A period that starts at the year start: the balance before it is
+        // already the year start's.
+        let tally = vec![tl("g-pl", "Profit & Loss A/c", "", 0, -405_763)];
+        let i = Inputs { tally: &tally, from: d(2025, 4, 1), to: d(2026, 3, 31), year_start: d(2025, 4, 1), ..i };
+        let b = build_ledgers(&i);
+        assert_eq!((b.rows[0].tally_opening, b.rows[0].tally_closing_check), (0, None));
     }
 
     #[test]
