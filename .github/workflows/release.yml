@@ -5,6 +5,18 @@
 # doesn't bump the version still builds (and keeps the installers as a
 # workflow artifact) but publishes nothing.
 #
+# Only `main` publishes. Started by hand on any other branch (Actions › Build &
+# release › Run workflow), it builds the side-by-side **test** variant
+# (src-tauri/tauri.test.conf.json: its own app id, data folder and name, no
+# updater) and keeps it as a workflow artifact — never a release, so the
+# installed apps' updater can't pick it up. See docs/test-builds.md.
+#
+# Two jobs: `release` runs only on main and is the only one with write access
+# and the signing secrets; `test-build` runs on every other branch with
+# read-only access and no secrets. Keep the secrets in a GitHub Environment
+# limited to main as well (docs/test-builds.md), since a branch can edit this
+# file.
+#
 # Releases are published to this (public) repo. Each release carries
 # `latest.json`, the feed the in-app updater reads (`plugins.updater.endpoints`
 # in tauri.conf.json). Secrets needed — see docs/updates.md:
@@ -20,16 +32,15 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-permissions:
-  contents: write
-
-env:
-  TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-  TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+# Nothing by default; each job asks for what it needs.
+permissions: {}
 
 jobs:
-  windows:
+  release:
+    if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -51,6 +62,8 @@ jobs:
       # public key — fail early with a clear message rather than mid-build.
       - name: Check updater signing setup
         shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
             echo "::error::Secret TAURI_SIGNING_PRIVATE_KEY is not set — see docs/updates.md"; exit 1
@@ -80,6 +93,8 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: v__VERSION__
           releaseName: Tally Bridge v__VERSION__
@@ -92,11 +107,54 @@ jobs:
 
       - name: Build only
         if: steps.version.outputs.publish != 'true'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npm run tauri build
 
       - uses: actions/upload-artifact@v4
         with:
           name: tally-bridge-${{ steps.version.outputs.version }}-windows
+          path: |
+            src-tauri/target/release/bundle/msi/*.msi
+            src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+
+  # Any other branch: the side-by-side test variant, unsigned for the updater
+  # on purpose (a test build never updates itself). Read-only, no secrets.
+  test-build:
+    if: github.ref != 'refs/heads/main'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Read version
+        id: version
+        shell: bash
+        run: echo "version=$(node -p "require('./src-tauri/tauri.conf.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Build the side-by-side test variant
+        run: npm run tauri build -- --config src-tauri/tauri.test.conf.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tally-bridge-${{ steps.version.outputs.version }}-windows-test
           path: |
             src-tauri/target/release/bundle/msi/*.msi
             src-tauri/target/release/bundle/nsis/*.exe

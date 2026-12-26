@@ -70,6 +70,9 @@ pub async fn set_tally_connection(
 pub fn apply_tally_endpoint(state: &AppState) -> Result<()> {
     let guard = state.db.lock().unwrap();
     if let Some(conn) = guard.as_ref() {
+        // The write guard first, and failing closed: an error further down
+        // must never leave the test build unguarded.
+        state.tally.set_write_guard(write_guard(crate::build_channel::is_test(), conn));
         let host = store::get_setting(conn, TallyClient::HOST_SETTING_KEY)?.unwrap_or_default();
         let port = store::get_setting(conn, TallyClient::PORT_SETTING_KEY)?.unwrap_or_default();
         state
@@ -80,6 +83,65 @@ pub fn apply_tally_endpoint(state: &AppState) -> Result<()> {
         state.tally.seed_company_names(&cache::read_all_company_names(conn)?);
     }
     Ok(())
+}
+
+/// Setting: the company GUIDs the **test build** may write to (JSON array).
+pub const TEST_WRITE_COMPANIES_KEY: &str = "test.tallyWriteCompanies";
+
+/// The write guard for this build: `None` in the real app; in the test build
+/// the companies marked as test companies (none marked = no writes at all).
+/// Never `None` in the test build: a setting it can't read allows nothing.
+pub(crate) fn write_guard(is_test: bool, conn: &rusqlite::Connection) -> Option<std::collections::HashSet<String>> {
+    if !is_test {
+        return None;
+    }
+    Some(read_test_write_companies(conn).unwrap_or_default().into_iter().collect())
+}
+
+/// The guard a client starts with before any database is open: in the test
+/// build, nothing may be written until the test companies are read.
+pub(crate) fn startup_write_guard(is_test: bool) -> Option<std::collections::HashSet<String>> {
+    is_test.then(Default::default)
+}
+
+fn read_test_write_companies(conn: &rusqlite::Connection) -> Result<Vec<String>> {
+    Ok(store::get_setting(conn, TEST_WRITE_COMPANIES_KEY)?
+        .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+        .unwrap_or_default())
+}
+
+/// Test build only: which companies it may write to.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestWriteCompanies {
+    pub is_test_build: bool,
+    pub companies: Vec<String>,
+}
+
+#[tauri::command]
+pub fn test_write_companies(state: State<'_, AppState>) -> Result<TestWriteCompanies> {
+    let guard = state.db.lock().unwrap();
+    let conn = guard.as_ref().ok_or_else(|| Error::Auth("database is locked".into()))?;
+    Ok(TestWriteCompanies {
+        is_test_build: crate::build_channel::is_test(),
+        companies: read_test_write_companies(conn)?,
+    })
+}
+
+/// Mark the companies the test build may write to (replaces the set). Refused
+/// in the real app, which has no guard.
+#[tauri::command]
+pub fn set_test_write_companies(state: State<'_, AppState>, companies: Vec<String>) -> Result<TestWriteCompanies> {
+    if !crate::build_channel::is_test() {
+        return Err(Error::InvalidInput("only the test build has test companies".into()));
+    }
+    {
+        let guard = state.db.lock().unwrap();
+        let conn = guard.as_ref().ok_or_else(|| Error::Auth("database is locked".into()))?;
+        store::set_setting(conn, TEST_WRITE_COMPANIES_KEY, &serde_json::to_string(&companies).map_err(|e| Error::InvalidInput(e.to_string()))?)?;
+    }
+    apply_tally_endpoint(state.inner())?;
+    test_write_companies(state)
 }
 
 /// The **Tally Bridge** companies (the ones the user chose at setup / in
@@ -535,6 +597,30 @@ fn now() -> NaiveDateTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_test_build_refuses_writes_when_its_settings_cant_be_read() {
+        let client = TallyClient::new("http://localhost:9000");
+        // Before any database: closed in the test build, open in the real app.
+        client.set_write_guard(startup_write_guard(true));
+        assert!(client.check_write("C").is_err());
+        assert!(startup_write_guard(false).is_none());
+        // No settings table at all: the read fails, nothing is allowed.
+        let broken = rusqlite::Connection::open_in_memory().unwrap();
+        client.set_write_guard(write_guard(true, &broken));
+        assert!(client.check_write("C").is_err());
+        // A malformed setting allows nothing either.
+        broken.execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)").unwrap();
+        store::set_setting(&broken, TEST_WRITE_COMPANIES_KEY, "{not json").unwrap();
+        client.set_write_guard(write_guard(true, &broken));
+        assert!(client.check_write("C").is_err());
+        // Marked companies, and only they.
+        store::set_setting(&broken, TEST_WRITE_COMPANIES_KEY, r#"["C"]"#).unwrap();
+        client.set_write_guard(write_guard(true, &broken));
+        assert!(client.check_write("C").is_ok() && client.check_write("D").is_err());
+        // The real app has no guard.
+        assert!(write_guard(false, &broken).is_none());
+    }
 
     #[test]
     fn a_refused_list_is_not_called_unreachable() {

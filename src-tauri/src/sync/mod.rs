@@ -34,7 +34,7 @@ use identity::Identity;
 use routes::Ctx;
 
 /// How many consecutive ports after the preferred one are tried.
-const PORT_FALLBACKS: u16 = 10;
+pub(crate) const PORT_FALLBACKS: u16 = 10;
 
 type SharedDb = Arc<Mutex<Option<Connection>>>;
 
@@ -230,7 +230,7 @@ pub fn ensure_identity(handle: &SyncHandle, dir: &Path, db: &SharedDb) -> Result
                         pk
                     }
                 };
-                identity::generate(&identity::machine_name(), identity::DEFAULT_PORT, pk)?
+                identity::generate(&identity::desktop_name(), identity::default_port(), pk)?
             }
         };
         id.devices = identity::devices_from_db(conn)?;

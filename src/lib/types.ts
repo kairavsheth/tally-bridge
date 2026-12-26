@@ -2231,6 +2231,12 @@ export interface UnpushedSpan {
   count: number;
 }
 
+/** Test build only: the companies it may write to in Tally (GUIDs). */
+export interface TestWriteCompanies {
+  isTestBuild: boolean;
+  companies: string[];
+}
+
 /** Settings › Usage statistics. */
 export interface TelemetryStatus {
   /** The user's switch (default on). */

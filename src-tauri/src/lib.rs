@@ -20,6 +20,7 @@
 
 mod auth;
 mod backup;
+mod build_channel;
 mod commands;
 mod corporate_actions;
 mod csv_import;
@@ -55,6 +56,13 @@ pub fn run() {
         .manage(state::AppState::new())
         .setup(|app| {
             use tauri::Manager;
+            // Test build or real app (own sync port, Tally write guard).
+            build_channel::init(&app.config().identifier);
+            // The test build writes nothing to Tally until its test companies
+            // are read at unlock (fails closed).
+            app.state::<state::AppState>()
+                .tally
+                .set_write_guard(commands::tally::startup_write_guard(build_channel::is_test()));
             // Usage statistics: a no-op until a PostHog key is configured.
             telemetry::init(&app.config().identifier, &app.package_info().version.to_string());
             telemetry::install_panic_hook();
@@ -164,6 +172,8 @@ pub fn run() {
             commands::tally::tally_ping,
             commands::tally::get_tally_connection,
             commands::tally::set_tally_connection,
+            commands::tally::test_write_companies,
+            commands::tally::set_test_write_companies,
             commands::tally::fetch_companies,
             commands::tally::tally_status,
             commands::tally::company_choices,

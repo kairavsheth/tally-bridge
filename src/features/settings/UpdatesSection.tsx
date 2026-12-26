@@ -3,6 +3,7 @@ import {
   autoCheckEnabled,
   checkForUpdate,
   installUpdate,
+  IS_TEST_BUILD,
   setAutoCheck,
   useUpdater,
 } from "../../lib/updater";
@@ -26,6 +27,16 @@ export function UpdatesSection() {
     });
     if (ok) installUpdate();
   };
+
+  if (IS_TEST_BUILD) {
+    return (
+      <p class="placeholder small">
+        This is a <strong>test build</strong> of Tally Bridge ({u.current ?? "…"}). It keeps its own
+        data, apart from the installed app, and never updates itself. Install a newer test build by
+        hand.
+      </p>
+    );
+  }
 
   return (
     <>
