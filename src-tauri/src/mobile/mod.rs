@@ -12,6 +12,7 @@ pub mod dedupe;
 pub mod enrich;
 pub mod matching;
 pub mod pairing;
+pub mod people;
 
 use chrono::NaiveDate;
 
@@ -205,6 +206,7 @@ pub(crate) mod tests {
             settlement_reason: None,
             deleted: false,
             deleted_reason: None,
+            people: None,
         }
     }
 

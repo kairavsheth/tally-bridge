@@ -440,6 +440,7 @@ async fn hello(ctx: &Arc<Ctx>, peer: &Peer, body: Bytes) -> Resp {
                     seq: Some(mobile::current_seq(conn)?),
                     server_time: now,
                     txn_sources: accepted_txn_sources(),
+                    input_fields: accepted_input_fields(),
                 })
             };
             match run() {
@@ -464,6 +465,7 @@ async fn hello(ctx: &Arc<Ctx>, peer: &Peer, body: Bytes) -> Resp {
                     seq: None,
                     server_time: now_ms(),
                     txn_sources: accepted_txn_sources(),
+                    input_fields: accepted_input_fields(),
                 },
             )
         },

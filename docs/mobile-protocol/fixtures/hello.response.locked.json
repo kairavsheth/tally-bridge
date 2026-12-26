@@ -6,5 +6,6 @@
   "deviceStatus": "active",
   "desktopName": "ACCOUNTS-PC",
   "serverTime": 1794470405123,
-  "txnSources": ["sms", "manual", "mail"]
+  "txnSources": ["sms", "manual", "mail"],
+  "inputFields": ["people"]
 }

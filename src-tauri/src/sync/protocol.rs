@@ -281,6 +281,52 @@ pub struct Input {
     pub settlement_reason: Option<String>,
     pub deleted: bool,
     pub deleted_reason: Option<String>,
+    /// Who the payment was with or for (PROTOCOL.md section 3.3, People), only from a phone whose
+    /// hello listed `people` in `inputFields`. Kept as raw JSON on the wire so
+    /// a malformed value never refuses the page: `mobile::clean_people`
+    /// checks it, normalises it to [`People`] or drops it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub people: Option<serde_json::Value>,
+}
+
+impl Input {
+    /// The checked `people` field (`None` when absent or not a [`People`]).
+    pub fn people(&self) -> Option<People> {
+        self.people.clone().and_then(|v| serde_json::from_value(v).ok())
+    }
+}
+
+/// At most this many names in `people.with`.
+pub const PEOPLE_MAX: usize = 10;
+/// A name in `people.with` is at most this many characters.
+pub const PERSON_NAME_MAX_CHARS: usize = 60;
+
+/// `input.people`: who a payment was shared with or made for. Not a split
+/// amount and not `onBehalfOf` (PROTOCOL.md section 3.3, People).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct People {
+    /// Empty = the person said they were alone ("Just me").
+    #[serde(default)]
+    pub with: Vec<Person>,
+    /// `ride` / `split` / `other` (anything else reads as `other`).
+    #[serde(rename = "for", default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Person {
+    pub name: String,
+    /// A family member's Tally company GUID (from `/v1/reference` companies).
+    #[serde(default)]
+    pub company: Option<String>,
+}
+
+/// The `input` fields beyond the original set that this desktop reads
+/// (`HelloResponse.input_fields`). `place` waits for a decision.
+pub fn accepted_input_fields() -> Vec<String> {
+    vec!["people".to_string()]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,6 +394,10 @@ pub struct HelloResponse {
     /// desktop, which accepts only `sms` and `manual`.
     #[serde(default)]
     pub txn_sources: Vec<String>,
+    /// The optional `input` fields this desktop reads (`people`). Absent from
+    /// an older desktop, which would drop them: the phone leaves them out.
+    #[serde(default)]
+    pub input_fields: Vec<String>,
 }
 
 /// `HelloResponse.txn_sources` of this build.

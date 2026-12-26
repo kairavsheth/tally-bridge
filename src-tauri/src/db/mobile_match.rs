@@ -284,6 +284,25 @@ fn strip_enrichment(conn: &Connection, uuid: &str, entry_id: i64) -> Result<()> 
     Ok(())
 }
 
+/// The txn's checked `people`, with a company that isn't one of this PC's
+/// Bridge companies cleared (treated as a name only).
+fn known_people(conn: &Connection, input: &Input) -> Result<Option<crate::sync::protocol::People>> {
+    let Some(mut p) = input.people() else { return Ok(None) };
+    for person in &mut p.with {
+        if let Some(c) = &person.company {
+            let known: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tally_companies WHERE guid = ?1 AND in_bridge = 1)",
+                [c],
+                |r| r.get(0),
+            )?;
+            if !known {
+                person.company = None;
+            }
+        }
+    }
+    Ok(Some(p))
+}
+
 /// (Re)write this txn's enrichment onto its linked entry: confirmed input is
 /// written, anything else (needs details / auto-filled) removes what mobile
 /// wrote. Records `applied_rev` (the rev whose confirmed input the entry now
@@ -326,6 +345,7 @@ pub fn sync_enrichment(conn: &Connection, uuid: &str, now: i64) -> Result<()> {
         reference,
         receipt_type: input.receipt_type.map(|r| r.as_str().to_string()),
         settlement_reason: input.settlement_reason.clone(),
+        people: known_people(conn, &input)?,
     };
     let meta = store::entry_metadata(conn, entry_id)?;
     let pushed = store::entry_push_locked(conn, entry_id)?;

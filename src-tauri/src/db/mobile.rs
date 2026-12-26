@@ -713,6 +713,13 @@ fn process_txn(
     record_rejections: bool,
     now: i64,
 ) -> Result<Ack> {
+    // A bad `people` value is dropped, never the row (PROTOCOL.md 3.3, People). The
+    // log line names the txn and the rule, never a person.
+    let mut cleaned = t.clone();
+    if let Some(why) = crate::mobile::people::clean_people(&mut cleaned.input) {
+        eprintln!("mobile sync: txn {} rev {}: dropped its people field ({})", t.uuid, t.rev, why.as_str());
+    }
+    let t = &cleaned;
     let existing = load_existing(conn, &t.uuid)?;
     let pushed = entry_is_pushed(conn, existing.as_ref().and_then(|e| e.matched_entry_id))?;
     let decision = plan_txn_push(existing.as_ref().map(|e| &e.head), &device.id, t, pushed);

@@ -7,7 +7,8 @@
 //! - Only `reviewState = confirmed`, not-deleted input is written, as
 //!   `metadata.expense {category, tags, comment, source: "mobile"}` plus
 //!   `metadata.mobile {givenName, onBehalfOf, counterparty, reference,
-//!   receiptType, settlementReason, deviceId, uuid, rev}`. A newer rev rewrites them; the plan touches
+//!   receiptType, settlementReason, deviceId, uuid, rev}` (+ `people` when the
+//!   phone sent it, section 3.3, People). A newer rev rewrites them; the plan touches
 //!   metadata only (never narration, ledgers, status or review state).
 //! - An expense report's own `metadata.expense` is never overwritten: the txn
 //!   is linked and only `metadata.mobile` is written.
@@ -41,6 +42,9 @@ pub struct EnrichTxn {
     pub receipt_type: Option<String>,
     /// With a settlement: `refund`, `split`, ... (free text).
     pub settlement_reason: Option<String>,
+    /// Who it was with or for (checked; unknown companies already cleared by
+    /// the caller).
+    pub people: Option<crate::sync::protocol::People>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +191,10 @@ pub fn plan_enrichment(existing_metadata: &Value, txn: &EnrichTxn, entry_pushed:
         "uuid": txn.uuid,
         "rev": txn.rev,
     });
+    let mut mobile = mobile;
+    if let Some(p) = &txn.people {
+        mobile["people"] = serde_json::to_value(p).expect("people serialises");
+    }
     finish(
         existing_metadata,
         MetadataEdit {
@@ -229,6 +237,7 @@ mod tests {
             reference: Some("412345678901".into()),
             receipt_type: None,
             settlement_reason: None,
+            people: None,
         }
     }
 
@@ -415,5 +424,24 @@ mod tests {
         let mut m = Value::Null;
         plan_enrichment(&Value::Null, &txn(), false).apply_to(&mut m);
         assert_eq!(m["mobile"]["uuid"], "u1");
+    }
+
+    #[test]
+    fn people_are_written_only_when_sent() {
+        use crate::sync::protocol::{People, Person};
+        let none = applied(&json!({}), &txn());
+        assert!(none["mobile"].get("people").is_none(), "no key without people");
+        let t = EnrichTxn {
+            people: Some(People {
+                with: vec![Person { name: "Asha".into(), company: None }],
+                reason: Some("ride".into()),
+            }),
+            ..txn()
+        };
+        let m = applied(&json!({}), &t);
+        assert_eq!(m["mobile"]["people"], json!({"with": [{"name": "Asha", "company": null}], "for": "ride"}));
+        // Un-confirming removes it with the rest of the phone's input.
+        let gone = applied(&m, &EnrichTxn { review_state: ReviewState::AutoFilled, ..t });
+        assert!(gone.get("mobile").is_none());
     }
 }
