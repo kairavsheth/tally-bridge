@@ -5,6 +5,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { rememberCompanies } from "./companies";
 import type {
   TestWriteCompanies,
+  TelemetryStatus,
   TradeTool,
   TradeToolCheck,
   StatementAccountGuess,
@@ -431,6 +432,14 @@ export async function entryFilterContext(): Promise<EntryFilterContext> {
 }
 
 /** Read a UI setting (saved/recent Day Book queries live here). */
+export function telemetryStatus(): Promise<TelemetryStatus> {
+  return invoke("telemetry_status");
+}
+
+export function setTelemetryEnabled(enabled: boolean): Promise<TelemetryStatus> {
+  return invoke("set_telemetry_enabled", { enabled });
+}
+
 export function getSetting(key: string): Promise<string | null> {
   return invoke("get_setting", { key });
 }

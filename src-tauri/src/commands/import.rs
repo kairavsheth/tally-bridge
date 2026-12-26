@@ -508,6 +508,25 @@ pub async fn confirm_import(
     state: State<'_, AppState>,
     args: ConfirmImportArgs,
 ) -> Result<ImportSaveResult> {
+    let kind = if args.file_hash.starts_with(crate::ingest::passbook::HASH_PREFIX) {
+        "passbook"
+    } else if args.file_hash.starts_with(crate::ingest::splitwise::HASH_PREFIX) {
+        "splitwise"
+    } else {
+        "file"
+    };
+    let (rows, skipped) = (args.rows.len() as i64, args.rows.iter().filter(|r| r.skip).count() as i64);
+    let r = confirm_import_run(state, args).await;
+    if r.is_ok() {
+        crate::telemetry::capture(crate::telemetry::statement_imported(kind, rows, skipped));
+    }
+    r
+}
+
+async fn confirm_import_run(
+    state: State<'_, AppState>,
+    args: ConfirmImportArgs,
+) -> Result<ImportSaveResult> {
     if args.company.trim().is_empty() || args.bank_ledger_guid.trim().is_empty() {
         return Err(Error::InvalidInput("company and bank ledger are required".into()));
     }

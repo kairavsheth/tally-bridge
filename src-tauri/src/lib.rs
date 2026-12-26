@@ -38,6 +38,7 @@ mod mobile;
 mod state;
 mod sync;
 mod tally;
+mod telemetry;
 #[cfg(test)]
 mod test_support;
 mod trades;
@@ -62,6 +63,10 @@ pub fn run() {
             app.state::<state::AppState>()
                 .tally
                 .set_write_guard(commands::tally::startup_write_guard(build_channel::is_test()));
+            // Usage statistics: a no-op until a PostHog key is configured.
+            telemetry::init(&app.config().identifier, &app.package_info().version.to_string());
+            telemetry::install_panic_hook();
+            telemetry::start_sender();
             // Mobile sync listener: only when a sync identity already exists.
             if let Ok(dir) = app.path().app_data_dir() {
                 let state = app.state::<state::AppState>();
@@ -71,6 +76,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::auth::auth_status,
+            commands::telemetry::telemetry_status,
+            commands::telemetry::set_telemetry_enabled,
             commands::auth::list_fido_devices,
             commands::auth::setup_database,
             commands::auth::unlock_database,
