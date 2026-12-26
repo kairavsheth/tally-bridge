@@ -1033,6 +1033,74 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_people_reach_the_entry_and_the_learner_only() {
+        let c = db();
+        let d = pair(&c, 1);
+        let st = stmt(&c, LED, "2026-11-01", "2026-11-30");
+        let e = entry(&c, st, LED, "2026-11-11", 54900, false, "BUNDL TECH");
+        let mut x = t(U1, 1);
+        x.input.people = Some(json!({"with": [
+            {"name": "  Asha  ", "company": null},
+            {"name": "Ravi", "company": CO},
+            {"name": "Meera", "company": "not-one-of-ours"}
+        ], "for": "Ride"}));
+        assert_eq!(push(&c, &d, x.clone()), AckStatus::Accepted);
+        let m = meta(&c, e);
+        // Trimmed, `for` lowercased, an unknown company kept as a name only.
+        assert_eq!(m["mobile"]["people"], json!({"with": [
+            {"name": "Asha", "company": null},
+            {"name": "Ravi", "company": CO},
+            {"name": "Meera", "company": null}
+        ], "for": "ride"}));
+        let row = store::get_entry(&c, e).unwrap().unwrap();
+        let ctx = crate::db::daybook::context(&c, &row).unwrap();
+        let mc = ctx.mobile.unwrap();
+        assert_eq!(mc.people, vec!["n:asha".to_string(), format!("co:{CO}"), "n:meera".into()]);
+        assert_eq!(mc.people_for.as_deref(), Some("ride"));
+        // Un-confirming takes it off the entry with the rest.
+        let mut y = x;
+        y.rev = 2;
+        y.input.review_state = crate::sync::protocol::ReviewState::AutoFilled;
+        push(&c, &d, y);
+        assert!(meta(&c, e).pointer("/mobile/people").is_none());
+    }
+
+    #[test]
+    fn a_bad_people_value_is_dropped_without_a_name_anywhere() {
+        let c = db();
+        let d = pair(&c, 1);
+        let st = stmt(&c, LED, "2026-11-01", "2026-11-30");
+        let e = entry(&c, st, LED, "2026-11-11", 54900, false, "BUNDL TECH");
+        let mut x = t(U1, 1);
+        // A name over 60 characters breaks the rule; the payment still lands.
+        let long = format!("Zebulon {}", "x".repeat(60));
+        x.input.people = Some(json!({"with": [{"name": "Zebulon"}, {"name": long}], "for": "split"}));
+        let page = apply_txn_page(&c, &d, std::slice::from_ref(&x), &[], NOW).unwrap();
+        assert_eq!(page.acks[0].status, AckStatus::Accepted);
+        assert_eq!(state(&c, U1).2, Some(e));
+        let m = meta(&c, e);
+        assert_eq!(m["expense"]["category"], "Food");
+        assert!(m.pointer("/mobile/people").is_none());
+        // Not stored on the phone row either.
+        let stored: String = c.query_row("SELECT input FROM mobile_txns WHERE uuid=?1", [U1], |r| r.get(0)).unwrap();
+        assert!(!stored.contains("Zebulon"), "{stored}");
+        // The ack, the log line and the usage statistics carry no name.
+        let ack = serde_json::to_string(&page.acks).unwrap();
+        assert!(!ack.contains("Zebulon"), "{ack}");
+        let why = crate::mobile::people::clean_people(&mut x.input.clone()).unwrap();
+        let line = mobile::people_dropped_log(U1, 1, why);
+        assert!(!line.contains("Zebulon") && line.contains(U1), "{line}");
+        let events = format!("{:?}", crate::telemetry::rows_collected_for_page(&[x.clone()], &page.acks));
+        assert!(!events.contains("Zebulon"), "{events}");
+        // A good value never reaches the statistics either.
+        let mut ok = x;
+        ok.input.people = Some(json!({"with": [{"name": "Zebulon"}]}));
+        let page = apply_txn_page(&c, &d, std::slice::from_ref(&ok), &[], NOW).unwrap();
+        let events = format!("{:?}", crate::telemetry::rows_collected_for_page(&[ok], &page.acks));
+        assert!(!events.contains("Zebulon") && !serde_json::to_string(&page.acks).unwrap().contains("Zebulon"));
+    }
+
+    #[test]
     fn settlement_receipt_type_is_written_to_metadata_mobile() {
         use crate::sync::protocol::{Direction, ReceiptType};
         let c = db();

@@ -1013,6 +1013,10 @@ pub struct ExpenseEnrichment {
     pub source: Option<String>,
     /// The phone's given name for the payee (`metadata.mobile.givenName`).
     pub given_name: Option<String>,
+    /// Who it was with (`metadata.mobile.people`), for the Daybook row:
+    /// the names, or "Just me". Absent when the phone didn't say.
+    #[serde(default)]
+    pub people: Option<String>,
 }
 
 /// What the phone sent about an entry (`metadata.mobile`) plus the SMS it was
@@ -1030,6 +1034,9 @@ pub struct MobileDetail {
     pub sms: Option<MobileSms>,
     /// The bank alert mail the phone read it from (`facts.mail`), if any.
     pub mail: Option<MobileMail>,
+    /// Who it was with or for (`metadata.mobile.people`).
+    #[serde(default)]
+    pub people: Option<crate::sync::protocol::People>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

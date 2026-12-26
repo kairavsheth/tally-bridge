@@ -535,3 +535,21 @@ Built as designed, with these deviations / specifics:
   named with its company), similarity, origin (you / seed), weight, and the
   entry that last taught it (click to open it if it is in the list). One
   that isn't an option for this entry is dimmed (it doesn't vote).
+
+## People from the phone, and what an AI may see
+
+Kharcha can say who a payment was with (`input.people`, PROTOCOL.md section
+3.3): names, a family member's company, and why (ride / split / other). The
+desktop stores it under `metadata.mobile.people` only when the phone confirmed
+it, shows it on the Daybook row and in the source column, and feeds it to the
+**local** learner only (`ppl=` per person, keyed by company else the name with
+case and spacing ignored; `ppl=alone` for "Just me"; `pfor=`). It is not a
+name keyword, not a narration field (narrations go into Tally), never raises a
+proposal on its own, and never reaches logs, error texts or usage statistics.
+
+**For the AI Daybook (not built yet).** The one function that assembles what
+an AI may see about an entry must, by default, **leave out** people, places,
+and the ride text Kharcha writes into stored notes, behind a Settings switch
+that starts off. Typed notes, given names, tags and comments can contain
+names too, so that function must treat them the same way until Kairav decides
+otherwise. Nothing today sends any of this to an AI.

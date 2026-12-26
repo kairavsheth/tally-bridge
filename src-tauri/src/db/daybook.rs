@@ -218,6 +218,14 @@ fn mobile_inputs(
         settlement_reason: get("settlementReason"),
         ..Default::default()
     };
+    if let Some(people) = meta
+        .pointer("/mobile/people")
+        .and_then(|v| serde_json::from_value::<crate::sync::protocol::People>(v.clone()).ok())
+    {
+        m.people = people.with.iter().map(crate::mobile::people::person_key).collect();
+        m.alone = people.with.is_empty();
+        m.people_for = people.reason;
+    }
     if let Some((cp, mk, ref_type, txn_at, input)) = row {
         m.counterparty = m.counterparty.or(cp);
         m.merchant_key = Some(mk);

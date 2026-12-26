@@ -706,6 +706,12 @@ fn ack(t: &Txn, rev: i64, status: AckStatus, reason: Option<AckReason>, message:
     Ack { uuid: t.uuid.clone(), rev, status, reason, message, category_id: cat }
 }
 
+/// The log line for a dropped `people` value: the txn and the rule broken,
+/// never a name (PROTOCOL.md section 3.3, People).
+pub(crate) fn people_dropped_log(uuid: &str, rev: i64, why: crate::mobile::people::PeopleDropped) -> String {
+    format!("mobile sync: txn {uuid} rev {rev}: dropped its people field ({})", why.as_str())
+}
+
 fn process_txn(
     conn: &Connection,
     device: &Device,
@@ -717,7 +723,7 @@ fn process_txn(
     // log line names the txn and the rule, never a person.
     let mut cleaned = t.clone();
     if let Some(why) = crate::mobile::people::clean_people(&mut cleaned.input) {
-        eprintln!("mobile sync: txn {} rev {}: dropped its people field ({})", t.uuid, t.rev, why.as_str());
+        eprintln!("{}", people_dropped_log(&t.uuid, t.rev, why));
     }
     let t = &cleaned;
     let existing = load_existing(conn, &t.uuid)?;

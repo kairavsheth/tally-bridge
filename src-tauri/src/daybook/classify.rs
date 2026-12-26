@@ -487,6 +487,15 @@ pub struct MobileContext {
     pub settlement_reason: Option<String>,
     /// When it happened (`facts.txnAt`, epoch ms), for time-of-day / weekend.
     pub txn_at: Option<i64>,
+    /// Who it was with (`input.people`, confirmed): one key per person —
+    /// `co:<company GUID>` for family with a company, else `n:<name>` with
+    /// case and spacing ignored (`mobile::people::person_key`). A learner
+    /// input only: it never raises a proposal and never enters a narration.
+    pub people: Vec<String>,
+    /// `input.people.for`: ride / split / other.
+    pub people_for: Option<String>,
+    /// The user said "Just me" (`people.with` empty).
+    pub alone: bool,
 }
 
 fn non_blank(v: &Option<String>) -> Option<&str> {
@@ -648,6 +657,16 @@ pub fn query(field: &str, ctx: &Context, under: &Under) -> Query {
         "narration" => (0.6, w_cp * 0.7, 0.3, 0.5, 0.0),
         _ => (0.0, 0.0, 0.0, 0.0, 0.0),
     };
+    // Who it was with: a family member's company says most about where a
+    // shared spend goes (the cross-posted company / pair), any person about
+    // the ledger and the type; why they were asked (ride / split) too.
+    let (w_ppl, w_pfor) = match field {
+        "counterLedger" | "crossPostHead" => (0.5, 0.4),
+        "type" => (0.5, 0.5),
+        "crossPostCompany" => (0.8, 0.3),
+        "transferPair" | "crossPostPair" => (0.4, 0.2),
+        _ => (0.0, 0.0),
+    };
     let p = &ctx.parsed;
     if let Some(cp) = &p.counterparty {
         bag.text("cp", cp, w_cp);
@@ -684,6 +703,15 @@ pub fn query(field: &str, ctx: &Context, under: &Under) -> Query {
             if weekend {
                 bag.cat("wkend", "yes", w_when);
             }
+        }
+        for key in &m.people {
+            bag.cat("ppl", key, w_ppl);
+        }
+        if m.alone {
+            bag.cat("ppl", "alone", w_ppl);
+        }
+        if let Some(r) = non_blank(&m.people_for) {
+            bag.cat("pfor", r, w_pfor);
         }
     }
     if let Some(v) = &p.vpa {
@@ -1179,6 +1207,7 @@ mod tests {
             settlement_reason: None,
             // 2026-05-03 13:10 IST, a Sunday.
             txn_at: Some(1_777_794_000_000),
+            ..Default::default()
         });
         c
     }
@@ -1203,6 +1232,32 @@ mod tests {
         assert!(derived_fields(&r).contains(&("merchant", "BUNDL TECHNOLOGIES PVT".into())));
         // The phone's kind weighs on the type.
         assert!(weight_of(&query("type", &c, &Under::default()), "mkind=") > 0.0);
+    }
+
+    #[test]
+    fn people_are_learner_inputs_only() {
+        let mut c = mobile_ctx();
+        let m = c.mobile.as_mut().unwrap();
+        m.people = vec!["co:co-b".into(), "n:asha".into()];
+        m.people_for = Some("split".into());
+        let u = Under { kind: "normal", target_company: None };
+        for field in ["counterLedger", "type", "crossPostCompany"] {
+            let q = query(field, &c, &u);
+            assert!(weight_of(&q, "ppl=co:co-b") > 0.0, "{field}");
+            assert!(weight_of(&q, "ppl=n:asha") > 0.0, "{field}");
+            assert!(weight_of(&q, "pfor=split") > 0.0, "{field}");
+            // Never a name keyword (names don't match ledger names) …
+            assert!(!q.keywords.iter().any(|k| k.contains("asha")), "{field}: {:?}", q.keywords);
+        }
+        // … never a narration input or template field, and no proposal.
+        assert_eq!(weight_of(&query("narration", &c, &u), "ppl="), 0.0);
+        assert!(!derived_fields(&c).iter().any(|(_, v)| v.to_lowercase().contains("asha")));
+        let feasible = feasible_types("normal", &Feasibility { links: true, ..Default::default() });
+        assert_eq!(direct_cross_post(&c, "normal", &feasible, &["co-b".to_string()]), None);
+        // "Just me" is its own feature.
+        let mut alone = mobile_ctx();
+        alone.mobile.as_mut().unwrap().alone = true;
+        assert!(weight_of(&query("type", &alone, &u), "ppl=alone") > 0.0);
     }
 
     #[test]

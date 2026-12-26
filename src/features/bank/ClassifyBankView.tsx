@@ -76,6 +76,7 @@ import type {
   EntryFilterContext,
   IntercompanyLink,
   LedgerEntryRow,
+  MobilePeople,
   NarrationSegment,
   BankNarrationPreview,
   ReviewSlot,
@@ -215,6 +216,15 @@ const receivedAs = (m: { receiptType: string | null; settlementReason: string | 
 };
 
 /** Enriched by the phone (`metadata.expense.source = mobile`). */
+/** The source column's line for `input.people`: who, whose company, why. */
+const peopleLine = (p: MobilePeople | null | undefined, companyName: (guid: string) => string): string | null => {
+  if (!p) return null;
+  if (p.with.length === 0) return "Just me";
+  const who = p.with.map((x) => (x.company ? `${x.name} (${companyName(x.company)})` : x.name)).join(", ");
+  const why = p.for === "ride" ? " · a ride" : p.for === "split" ? " · to split" : "";
+  return `With ${who}${why}`;
+};
+
 const isFromPhone = (e: { expense: { source?: string | null; givenName?: string | null } | null }) =>
   e.expense?.source === "mobile" || !!e.expense?.givenName;
 
@@ -1575,6 +1585,11 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
                   {" "}📱 {r.expense?.givenName ?? ""}
                 </span>
               )}
+              {r.expense?.people && (
+                <span class="pill pill-soft" title="Who it was with, from the phone">
+                  👥 {r.expense.people}
+                </span>
+              )}
             </div>
           </div>
         );
@@ -1654,6 +1669,7 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
             {e.statementNarration ?? ""}
             {isFromPhone(e) && " · 📱 phone"}
             {e.expense?.givenName && ` · ${e.expense.givenName}`}
+            {e.expense?.people && ` · with ${e.expense.people}`}
             {e.expense?.category && ` · expense: ${e.expense.category}`}
             {e.expense?.tags && ` #${e.expense.tags}`}
           </div>
@@ -2059,7 +2075,10 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
                       </span>
                     )}
                   </div>
-                  <div class="dg-raw">{r.statementNarration ?? ""}</div>
+                  <div class="dg-raw">
+                    {r.expense?.people && <span class="dg-people" title="Who it was with, from the phone">👥 {r.expense.people} · </span>}
+                    {r.statementNarration ?? ""}
+                  </div>
                 </td>
                 <td>{folded ? companyCell(r, pair) : companyCell(r, routeTo)}</td>
                 {folded || r.contraStatus === "merged" || r.contraStatus === "cash" ? (
@@ -3128,6 +3147,7 @@ function BankSourcePanel({
                   d.mobile.givenName && `Payee: ${d.mobile.givenName}`,
                   d.mobile.onBehalfOf && `On behalf of ${companyName(d.mobile.onBehalfOf)}`,
                   receivedAs(d.mobile),
+                  peopleLine(d.mobile.people, companyName),
                 ]
                   .filter(Boolean)
                   .join(" · ")}
