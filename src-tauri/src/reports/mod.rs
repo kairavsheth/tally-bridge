@@ -130,8 +130,9 @@ pub fn is_revenue(group: &str, parents: &HashMap<String, String>, natures: &Hash
 /// Tally's movement per ledger name: `(before, dr, cr)` where `before` is the
 /// net of vouchers dated `year_start ..< from` (an income / expense head's
 /// opening; the early self-check of a balance-sheet ledger) and `dr` / `cr`
-/// are the period's. A ledger on both sides of one voucher is netted within
-/// that voucher, as Tally does. Vouchers outside `year_start ..= to` are
+/// are the period's. A ledger on both sides of one voucher counts both lines
+/// (gross), as Tally's Trial Balance does (seen live: a reallocation journal
+/// Shares Dr 100 / Shares Cr 100 shows in both columns). Vouchers outside `year_start ..= to` are
 /// ignored (Tally may send more than asked).
 pub fn tally_movement(
     vouchers: &[TallyVoucher],
@@ -144,22 +145,15 @@ pub fn tally_movement(
         if v.date < year_start || v.date > to {
             continue;
         }
-        // Net per ledger within the voucher (Tally's sign: negative = debit).
-        let mut net: Vec<(&str, i64)> = Vec::new();
         for l in &v.lines {
-            match net.iter_mut().find(|(n, _)| *n == l.ledger) {
-                Some(e) => e.1 += l.amount,
-                None => net.push((&l.ledger, l.amount)),
-            }
-        }
-        for (ledger, amount) in net {
-            let e = out.entry(ledger.to_string()).or_default();
+            // Tally's sign: negative = debit.
+            let e = out.entry(l.ledger.clone()).or_default();
             if v.date < from {
-                e.0 -= amount;
-            } else if amount < 0 {
-                e.1 += -amount;
+                e.0 -= l.amount;
+            } else if l.amount < 0 {
+                e.1 += -l.amount;
             } else {
-                e.2 += amount;
+                e.2 += l.amount;
             }
         }
     }
@@ -375,7 +369,8 @@ pub fn groups_from(parents: &HashMap<String, String>) -> Vec<ReportGroup> {
 }
 
 /// A ledger's lines from Tally's vouchers dated `from ..= to`: one line per
-/// voucher (its lines on this ledger netted), the other ledgers as
+/// voucher (its debit and credit lines on this ledger summed apart, as the
+/// trial balance counts them), the other ledgers as
 /// particulars.
 pub fn tally_lines(vouchers: &[TallyVoucher], ledger: &str, from: NaiveDate, to: NaiveDate) -> Vec<ReportVoucherLine> {
     let mut out = Vec::new();
@@ -383,7 +378,9 @@ pub fn tally_lines(vouchers: &[TallyVoucher], ledger: &str, from: NaiveDate, to:
         if v.date < from || v.date > to || !v.lines.iter().any(|l| l.ledger == ledger) {
             continue;
         }
-        let net: i64 = -v.lines.iter().filter(|l| l.ledger == ledger).map(|l| l.amount).sum::<i64>();
+        let mine = v.lines.iter().filter(|l| l.ledger == ledger);
+        let dr: i64 = mine.clone().filter(|l| l.amount < 0).map(|l| -l.amount).sum();
+        let cr: i64 = mine.filter(|l| l.amount > 0).map(|l| l.amount).sum();
         let mut others: Vec<&str> = Vec::new();
         for l in v.lines.iter().filter(|l| l.ledger != ledger) {
             if !others.contains(&l.ledger.as_str()) {
@@ -403,8 +400,8 @@ pub fn tally_lines(vouchers: &[TallyVoucher], ledger: &str, from: NaiveDate, to:
             voucher_no: v.number.clone(),
             particulars,
             narration: v.narration.clone(),
-            dr: net.max(0),
-            cr: (-net).max(0),
+            dr,
+            cr,
             reviewed: true,
             status: String::new(),
         });
@@ -538,10 +535,12 @@ mod tests {
     }
 
     #[test]
-    fn movement_nets_a_ledger_on_both_sides_of_one_voucher() {
+    fn movement_counts_a_ledger_on_both_sides_of_one_voucher_gross() {
         let vs = vec![v(d(2026, 12, 2), &[("Bank", -300), ("Bank", 100), ("Food", 200)])];
         let m = tally_movement(&vs, d(2026, 4, 1), d(2026, 12, 1), d(2026, 12, 31));
-        assert_eq!(m["Bank"], (0, 200, 0));
+        assert_eq!(m["Bank"], (0, 300, 100));
+        let l = tally_lines(&vs, "Bank", d(2026, 12, 1), d(2026, 12, 31));
+        assert_eq!((l[0].dr, l[0].cr), (300, 100));
         assert_eq!(m["Food"], (0, 0, 200));
     }
 
