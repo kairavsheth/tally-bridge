@@ -57,6 +57,11 @@ pub fn run() {
             use tauri::Manager;
             // Test build or real app (own sync port, Tally write guard).
             build_channel::init(&app.config().identifier);
+            // The test build writes nothing to Tally until its test companies
+            // are read at unlock (fails closed).
+            app.state::<state::AppState>()
+                .tally
+                .set_write_guard(commands::tally::startup_write_guard(build_channel::is_test()));
             // Mobile sync listener: only when a sync identity already exists.
             if let Ok(dir) = app.path().app_data_dir() {
                 let state = app.state::<state::AppState>();

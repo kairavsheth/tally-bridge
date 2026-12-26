@@ -42,7 +42,9 @@ The title bar says **TEST BUILD**.
   **Writes are guarded**: the test build refuses every push, new stock item,
   ticker edit and ledger-link write unless the company is ticked under
   *Settings › Companies › Test companies* (none is at first, so it writes
-  nothing). Tick only a dummy company or a copy of the books.
+  nothing). The guard fails closed: it is on from launch, before the database is
+  unlocked, and a test-companies setting it can't read allows nothing. Tick
+  only a dummy company or a copy of the books.
 - **Phones.** Pairing is separate: a phone paired with the installed app isn't
   paired with the test build. Pair a test phone build (Kharcha's side-by-side
   app id) from the test build's Settings › Mobile devices. Both listeners can run
