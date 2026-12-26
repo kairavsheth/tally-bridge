@@ -410,7 +410,14 @@ fn route_of(conn: &Connection, row: &Row, ledger: &crate::models::TallyLedger) -
 
 fn find_duplicate(conn: &Connection, row: &Row, facts: &Facts, match_ledger: &str) -> Result<Option<String>> {
     let rowid: i64 = conn.query_row("SELECT rowid FROM mobile_txns WHERE uuid = ?1", [&row.uuid], |r| r.get(0))?;
-    let key = |uuid: &str, device: &str, rowid: i64, reference: &Option<String>, at: i64, active: bool, dup: &Option<String>| DedupeKey {
+    let key = |uuid: &str,
+               device: &str,
+               rowid: i64,
+               reference: &Option<String>,
+               at: i64,
+               active: bool,
+               dup: &Option<String>,
+               source: crate::sync::protocol::TxnSource| DedupeKey {
         uuid: uuid.to_string(),
         device_id: device.to_string(),
         seq: rowid, // arrival order: the rowid is stable, `seq` is restamped on every change
@@ -421,11 +428,13 @@ fn find_duplicate(conn: &Connection, row: &Row, facts: &Facts, match_ledger: &st
         txn_at: at,
         active,
         duplicate_of: dup.clone(),
+        source,
     };
-    let this = key(&row.uuid, &row.device_id, rowid, &facts.reference, facts.txn_at, true, &None);
+    let this = key(&row.uuid, &row.device_id, rowid, &facts.reference, facts.txn_at, true, &None, facts.source);
     let others: Vec<DedupeKey> = conn
         .prepare(
-            "SELECT uuid, device_id, rowid, reference, txn_at, deleted, status, duplicate_of FROM mobile_txns
+            "SELECT uuid, device_id, rowid, reference, txn_at, deleted, status, duplicate_of,
+                    json_extract(facts, '$.source') FROM mobile_txns
               WHERE match_ledger_guid = ?1 AND amount = ?2 AND deposit = ?3 AND uuid != ?4",
         )?
         .query_map(params![match_ledger, this.amount, this.deposit as i64, row.uuid], |r| {
@@ -433,6 +442,11 @@ fn find_duplicate(conn: &Connection, row: &Row, facts: &Facts, match_ledger: &st
             let status: String = r.get(6)?;
             let reference: Option<String> = r.get(3)?;
             let dup: Option<String> = r.get(7)?;
+            let source = match r.get::<_, Option<String>>(8)?.as_deref() {
+                Some("mail") => crate::sync::protocol::TxnSource::Mail,
+                Some("manual") => crate::sync::protocol::TxnSource::Manual,
+                _ => crate::sync::protocol::TxnSource::Sms,
+            };
             Ok(key(
                 &r.get::<_, String>(0)?,
                 &r.get::<_, String>(1)?,
@@ -441,6 +455,7 @@ fn find_duplicate(conn: &Connection, row: &Row, facts: &Facts, match_ledger: &st
                 r.get(4)?,
                 !deleted && status != "ignored" && status != "rejected",
                 &dup,
+                source,
             ))
         })?
         .collect::<std::result::Result<_, _>>()?;
@@ -1072,6 +1087,76 @@ mod tests {
         assert_eq!(dup.as_deref(), Some(U1));
         assert_eq!(state(&c, U1).2, Some(e));
         assert_eq!(meta(&c, e)["mobile"]["uuid"], U1);
+    }
+
+    fn mail_txn(uuid: &str, rev: i64) -> Txn {
+        use crate::sync::protocol::{MailBody, TxnSource};
+        let mut x = t(uuid, rev);
+        x.facts.source = TxnSource::Mail;
+        x.facts.sms = None;
+        x.facts.mail = Some(MailBody {
+            sender: "alerts@bank.example".into(),
+            subject: "Card transaction alert".into(),
+            received_at: x.facts.txn_at + 20_000,
+            message_id: Some("<m1@bank.example>".into()),
+            body: Some("Rs.549.00 spent on card 4321".into()),
+        });
+        x
+    }
+
+    #[test]
+    fn mail_row_waits_for_the_statement_then_matches_like_an_sms() {
+        let c = db();
+        let d = pair(&c, 1);
+        assert_eq!(push(&c, &d, mail_txn(U1, 1)), AckStatus::Accepted);
+        // No statement yet: it waits, and nothing is created in the Daybook.
+        assert_eq!(state(&c, U1).0, "pending");
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM ledger_entries", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+        let st = stmt(&c, LED, "2026-11-01", "2026-11-30");
+        let e = entry(&c, st, LED, "2026-11-10", 54900, false, "BUNDL TECH");
+        after_statement_import(&c, st);
+        assert_eq!(state(&c, U1).2, Some(e));
+        assert_eq!(meta(&c, e)["mobile"]["uuid"], U1);
+        // The mail is kept with the stored facts.
+        let src: String = c
+            .query_row("SELECT json_extract(facts, '$.mail.subject') FROM mobile_txns WHERE uuid=?1", [U1], |r| r.get(0))
+            .unwrap();
+        assert_eq!(src, "Card transaction alert");
+    }
+
+    #[test]
+    fn same_phone_sms_and_mail_for_one_payment_link_once() {
+        let c = db();
+        let d = pair(&c, 1);
+        let st = stmt(&c, LED, "2026-11-01", "2026-11-30");
+        let e = entry(&c, st, LED, "2026-11-10", 54900, false, "A");
+        push(&c, &d, t(U1, 1));
+        push(&c, &d, mail_txn(U2, 1));
+        assert_eq!(state(&c, U1).2, Some(e));
+        assert_eq!(state(&c, U2).0, "duplicate");
+        let dup: Option<String> = c.query_row("SELECT duplicate_of FROM mobile_txns WHERE uuid=?1", [U2], |r| r.get(0)).unwrap();
+        assert_eq!(dup.as_deref(), Some(U1));
+    }
+
+    #[test]
+    fn folding_mail_into_sms_on_a_later_rev_rematches() {
+        use crate::sync::protocol::{SmsBody, TxnSource};
+        let c = db();
+        let d = pair(&c, 1);
+        let st = stmt(&c, LED, "2026-11-01", "2026-11-30");
+        let e = entry(&c, st, LED, "2026-11-10", 54900, false, "A");
+        push(&c, &d, mail_txn(U1, 1));
+        assert_eq!(state(&c, U1).2, Some(e));
+        let mut folded = mail_txn(U1, 2);
+        folded.facts.source = TxnSource::Sms;
+        folded.facts.sms = Some(SmsBody { sender: "AX-BANK".into(), body: "Spent".into(), received_at: 1 });
+        assert_eq!(push(&c, &d, folded), AckStatus::Accepted);
+        let (status, _, entry_id, applied) = state(&c, U1);
+        assert_eq!((status.as_str(), entry_id, applied), ("matched", Some(e), Some(2)));
+        let src: String =
+            c.query_row("SELECT json_extract(facts, '$.source') FROM mobile_txns WHERE uuid=?1", [U1], |r| r.get(0)).unwrap();
+        assert_eq!(src, "sms");
     }
 
     #[test]

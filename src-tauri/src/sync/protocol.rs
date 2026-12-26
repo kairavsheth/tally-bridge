@@ -82,7 +82,25 @@ pub enum AccountKind {
 pub enum TxnSource {
     Sms,
     Manual,
+    /// A bank's payment alert mail, read for the phone (PROTOCOL.md 3.3).
+    Mail,
 }
+
+impl TxnSource {
+    pub const ALL: [TxnSource; 3] = [TxnSource::Sms, TxnSource::Manual, TxnSource::Mail];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TxnSource::Sms => "sms",
+            TxnSource::Manual => "manual",
+            TxnSource::Mail => "mail",
+        }
+    }
+}
+
+/// Longest `facts.mail.body` the desktop stores, in characters (the phone
+/// truncates to this; a longer body rejects the row).
+pub const MAIL_BODY_MAX_CHARS: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -192,6 +210,21 @@ pub struct SmsBody {
     pub received_at: i64,
 }
 
+/// The bank alert mail a `mail` row was read from (`facts.mail`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailBody {
+    pub sender: String,
+    pub subject: String,
+    pub received_at: i64,
+    /// The mail's `Message-ID`: the same alert copied into two mailboxes has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// Plain text, at most [`MAIL_BODY_MAX_CHARS`]; absent when body sync is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
 /// Parsed facts, written only by the phone's parser.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -217,6 +250,9 @@ pub struct Facts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direction_source: Option<DirectionSource>,
     pub sms: Option<SmsBody>,
+    /// The alert mail; may sit beside `sms` when the phone folded both into one row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail: Option<MailBody>,
 }
 
 impl Facts {
@@ -308,6 +344,15 @@ pub struct HelloResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<i64>,
     pub server_time: i64,
+    /// The `facts.source` values this desktop accepts. Absent from an older
+    /// desktop, which accepts only `sms` and `manual`.
+    #[serde(default)]
+    pub txn_sources: Vec<String>,
+}
+
+/// `HelloResponse.txn_sources` of this build.
+pub fn accepted_txn_sources() -> Vec<String> {
+    TxnSource::ALL.iter().map(|s| s.as_str().to_string()).collect()
 }
 
 // --- POST /v1/txns ---------------------------------------------------------------
@@ -540,7 +585,7 @@ mod tests {
     #[test]
     fn txns_request_fixture_parses() {
         let r: TxnsRequest = serde_json::from_str(fixture!("txns.request.json")).unwrap();
-        assert_eq!(r.txns.len(), 5);
+        assert_eq!(r.txns.len(), 7);
         assert_eq!(r.accounts.as_ref().map(Vec::len), Some(2));
         assert_eq!(r.txns[3].facts.direction_source, Some(DirectionSource::Fallback));
         assert_eq!(r.txns[0].input.receipt_type, None);
@@ -548,6 +593,27 @@ mod tests {
         assert_eq!(r.txns[4].facts.direction, Direction::Cr);
         assert_eq!(r.txns[4].input.receipt_type, Some(ReceiptType::Settlement));
         assert_eq!(r.txns[4].input.settlement_reason.as_deref(), Some("refund"));
+        // A mail-only row, and an SMS row the phone folded its alert mail into.
+        assert_eq!(r.txns[5].facts.source, TxnSource::Mail);
+        assert!(r.txns[5].facts.sms.is_none());
+        let mail = r.txns[5].facts.mail.as_ref().unwrap();
+        assert!(mail.message_id.is_some() && mail.body.is_some());
+        assert_eq!(r.txns[6].facts.source, TxnSource::Sms);
+        assert!(r.txns[6].facts.sms.is_some() && r.txns[6].facts.mail.is_some());
+    }
+
+    #[test]
+    fn hello_lists_accepted_sources_and_old_desktops_read_as_none() {
+        let h: HelloResponse = serde_json::from_str(fixture!("hello.response.json")).unwrap();
+        assert_eq!(h.txn_sources, vec!["sms", "manual", "mail"]);
+        assert_eq!(h.txn_sources, accepted_txn_sources());
+        let locked: HelloResponse = serde_json::from_str(fixture!("hello.response.locked.json")).unwrap();
+        assert_eq!(locked.txn_sources, accepted_txn_sources(), "locked hellos list them too");
+        let old: serde_json::Value = serde_json::from_str(fixture!("hello.response.json")).unwrap();
+        let mut old = old.as_object().unwrap().clone();
+        old.remove("txnSources");
+        let h: HelloResponse = serde_json::from_value(serde_json::Value::Object(old)).unwrap();
+        assert!(h.txn_sources.is_empty());
     }
 
     const INPUT_BASE: &str = r#""reviewState":"confirmed","givenName":null,"categoryId":null,"proposedCategory":null,"onBehalfOf":null,"notes":null,"tags":[],"kind":null,"deleted":false,"deletedReason":null"#;
