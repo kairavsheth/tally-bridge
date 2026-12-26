@@ -273,6 +273,8 @@ fn after_unlock(handle: &SyncHandle, dir: &Path, conn: &Connection) {
 pub fn install_connection(db: &SharedDb, handle: &SyncHandle, dir: &Path, conn: Connection) {
     let mut g = db.lock().unwrap_or_else(|e| e.into_inner());
     after_unlock(handle, dir, &conn);
+    crate::telemetry::configure(&conn);
+    crate::telemetry::capture(crate::telemetry::unlocked());
     *g = Some(conn);
 }
 

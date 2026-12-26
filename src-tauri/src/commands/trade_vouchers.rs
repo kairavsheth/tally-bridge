@@ -1118,6 +1118,23 @@ pub async fn push_trade_vouchers(
     company: String,
     overrides: Option<Vec<HoldingOverride>>,
 ) -> Result<Vec<TradeVoucherResult>> {
+    let r = push_trade_vouchers_run(state, company, overrides).await;
+    crate::telemetry::capture(match &r {
+        Ok(v) => crate::telemetry::push_done(
+            "trade",
+            v.iter().filter(|x| x.ok).count() as i64,
+            v.iter().filter(|x| !x.ok).count() as i64,
+        ),
+        Err(e) => crate::telemetry::push_failed("trade", crate::telemetry::ErrorKind::of(e)),
+    });
+    r
+}
+
+async fn push_trade_vouchers_run(
+    state: State<'_, AppState>,
+    company: String,
+    overrides: Option<Vec<HoldingOverride>>,
+) -> Result<Vec<TradeVoucherResult>> {
     let overrides = overrides.unwrap_or_default();
     check_overrides(&overrides)?;
     let g = gather(&state).await?;

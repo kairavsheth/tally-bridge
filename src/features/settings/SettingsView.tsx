@@ -6,6 +6,7 @@ import { CaSettingsSection } from "../corporateActions/CaSettingsSection";
 import { GroupRolesSection } from "./GroupRolesSection";
 import { TallyConnectionSection } from "./TallyConnectionSection";
 import { UpdatesSection } from "./UpdatesSection";
+import { UsageStatsSection } from "./UsageStatsSection";
 import { BackupRecoverSection, DeleteAllDataSection } from "./DataSection";
 import { TradeDefaultsSection } from "../trades/TradeDefaultsSection";
 import { Combobox, type ComboOption } from "../../components/Combobox";
@@ -1142,7 +1143,8 @@ export type SettingsSectionId =
   | "caApi"
   | "backup"
   | "deleteData"
-  | "updates";
+  | "updates"
+  | "usageStats";
 
 export const SETTINGS_SECTIONS: {
   group: string;
@@ -1155,6 +1157,7 @@ export const SETTINGS_SECTIONS: {
       { id: "companies", title: "Companies", desc: "Which Tally companies are part of Tally Bridge." },
       { id: "security", title: "Security & keys", desc: "Security keys that unlock the encrypted database, and backup enrolment." },
       { id: "updates", title: "Updates", desc: "Check for a newer version of Tally Bridge and install it." },
+      { id: "usageStats", title: "Usage statistics", desc: "Counts of what Tally Bridge did, never what is in your books. Off unless a key is set." },
     ],
   },
   {
@@ -1203,6 +1206,7 @@ function renderSection(
     case "companies": return <CompaniesSection />;
     case "security": return <SecuritySection />;
     case "updates": return <UpdatesSection />;
+    case "usageStats": return <UsageStatsSection />;
     case "groups": return <GroupRolesSection />;
     case "intercompany": return <IntercompanyLinksSection />;
     case "devices": return <DevicesView embedded onOpenPhoneTxns={onOpenPhoneTxns} />;

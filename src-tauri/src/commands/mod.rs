@@ -18,6 +18,7 @@ pub mod splitwise;
 pub mod mobile;
 pub mod stock_items;
 pub mod tally;
+pub mod telemetry;
 pub mod trade_classify;
 pub mod trade_vouchers;
 pub mod trades;
