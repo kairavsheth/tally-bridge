@@ -130,8 +130,9 @@ pub fn is_revenue(group: &str, parents: &HashMap<String, String>, natures: &Hash
 /// Tally's movement per ledger name: `(before, dr, cr)` where `before` is the
 /// net of vouchers dated `year_start ..< from` (an income / expense head's
 /// opening; the early self-check of a balance-sheet ledger) and `dr` / `cr`
-/// are the period's. A ledger on both sides of one voucher is netted within
-/// that voucher, as Tally does. Vouchers outside `year_start ..= to` are
+/// are the period's. A ledger on both sides of one voucher counts both lines
+/// (gross), as Tally's Trial Balance does (seen live: a reallocation journal
+/// Shares Dr 100 / Shares Cr 100 shows in both columns). Vouchers outside `year_start ..= to` are
 /// ignored (Tally may send more than asked).
 pub fn tally_movement(
     vouchers: &[TallyVoucher],
@@ -144,22 +145,15 @@ pub fn tally_movement(
         if v.date < year_start || v.date > to {
             continue;
         }
-        // Net per ledger within the voucher (Tally's sign: negative = debit).
-        let mut net: Vec<(&str, i64)> = Vec::new();
         for l in &v.lines {
-            match net.iter_mut().find(|(n, _)| *n == l.ledger) {
-                Some(e) => e.1 += l.amount,
-                None => net.push((&l.ledger, l.amount)),
-            }
-        }
-        for (ledger, amount) in net {
-            let e = out.entry(ledger.to_string()).or_default();
+            // Tally's sign: negative = debit.
+            let e = out.entry(l.ledger.clone()).or_default();
             if v.date < from {
-                e.0 -= amount;
-            } else if amount < 0 {
-                e.1 += -amount;
+                e.0 -= l.amount;
+            } else if l.amount < 0 {
+                e.1 += -l.amount;
             } else {
-                e.2 += amount;
+                e.2 += l.amount;
             }
         }
     }
@@ -255,17 +249,37 @@ pub fn build_ledgers(i: &Inputs) -> Built {
     let revenue_guid = |g: &str| by_guid.get(g).is_some_and(|l| is_revenue(&l.parent, i.parents, i.natures));
     let (all, rev) = unpushed_sums(i.postings, i.from, i.to, i.year_start, revenue_guid);
 
+    // Profit & Loss A/c: its reserved name, else the only ledger with no
+    // parent (Tally puts just that one under Primary). A ledger that merely
+    // came without a PARENT, beside others, isn't taken for it.
+    let parentless = i.tally.iter().filter(|l| l.parent.is_empty()).count();
+    let is_pl = |l: &TallyLedgerFigures| {
+        l.parent.is_empty() && (l.name.trim().eq_ignore_ascii_case("Profit & Loss A/c") || parentless == 1)
+    };
+
     let mut rows = Vec::new();
     let mut early_mismatched = Vec::new();
     for l in i.tally {
         let revenue = is_revenue(&l.parent, i.parents, i.natures);
+        // Profit & Loss A/c (the only ledger under Primary): Tally's as-of
+        // balance adds the current year's profit (incl. stock valuation)
+        // to it, which the income / expense heads here already carry. Its
+        // opening is the balance at the year start (earlier years' profit
+        // only), and its as-of figures aren't a self-check (seen live).
+        let pl = is_pl(l);
         let (before, dr, cr) = movement.get(&l.name).copied().unwrap_or_default();
-        if let (false, Some(b)) = (revenue, l.balance_year_start) {
+        if let (false, false, Some(b)) = (revenue, pl, l.balance_year_start) {
             if b + before != l.balance_before {
                 early_mismatched.push(l.name.clone());
             }
         }
-        let opening = if revenue { before } else { l.balance_before };
+        let opening = if revenue {
+            before
+        } else if pl {
+            l.balance_year_start.unwrap_or(l.balance_before) + before
+        } else {
+            l.balance_before
+        };
         rows.push(ReportLedger {
             guid: l.guid.clone(),
             name: l.name.clone(),
@@ -275,7 +289,7 @@ pub fn build_ledgers(i: &Inputs) -> Built {
             tally_opening: opening,
             tally_dr: dr,
             tally_cr: cr,
-            tally_closing_check: (!revenue).then_some(l.balance_at_end),
+            tally_closing_check: (!revenue && !pl).then_some(l.balance_at_end),
             unpushed: all.get(&l.guid).cloned().unwrap_or_default(),
             reviewed: rev.get(&l.guid).cloned().unwrap_or_default(),
         });
@@ -363,7 +377,8 @@ pub fn groups_from(parents: &HashMap<String, String>) -> Vec<ReportGroup> {
 }
 
 /// A ledger's lines from Tally's vouchers dated `from ..= to`: one line per
-/// voucher (its lines on this ledger netted), the other ledgers as
+/// voucher (its debit and credit lines on this ledger summed apart, as the
+/// trial balance counts them), the other ledgers as
 /// particulars.
 pub fn tally_lines(vouchers: &[TallyVoucher], ledger: &str, from: NaiveDate, to: NaiveDate) -> Vec<ReportVoucherLine> {
     let mut out = Vec::new();
@@ -371,7 +386,9 @@ pub fn tally_lines(vouchers: &[TallyVoucher], ledger: &str, from: NaiveDate, to:
         if v.date < from || v.date > to || !v.lines.iter().any(|l| l.ledger == ledger) {
             continue;
         }
-        let net: i64 = -v.lines.iter().filter(|l| l.ledger == ledger).map(|l| l.amount).sum::<i64>();
+        let mine = v.lines.iter().filter(|l| l.ledger == ledger);
+        let dr: i64 = mine.clone().filter(|l| l.amount < 0).map(|l| -l.amount).sum();
+        let cr: i64 = mine.filter(|l| l.amount > 0).map(|l| l.amount).sum();
         let mut others: Vec<&str> = Vec::new();
         for l in v.lines.iter().filter(|l| l.ledger != ledger) {
             if !others.contains(&l.ledger.as_str()) {
@@ -391,8 +408,8 @@ pub fn tally_lines(vouchers: &[TallyVoucher], ledger: &str, from: NaiveDate, to:
             voucher_no: v.number.clone(),
             particulars,
             narration: v.narration.clone(),
-            dr: net.max(0),
-            cr: (-net).max(0),
+            dr,
+            cr,
             reviewed: true,
             status: String::new(),
         });
@@ -526,10 +543,12 @@ mod tests {
     }
 
     #[test]
-    fn movement_nets_a_ledger_on_both_sides_of_one_voucher() {
+    fn movement_counts_a_ledger_on_both_sides_of_one_voucher_gross() {
         let vs = vec![v(d(2026, 12, 2), &[("Bank", -300), ("Bank", 100), ("Food", 200)])];
         let m = tally_movement(&vs, d(2026, 4, 1), d(2026, 12, 1), d(2026, 12, 31));
-        assert_eq!(m["Bank"], (0, 200, 0));
+        assert_eq!(m["Bank"], (0, 300, 100));
+        let l = tally_lines(&vs, "Bank", d(2026, 12, 1), d(2026, 12, 31));
+        assert_eq!((l[0].dr, l[0].cr), (300, 100));
         assert_eq!(m["Food"], (0, 0, 200));
     }
 
@@ -658,6 +677,45 @@ mod tests {
         let vs = vec![v(d(2026, 6, 1), &[("Food", -50), ("HDFC Bank", 50)])];
         let i = Inputs { tally: &tally, parents: &p, natures: &HashMap::new(), vouchers: &vs, postings: &[], from: d(2026, 12, 1), to: d(2026, 12, 31), year_start: d(2026, 4, 1) };
         assert_eq!(build_ledgers(&i).early_mismatched, vec!["HDFC Bank".to_string()]);
+    }
+
+    #[test]
+    fn profit_and_loss_opens_at_the_year_start_and_is_no_self_check() {
+        // Seen live: Tally's as-of balance of Profit & Loss A/c (the ledger
+        // under Primary) adds the year's profit / stock valuation to it.
+        let p = parents();
+        let mut pl = tl("g-pl", "Profit & Loss A/c", "", -900_000, -900_000);
+        pl.balance_year_start = Some(-800_000);
+        let tally = vec![pl];
+        let i = Inputs { tally: &tally, parents: &p, natures: &HashMap::new(), vouchers: &[], postings: &[], from: d(2026, 12, 1), to: d(2026, 12, 31), year_start: d(2026, 4, 1) };
+        let b = build_ledgers(&i);
+        assert!(b.early_mismatched.is_empty());
+        assert_eq!(b.rows[0].tally_opening, -800_000);
+        assert_eq!(b.rows[0].tally_closing_check, None);
+        // A period that starts at the year start: the balance before it is
+        // already the year start's.
+        let tally = vec![tl("g-pl", "Profit & Loss A/c", "", 0, -800_000)];
+        let i = Inputs { tally: &tally, from: d(2025, 4, 1), to: d(2026, 3, 31), year_start: d(2025, 4, 1), ..i };
+        let b = build_ledgers(&i);
+        assert_eq!((b.rows[0].tally_opening, b.rows[0].tally_closing_check), (0, None));
+    }
+
+    #[test]
+    fn a_ledger_merely_missing_its_parent_is_not_profit_and_loss() {
+        let p = parents();
+        let mut pl = tl("g-pl", "Profit & Loss A/c", "", -900_000, -900_000);
+        pl.balance_year_start = Some(-800_000);
+        let mut odd = tl("g-odd", "Loan from Navin", "", 100, 300);
+        odd.balance_year_start = Some(100);
+        let tally = vec![pl, odd];
+        let i = Inputs { tally: &tally, parents: &p, natures: &HashMap::new(), vouchers: &[], postings: &[], from: d(2026, 12, 1), to: d(2026, 12, 31), year_start: d(2026, 4, 1) };
+        let b = build_ledgers(&i);
+        assert_eq!((b.rows[0].tally_opening, b.rows[0].tally_closing_check), (-800_000, None));
+        assert_eq!((b.rows[1].tally_opening, b.rows[1].tally_closing_check), (100, Some(300)));
+        // A renamed P&L ledger is still found when it's the only parentless one.
+        let tally = vec![tl("g-pl", "P & L", "", -900_000, -900_000)];
+        let i = Inputs { tally: &tally, ..i };
+        assert_eq!(build_ledgers(&i).rows[0].tally_closing_check, None);
     }
 
     #[test]
