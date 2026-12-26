@@ -1298,6 +1298,18 @@ wire contract in `docs/mobile-protocol/PROTOCOL.md`. Pieces: `sync/` (daemon),
   device an SMS row and a mail row for the same payment are duplicates
   (`mobile::dedupe`, the fallback when the phone didn't fold them; a source
   change is a matcher-facts change).
+- **Input fields** (hello `inputFields`, today `["people"]`): the optional
+  Input fields this desktop reads; a phone sends one only when listed (an older
+  desktop would drop it silently). `input.people` = who it was with
+  (`with[]` name + optional family company GUID, `for` ride / split / other;
+  `with: []` = "Just me"): checked by `mobile::people::clean_people` in
+  `process_txn` (a bad value is dropped, the row kept, logged without names),
+  stored under `metadata.mobile.people` only when confirmed (a company not in
+  Bridge = a name only), shown on the Daybook row (`ExpenseEnrichment.people`)
+  and source column (`MobileDetail.people`), and a **local learner input only**
+  (`ppl=` / `pfor=` features; no proposal, no narration field, never in logs or
+  usage statistics). `place` is not accepted yet. See
+  `docs/daybook-classifier.md` for what a future AI may see.
 - **Pairing** (`mobile_pair_start(company GUID, label)`): ensures the
   identity, creates a one-time 5-minute token (only its SHA-256 stored) and
   returns the PROTOCOL §2.1 QR payload (every non-loopback, non-link-local IPv4

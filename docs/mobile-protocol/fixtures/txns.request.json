@@ -52,7 +52,14 @@
         "tags": ["food", "office"],
         "kind": "expense",
         "deleted": false,
-        "deletedReason": null
+        "deletedReason": null,
+        "people": {
+          "with": [
+            { "name": "Asha", "company": null },
+            { "name": "Ravi", "company": "7c1e5a90-3b24-4d68-91f7-a0e2c4b86d13-00000021" }
+          ],
+          "for": "split"
+        }
       }
     },
     {

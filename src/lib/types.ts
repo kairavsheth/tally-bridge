@@ -480,6 +480,8 @@ export interface ExpenseEnrichment {
   source?: string | null;
   /** The phone's given name for the payee. */
   givenName?: string | null;
+  /** Who it was with, from the phone: the names, or "Just me". */
+  people?: string | null;
 }
 
 /** What the phone sent about an entry, plus the SMS when the device syncs bodies. */
@@ -494,6 +496,15 @@ export interface MobileDetail {
   sms: { sender: string; body: string; receivedAt: number } | null;
   /** The bank alert mail the phone read the payment from, if any. */
   mail: MobileMail | null;
+  /** Who it was with or for (`input.people`, confirmed on the phone). */
+  people?: MobilePeople | null;
+}
+
+/** `with` empty = "Just me". `company` = a family member's company GUID. */
+export interface MobilePeople {
+  with: { name: string; company: string | null }[];
+  /** ride | split | other */
+  for?: string | null;
 }
 
 export interface MobileMail {

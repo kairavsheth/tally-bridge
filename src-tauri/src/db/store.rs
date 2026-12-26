@@ -1367,6 +1367,7 @@ fn mobile_detail(conn: &Connection, meta: &serde_json::Value) -> Result<Option<c
         settlement_reason: s("settlementReason"),
         sms: sms.and_then(|j| serde_json::from_str(&j).ok()),
         mail: mail.and_then(|j| serde_json::from_str(&j).ok()),
+        people: m.get("people").and_then(|p| serde_json::from_value(p.clone()).ok()),
     }))
 }
 
@@ -1858,13 +1859,26 @@ fn expense_from_metadata(metadata: &str) -> Option<crate::models::ExpenseEnrichm
         .and_then(|x| x.as_str())
         .filter(|x| !x.trim().is_empty())
         .map(String::from);
+    let people = v
+        .pointer("/mobile/people")
+        .and_then(|p| serde_json::from_value::<crate::sync::protocol::People>(p.clone()).ok())
+        .map(|p| people_summary(&p));
     Some(crate::models::ExpenseEnrichment {
         category: s("category"),
         tags: s("tags"),
         comment: s("comment"),
         source: s("source"),
         given_name,
+        people,
     })
+}
+
+/// The Daybook row's short form of `people`: "Asha, Ravi", or "Just me".
+fn people_summary(p: &crate::sync::protocol::People) -> String {
+    if p.with.is_empty() {
+        return "Just me".into();
+    }
+    p.with.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(", ")
 }
 
 /// `(cardHolder, cardHolderCard)` of an entry's metadata.

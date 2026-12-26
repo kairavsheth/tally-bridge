@@ -143,6 +143,7 @@ Response 200:
 | seq | integer | when unlocked | Current desktop change sequence. **Absent when locked** (the sequence lives in the database); the phone keeps its stored cursors and must not treat absence as a reset. |
 | serverTime | integer | yes | Epoch ms, for display only; no logic may depend on clock agreement. |
 | txnSources | array of string | no | The `facts.source` values this desktop accepts, e.g. `["sms","manual","mail"]`. Sent whether locked or not. **Absent from older desktops**, which accept only `sms` and `manual`: the phone MUST treat a missing list as `["sms","manual"]` and keep rows of any other source queued (not refused, not errors) until a hello lists it. A row with a source the desktop doesn't accept makes the whole `POST /v1/txns` page fail with `400`. |
+| inputFields | array of string | no | The optional Input fields this desktop reads beyond the original set, e.g. `["people"]`. Sent whether locked or not. **Absent from older desktops**, which would quietly drop such a field: the phone MUST leave out every Input field the list doesn't name. When a hello first lists a field, the phone sends a new `rev` of each unpushed, confirmed payment that has it, so nothing entered earlier is lost. |
 
 If `request.protocol != desktop protocol`, or `appVersion < minAppVersion`:
 `426 protocolMismatch`.
@@ -277,6 +278,39 @@ Input (owned by the phone; the desktop treats it as read-only):
 | settlementReason | string | no | With `receiptType` `settlement`: `refund`, `split`, `reimbursement`, `cashback`, `other`. Free text, informational; receivers MUST tolerate other values. |
 | deleted | boolean | yes | Phone-side soft delete. |
 | deletedReason | string | nullable | Reason, when `deleted` is true. |
+| people | People | no | Who the payment was with or for (see *People* below). Sent only to a desktop whose hello lists `people` in `inputFields`. Absent or null: nobody was asked or said. |
+
+People (`input.people`):
+
+```json
+"people": {
+  "with": [
+    { "name": "Asha", "company": null },
+    { "name": "Ravi", "company": "<Tally company GUID>" }
+  ],
+  "for": "ride"
+}
+```
+
+| Field | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| with | Person[] | yes | Who was there besides the payer (never listed). Empty = the person said they were alone ("Just me"). At most 10, no repeats (case ignored). |
+| with[].name | string | yes | As typed or picked: one line, trimmed, at most 60 characters. |
+| with[].company | string | nullable | The Tally company GUID when the person is a family member with a company in `/v1/reference` `companies`, picked from that list on the phone. Null for anyone else; never guessed from the name. A GUID that isn't one of the desktop's companies is treated as a name only. |
+| for | string | no | Why they were asked: `ride`, `split` or `other`. The desktop reads these words; anything else counts as `other`. |
+
+- **Not a split amount, not `onBehalfOf`.** `people` says who was there, not
+  who owes what (shares stay with Splitwise), and doesn't make a payment
+  someone else's. The desktop only feeds it to its own classifier as a hint;
+  it never raises a proposal from it on its own.
+- **A bad value never refuses the page.** More than 10 names, a name over 60
+  characters, a blank or multi-line name, or a value of the wrong shape: the
+  desktop drops the `people` field, keeps the row (acked as usual) and logs
+  that it did so, without the names.
+- **Identity.** The desktop keys a person on `company` first, then the name
+  with case and spacing ignored.
+- **Privacy.** Names stay on the desktop: never in logs, error texts or usage
+  statistics, and not offered as a narration field (narrations go into Tally).
 
 **Only phone-confirmed input counts.** `reviewState` is the sole signal of
 confirmation; there is no separate flag. The desktop writes phone input into a
@@ -604,6 +638,10 @@ the opposite one. A change of `directionSource` alone does not release a link
   field was never in the QR or in requests. Phones must stop reading it;
   desktops ignore a stray `person` in any request body. Not a version bump
   (the field was only ever read for display).
+- **Change (`inputFields`, `people`).** The hello response lists the optional
+  Input fields the desktop reads (`inputFields`); `input.people` is the first.
+  A phone sends such a field only when listed. Not a version bump (new
+  optional fields).
 
 ## 12. Fixtures
 

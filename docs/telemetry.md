@@ -12,7 +12,8 @@ queued.
 
 Only event names, counts, durations, flags and words from a fixed list in the
 code (`src-tauri/src/telemetry.rs`, `Value`). **Never** names, amounts, account
-numbers, references, notes, ledger or company names, or mail / SMS text. Each
+numbers, references, notes, ledger or company names, the people a payment
+was with (`input.people`), or mail / SMS text. Each
 install has a random id (`telemetry.installId`, 32 hex characters, made only
 once a key exists). Person profiles are off (`$process_person_profile: false`).
 Every event carries `$geoip_disable: true`, so PostHog does no IP-based
