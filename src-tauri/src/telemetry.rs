@@ -204,13 +204,19 @@ pub struct Telemetry {
 
 static GLOBAL: OnceLock<Telemetry> = OnceLock::new();
 
+/// The shared state, also after a panic poisoned its lock: usage statistics
+/// must never turn a finished import or push into a failure.
+fn inner() -> std::sync::MutexGuard<'static, Inner> {
+    global().inner.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn global() -> &'static Telemetry {
     GLOBAL.get_or_init(|| Telemetry { inner: Mutex::new(Inner { build: "real", ..Default::default() }) })
 }
 
 /// Set once at start-up from the Tauri config.
 pub fn init(identifier: &str, version: &str) {
-    let mut g = global().inner.lock().unwrap();
+    let mut g = inner();
     g.build = if identifier == TEST_IDENTIFIER { "test" } else { "real" };
     g.version = version.to_string();
 }
@@ -270,7 +276,7 @@ fn try_configure(conn: &rusqlite::Connection) -> crate::Result<()> {
         }
         _ => None,
     };
-    let mut g = global().inner.lock().unwrap();
+    let mut g = inner();
     g.enabled = enabled;
     if config.is_none() {
         g.queue.clear();
@@ -292,12 +298,12 @@ pub fn key_configured(s: &Settings) -> bool {
 }
 
 pub fn build_kind() -> &'static str {
-    global().inner.lock().unwrap().build
+    inner().build
 }
 
 /// Record an event. A no-op without a key or when switched off.
 pub fn capture(event: Event) {
-    let mut g = global().inner.lock().unwrap();
+    let mut g = inner();
     let Some(cfg) = g.config.clone() else { return };
     let body = to_posthog(&event, &cfg.install_id, g.build, &g.version, chrono::Utc::now());
     g.queue.push(body);
@@ -316,6 +322,8 @@ fn to_posthog(e: &Event, distinct_id: &str, build: &str, version: &str, at: chro
     props.insert("app_version".into(), json!(version));
     props.insert("build".into(), json!(build));
     props.insert("$process_person_profile".into(), json!(false));
+    // No IP-based location lookup (the project must also discard client IPs).
+    props.insert("$geoip_disable".into(), json!(true));
     props.insert("$lib".into(), json!("tally-bridge"));
     json!({
         "event": e.name,
@@ -327,7 +335,7 @@ fn to_posthog(e: &Event, distinct_id: &str, build: &str, version: &str, at: chro
 
 /// Take what is queued, with where to send it.
 fn take_batch() -> Option<(Config, Vec<Json>)> {
-    let mut g = global().inner.lock().unwrap();
+    let mut g = inner();
     let cfg = g.config.clone()?;
     if g.queue.is_empty() {
         return None;
@@ -337,7 +345,7 @@ fn take_batch() -> Option<(Config, Vec<Json>)> {
 
 /// Put a batch back after a failed send (newest kept within the cap).
 fn requeue(mut batch: Vec<Json>) {
-    let mut g = global().inner.lock().unwrap();
+    let mut g = inner();
     if g.config.is_none() {
         return;
     }
@@ -347,22 +355,41 @@ fn requeue(mut batch: Vec<Json>) {
     g.queue = batch;
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Sent {
+    Done,
+    Retry,
+    Dropped,
+}
+
+/// What to do with a batch after PostHog answered `status`: a refusal of
+/// the batch itself (a bad or revoked key, a malformed body — any 4xx but
+/// 429) is dropped rather than re-posted every 30 s forever.
+fn send_outcome(status: u16) -> Sent {
+    match status {
+        200..=299 => Sent::Done,
+        429 => Sent::Retry,
+        400..=499 => Sent::Dropped,
+        _ => Sent::Retry,
+    }
+}
+
 /// Send everything queued (PostHog `/batch/`). Failures keep the events for
 /// the next try; nothing is ever shown to the user.
 pub async fn flush(client: &reqwest::Client) {
     let Some((cfg, batch)) = take_batch() else { return };
     let url = format!("{}/batch/", cfg.host.trim_end_matches('/'));
     let body = json!({ "api_key": cfg.key, "batch": batch });
-    let ok = client
+    let outcome = client
         .post(url)
         .timeout(std::time::Duration::from_secs(15))
         .header("content-type", "application/json")
         .body(body.to_string())
         .send()
         .await
-        .map(|r| r.status().is_success())
-        .unwrap_or(false);
-    if !ok {
+        .map(|r| send_outcome(r.status().as_u16()))
+        .unwrap_or(Sent::Retry);
+    if outcome == Sent::Retry {
         let Json::Array(batch) = body["batch"].clone() else { return };
         requeue(batch);
     }
@@ -438,14 +465,14 @@ pub fn rows_collected_for_page(
 
 #[cfg(test)]
 pub(crate) fn reset_for_test(config: Option<(&str, &str)>) {
-    let mut g = global().inner.lock().unwrap();
+    let mut g = inner();
     g.queue.clear();
     g.config = config.map(|(k, id)| Config { key: k.into(), host: DEFAULT_HOST.into(), install_id: id.into() });
 }
 
 #[cfg(test)]
 pub(crate) fn queued_for_test() -> Vec<Json> {
-    global().inner.lock().unwrap().queue.clone()
+    inner().queue.clone()
 }
 
 #[cfg(test)]
@@ -479,10 +506,20 @@ mod tests {
         keys.sort();
         assert_eq!(
             keys,
-            ["$lib", "$process_person_profile", "app", "app_version", "build", "failed", "kind", "vouchers"]
+            ["$geoip_disable", "$lib", "$process_person_profile", "app", "app_version", "build", "failed", "kind", "vouchers"]
         );
+        assert_eq!(p["$geoip_disable"], true);
         assert_eq!(p["app"], "bridge");
         assert_eq!(p["vouchers"], 3);
+    }
+
+    #[test]
+    fn a_refused_batch_is_dropped_not_retried_forever() {
+        assert_eq!(send_outcome(200), Sent::Done);
+        assert_eq!(send_outcome(401), Sent::Dropped);
+        assert_eq!(send_outcome(400), Sent::Dropped);
+        assert_eq!(send_outcome(429), Sent::Retry);
+        assert_eq!(send_outcome(503), Sent::Retry);
     }
 
     #[test]

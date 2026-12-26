@@ -15,7 +15,10 @@ code (`src-tauri/src/telemetry.rs`, `Value`). **Never** names, amounts, account
 numbers, references, notes, ledger or company names, or mail / SMS text. Each
 install has a random id (`telemetry.installId`, 32 hex characters, made only
 once a key exists). Person profiles are off (`$process_person_profile: false`).
-Every event carries `build` (`real` / `test`, from the app identifier) and
+Every event carries `$geoip_disable: true`, so PostHog does no IP-based
+location lookup. **The PostHog project must also have "Discard client IP
+data" switched on** (Project settings), or PostHog still stores the sender's
+IP; that setting belongs to the project's owner. Every event carries `build` (`real` / `test`, from the app identifier) and
 `app_version`, so test builds (see `docs/test-builds.md`) are kept apart.
 
 | Event | Properties |
@@ -24,11 +27,16 @@ Every event carries `build` (`real` / `test`, from the app identifier) and
 | `bridge_rows_collected` | `source` (sms / manual / mail), `accepted`, `stale`, `locked`, `rejected` |
 | `bridge_sync_failed` | `error_kind` |
 | `bridge_statement_imported` | `kind` (file / passbook / splitwise), `rows`, `skipped` |
-| `bridge_entry_reviewed` | `entry_kind` (normal / contra / cashContra / fundTransfer / crossPosting / split / other), `outcome` (accepted / changed) |
+| `bridge_entry_reviewed` | `entry_kind` (normal / contra / cashContra / fundTransfer / crossPosting / split / other), `outcome` (accepted / suggestion / changed) — one per entry, from every review path: the entry panel, bulk actions (per entry), a type change, a manual transfer link and a split |
 | `bridge_action_undone` | — |
 | `bridge_push_done` | `kind` (bank / trade), `vouchers`, `failed` |
 | `bridge_push_failed` | `kind`, `error_kind` |
 | `$exception` | `$exception_type` = panic, the source file (path cleaned to `src/…`) and line |
+
+`outcome`: `accepted` = every value kept the classifier's own proposal (also
+when picked as its chip), `suggestion` = at least one value is another of its
+suggestion chips, `changed` = at least one value was picked or typed by hand
+(a manual transfer link and a split are always `changed`).
 
 `error_kind` is one of network / locked / refused / protocol / timeout / other.
 The phone's events (`kharcha_*`) were agreed with the Kharcha side and are
@@ -37,5 +45,7 @@ sent by the phone itself.
 ## How it is sent
 
 Events queue in memory (at most 500) and are posted to PostHog's `/batch/`
-endpoint every 30 seconds; a failed post requeues them. A panic is captured
+endpoint every 30 seconds. A network failure, a 429 or a 5xx requeues them; any
+other 4xx (a bad or revoked key) drops the batch rather than re-posting it
+forever. A panic is captured
 without blocking.

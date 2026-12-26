@@ -379,31 +379,57 @@ pub async fn record_bank_decisions(
     let label = decision_label(&decisions);
     with_undo(&state, &label, |conn| {
         let mut cache = Cache::default();
-        let kept = kept_proposals(conn, entry_id, &decisions);
+        let outcome = decision_outcome(conn, entry_id, &decisions);
         record_decisions(conn, &mut cache, entry_id, decisions)?;
         let review = entry_review(conn, &mut cache, entry_id)?;
-        crate::telemetry::capture(crate::telemetry::entry_reviewed(
-            entry_kind_label(&review.entry.entry_type),
-            if kept { "accepted" } else { "changed" },
-        ));
-        Ok(review)
+        Ok((review, outcome))
+    })
+    .map(|(review, outcome)| {
+        crate::telemetry::capture(crate::telemetry::entry_reviewed(entry_kind_label(&review.entry.entry_type), outcome));
+        review
     })
 }
 
-/// Did every decision keep what the classifier had proposed for its slot?
-/// (Only for usage statistics — a read failure counts as changed.)
-fn kept_proposals(conn: &Connection, entry_id: i64, decisions: &[SlotDecision]) -> bool {
-    !decisions.is_empty()
-        && decisions.iter().all(|d| {
-            let proposed: Option<Option<String>> = conn
-                .query_row(
-                    "SELECT label_id FROM learn_assignments WHERE domain = 'daybook' AND entity_id = ?1 AND slot = ?2",
-                    rusqlite::params![entry_id, d.slot],
-                    |r| r.get(0),
-                )
-                .ok();
-            matches!(proposed, Some(Some(p)) if Some(&p) == d.label_id.as_ref()) && !d.via_chip
-        })
+/// How a review compares with what the classifier proposed, for usage
+/// statistics (a fixed word): `accepted` = every value kept the classifier's
+/// own proposal (also when picked as its chip), `suggestion` = at least one
+/// value is another of its suggestion chips, `changed` = at least one value
+/// was picked or typed by hand. A read failure counts as changed.
+fn decision_outcome(conn: &Connection, entry_id: i64, decisions: &[SlotDecision]) -> &'static str {
+    let mut outcome = "accepted";
+    for d in decisions {
+        let proposed: Option<Option<String>> = conn
+            .query_row(
+                "SELECT label_id FROM learn_assignments WHERE domain = 'daybook' AND entity_id = ?1 AND slot = ?2",
+                rusqlite::params![entry_id, d.slot],
+                |r| r.get(0),
+            )
+            .ok();
+        if matches!(&proposed, Some(Some(p)) if Some(p) == d.label_id.as_ref()) {
+            continue;
+        }
+        if d.via_chip {
+            outcome = "suggestion";
+        } else {
+            return "changed";
+        }
+    }
+    outcome
+}
+
+/// The same for a type change: the classifier's proposed type kept, another
+/// chip, or picked by hand.
+fn type_change_outcome(conn: &Connection, entry_id: i64, target: &str, via_chip: bool) -> &'static str {
+    decision_outcome(
+        conn,
+        entry_id,
+        &[SlotDecision { slot: "type".into(), label_id: Some(target.into()), label_name: None, via_chip }],
+    )
+}
+
+/// The entry's type now, as a fixed-list value.
+fn kind_now(conn: &Connection, id: i64) -> &'static str {
+    load(conn, id).map(|l| entry_kind_label(&l.facts.kind)).unwrap_or("other")
 }
 
 /// An entry type as a fixed-list value for usage statistics.
@@ -574,10 +600,25 @@ fn narration_preview(conn: &Connection, ids: &[i64], segments: &[NarrationSegmen
 #[tauri::command]
 pub async fn bulk_bank_review(state: State<'_, AppState>, entry_ids: Vec<i64>, action: BankBulkAction) -> Result<BankBulkResult> {
     let label = format!("{} on {} entr{}", bulk_label(&action), entry_ids.len(), if entry_ids.len() == 1 { "y" } else { "ies" });
-    with_undo(&state, &label, |conn| bulk_review(conn, &entry_ids, &action))
+    let mut events = Vec::new();
+    let out = with_undo(&state, &label, |conn| bulk_review_collect(conn, &entry_ids, &action, &mut events))?;
+    events.into_iter().for_each(crate::telemetry::capture);
+    Ok(out)
 }
 
+#[cfg(test)]
 fn bulk_review(conn: &mut Connection, ids: &[i64], action: &BankBulkAction) -> Result<BankBulkResult> {
+    bulk_review_collect(conn, ids, action, &mut Vec::new())
+}
+
+/// A bulk action, entry by entry; `events` gets one `bridge_entry_reviewed`
+/// per entry it reviewed (sent once the whole action is saved).
+fn bulk_review_collect(
+    conn: &mut Connection,
+    ids: &[i64],
+    action: &BankBulkAction,
+    events: &mut Vec<crate::telemetry::Event>,
+) -> Result<BankBulkResult> {
     let mut cache = Cache::default();
     let mut out = BankBulkResult::default();
     for &id in ids {
@@ -589,13 +630,17 @@ fn bulk_review(conn: &mut Connection, ids: &[i64], action: &BankBulkAction) -> R
             | BankBulkAction::Unreview => bulk_change(conn, &mut cache, id, action),
             _ => bulk_decisions(conn, &mut cache, id, action).and_then(|d| {
                 let n = d.len();
-                record_decisions(conn, &mut cache, id, d).map(|_| n).map_err(|e| e.to_string())
+                let outcome = decision_outcome(conn, id, &d);
+                record_decisions(conn, &mut cache, id, d).map(|_| (n, Some(outcome))).map_err(|e| e.to_string())
             }),
         };
         match result {
-            Ok(n) => {
+            Ok((n, outcome)) => {
                 out.applied += 1;
                 out.decisions += n;
+                if let Some(outcome) = outcome {
+                    events.push(crate::telemetry::entry_reviewed(kind_now(conn, id), outcome));
+                }
             }
             Err(reason) => out.skipped.push(BankBulkSkip { entry_id: id, reason }),
         }
@@ -609,7 +654,12 @@ fn bulk_review(conn: &mut Connection, ids: &[i64], action: &BankBulkAction) -> R
 /// bulk actions): a type change goes through `convert` — so it is reviewed
 /// and taught like the entry panel's — and delete / restore through the
 /// store. Returns the decisions recorded.
-fn bulk_change(conn: &mut Connection, cache: &mut Cache, id: i64, action: &BankBulkAction) -> std::result::Result<usize, String> {
+fn bulk_change(
+    conn: &mut Connection,
+    cache: &mut Cache,
+    id: i64,
+    action: &BankBulkAction,
+) -> std::result::Result<(usize, Option<&'static str>), String> {
     let s = |e: Error| e.to_string();
     match action {
         BankBulkAction::Delete { reason } => {
@@ -621,7 +671,7 @@ fn bulk_change(conn: &mut Connection, cache: &mut Cache, id: i64, action: &BankB
                 return Err("already deleted".into());
             }
             store::soft_delete(conn, id, reason.trim()).map_err(s)?;
-            Ok(0)
+            Ok((0, None))
         }
         BankBulkAction::Restore => {
             let l = load(conn, id).map_err(s)?;
@@ -631,7 +681,7 @@ fn bulk_change(conn: &mut Connection, cache: &mut Cache, id: i64, action: &BankB
             store::restore_entry(conn, id).map_err(s)?;
             let mut out = TradeClassifyResult::default();
             classify_entry(conn, cache, id, false, &mut out).map_err(s)?;
-            Ok(0)
+            Ok((0, None))
         }
         BankBulkAction::Unreview => {
             let l = load(conn, id).map_err(s)?;
@@ -640,7 +690,7 @@ fn bulk_change(conn: &mut Connection, cache: &mut Cache, id: i64, action: &BankB
             }
             match unreview_entry(conn, cache, id, &[]).map_err(s)? {
                 0 => Err("nothing reviewed".into()),
-                n => Ok(n),
+                n => Ok((n, None)),
             }
         }
         BankBulkAction::ConvertRegular => {
@@ -648,8 +698,9 @@ fn bulk_change(conn: &mut Connection, cache: &mut Cache, id: i64, action: &BankB
             if l.facts.kind == "normal" && !l.facts.potential {
                 return Err("already a normal entry".into());
             }
+            let outcome = type_change_outcome(conn, id, "normal", false);
             convert(conn, cache, id, "normal", &[], false).map_err(s)?;
-            Ok(1)
+            Ok((1, Some(outcome)))
         }
         BankBulkAction::CrossPost { company, pair, head } => {
             let l = load(conn, id).map_err(s)?;
@@ -661,8 +712,9 @@ fn bulk_change(conn: &mut Connection, cache: &mut Cache, id: i64, action: &BankB
             }
             let d = |slot: &str, v: &str| SlotDecision { slot: slot.into(), label_id: Some(v.into()), label_name: None, via_chip: false };
             let decisions = [d("crossPostCompany", company), d("crossPostPair", pair), d("crossPostHead", head)];
+            let outcome = type_change_outcome(conn, id, "crossPosting", false);
             convert(conn, cache, id, "crossPosting", &decisions, false).map_err(s)?;
-            Ok(4)
+            Ok((4, Some(outcome)))
         }
         _ => unreachable!("decision actions go through bulk_decisions"),
     }
@@ -939,8 +991,13 @@ pub async fn convert_bank_entry(
     let label = format!("Change to {}", dc::type_label(&target_type));
     with_undo(&state, &label, |conn| {
         let mut cache = Cache::default();
+        let outcome = type_change_outcome(conn, entry_id, &target_type, via_chip);
         convert(conn, &mut cache, entry_id, &target_type, &decisions, via_chip)?;
-        entry_review(conn, &mut cache, entry_id)
+        Ok((entry_review(conn, &mut cache, entry_id)?, outcome))
+    })
+    .map(|(review, outcome)| {
+        crate::telemetry::capture(crate::telemetry::entry_reviewed(entry_kind_label(&review.entry.entry_type), outcome));
+        review
     })
 }
 
@@ -1084,6 +1141,10 @@ pub async fn link_bank_entries(
         link_entries(conn, &mut cache, entry_id, other_id, pair_guid.as_deref())?;
         entry_review(conn, &mut cache, entry_id)
     })
+    .inspect(|review| {
+        // Linking two entries by hand is the user's own pairing.
+        crate::telemetry::capture(crate::telemetry::entry_reviewed(entry_kind_label(&review.entry.entry_type), "changed"));
+    })
 }
 
 pub(crate) fn link_entries(
@@ -1147,6 +1208,10 @@ pub async fn set_bank_entry_split(state: State<'_, AppState>, entry_id: i64, lin
         let mut cache = Cache::default();
         save_split(conn, &mut cache, entry_id, &lines)?;
         entry_review(conn, &mut cache, entry_id)
+    })
+    .inspect(|_| {
+        // A split is never proposed: always the user's own.
+        crate::telemetry::capture(crate::telemetry::entry_reviewed("split", "changed"));
     })
 }
 
@@ -1713,16 +1778,29 @@ mod tests {
 
         // Accept all takes only what has a value (keeping the statement
         // narration); the missing ledger is still to assign.
-        let r = bulk_review(&mut conn, &ids, &BankBulkAction::AcceptAll).unwrap();
+        let mut events = Vec::new();
+        let r = bulk_review_collect(&mut conn, &ids, &BankBulkAction::AcceptAll, &mut events).unwrap();
         assert_eq!((r.applied, r.decisions), (3, 3), "{:?}", r.skipped);
         assert_eq!(review(&conn, ids[0]).item.status, "toAssign");
+        // One usage event per entry, each "accepted" (kept the proposals).
+        let outcome = |e: &crate::telemetry::Event| {
+            e.props.iter().find(|(k, _)| *k == "outcome").map(|(_, v)| v.clone())
+        };
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().all(|e| e.name == "bridge_entry_reviewed"
+            && outcome(e) == Some(crate::telemetry::Value::Kind("accepted"))));
         // Another company's ledger never applies.
         let r = bulk_review(&mut conn, &ids, &BankBulkAction::SetLedger { ledger_id: "exp-b".into() }).unwrap();
         assert_eq!((r.applied, r.skipped.len()), (0, 3));
         assert!(r.skipped[0].reason.contains("company"), "{:?}", r.skipped);
 
-        let r = bulk_review(&mut conn, &ids, &BankBulkAction::SetLedger { ledger_id: "food-a".into() }).unwrap();
+        let mut events = Vec::new();
+        let r = bulk_review_collect(&mut conn, &ids, &BankBulkAction::SetLedger { ledger_id: "food-a".into() }, &mut events)
+            .unwrap();
         assert_eq!((r.applied, r.decisions), (3, 3), "{:?}", r.skipped);
+        // A ledger the classifier didn't propose: "changed".
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().all(|e| outcome(e) == Some(crate::telemetry::Value::Kind("changed"))));
         let segments = vec![
             NarrationSegment { text: Some("Food – ".into()), field: None },
             NarrationSegment { text: None, field: Some("counterparty".into()) },
