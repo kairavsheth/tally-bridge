@@ -306,8 +306,8 @@ pub const PERSON_NAME_MAX_CHARS: usize = 60;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct People {
-    /// Empty = the person said they were alone ("Just me").
-    #[serde(default)]
+    /// Empty = the person said they were alone ("Just me"). Required: a
+    /// value without it is dropped, never read as "Just me".
     pub with: Vec<Person>,
     /// `ride` / `split` / `other` (anything else reads as `other`).
     #[serde(rename = "for", default, skip_serializing_if = "Option::is_none")]

@@ -147,6 +147,9 @@ mod tests {
         let cases = [
             (json!("Zebulon"), PeopleDropped::NotAnObject),
             (json!({"with": [{"name": 7}]}), PeopleDropped::NotAnObject),
+            // No `with` is not "Just me": it says nothing, so it is dropped.
+            (json!({"for": "ride"}), PeopleDropped::NotAnObject),
+            (json!({}), PeopleDropped::NotAnObject),
             (json!({"with": many}), PeopleDropped::TooManyNames),
             (json!({"with": [{"name": long}]}), PeopleDropped::NameTooLong),
             (json!({"with": [{"name": "Zebulon\nQuill"}]}), PeopleDropped::BlankOrMultiLineName),
