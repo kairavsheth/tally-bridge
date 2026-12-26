@@ -1514,7 +1514,8 @@ debit / credit ("incl. ₹x not pushed"). CSV export of the current view.
   filter formula, dates filtered in Rust; cancelled / optional vouchers
   dropped; an unreadable amount counted in `unread_lines` —
   `parse_vouchers`). Period Dr / Cr come from those vouchers by ledger name,
-  netted per voucher; an income / expense head's opening = its vouchers from
+  gross (a ledger on both sides of a voucher shows in both columns, as
+  Tally's own Trial Balance does); an income / expense head's opening = its vouchers from
   the year start to `from − 1`. Warnings: a balance-sheet ledger whose as-of
   closing ≠ opening + Dr − Cr, or whose `from − 1` balance ≠ the
   `year_start − 1` one + the vouchers in between (vouchers before the period
@@ -1524,9 +1525,17 @@ debit / credit ("incl. ₹x not pushed"). CSV export of the current view.
   the unpushed side, grouped by the cached masters, with a warning. A push
   that finishes while the report reads (an unpushed id gone afterwards,
   `db::reports::unpushed_ids`) re-reads once, then warns.
-  **Not yet verified against a live Tally**: the voucher export, Dr / Cr from
-  it, mid-year income / expense openings, invoice-mode vouchers, IsRevenue on
-  groups, the master openings before the books begin.
+  **Verified on a live Tally ERP 9 (Dummy company) 2026-12-27**: last FY and
+  this FY match Tally's own Trial Balance line for line, IsRevenue on groups,
+  master openings at the books' start, and a pushed earlier-year expense
+  moving from the *earlier years* row into Tally's Profit & Loss A/c. Live
+  quirks handled: a master's NAME attribute (not LANGUAGENAME.LIST) is the
+  name vouchers use; an accounting-view journal repeats its stock line under
+  ALLINVENTORYENTRIES (counted only when ISINVOICE is Yes); Dr / Cr are
+  gross; Profit & Loss A/c's as-of balance adds the year's profit and stock
+  valuation, so it opens at the year start and is no self-check. **Not
+  shown**: Tally's stock valuation line ("Opening Stock" and its P&L part,
+  phase 2); invoice-mode vouchers are still only fixture-tested.
 - **Unpushed side** (`db::reports::unpushed_postings`): every active entry of
   the company with no `tally_voucher_id` (pushed ones are already in Tally's
   vouchers — never counted twice), dated ≤ `to`; both sides as postings, a
