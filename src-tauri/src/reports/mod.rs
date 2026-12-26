@@ -249,6 +249,14 @@ pub fn build_ledgers(i: &Inputs) -> Built {
     let revenue_guid = |g: &str| by_guid.get(g).is_some_and(|l| is_revenue(&l.parent, i.parents, i.natures));
     let (all, rev) = unpushed_sums(i.postings, i.from, i.to, i.year_start, revenue_guid);
 
+    // Profit & Loss A/c: its reserved name, else the only ledger with no
+    // parent (Tally puts just that one under Primary). A ledger that merely
+    // came without a PARENT, beside others, isn't taken for it.
+    let parentless = i.tally.iter().filter(|l| l.parent.is_empty()).count();
+    let is_pl = |l: &TallyLedgerFigures| {
+        l.parent.is_empty() && (l.name.trim().eq_ignore_ascii_case("Profit & Loss A/c") || parentless == 1)
+    };
+
     let mut rows = Vec::new();
     let mut early_mismatched = Vec::new();
     for l in i.tally {
@@ -258,7 +266,7 @@ pub fn build_ledgers(i: &Inputs) -> Built {
         // to it, which the income / expense heads here already carry. Its
         // opening is the balance at the year start (earlier years' profit
         // only), and its as-of figures aren't a self-check (seen live).
-        let pl = l.parent.is_empty();
+        let pl = is_pl(l);
         let (before, dr, cr) = movement.get(&l.name).copied().unwrap_or_default();
         if let (false, false, Some(b)) = (revenue, pl, l.balance_year_start) {
             if b + before != l.balance_before {
@@ -674,23 +682,40 @@ mod tests {
     #[test]
     fn profit_and_loss_opens_at_the_year_start_and_is_no_self_check() {
         // Seen live: Tally's as-of balance of Profit & Loss A/c (the ledger
-        // under Primary) adds the year's profit / stock valuation, e.g. 4,157
-        // on 30 Nov against 4,057 at 31 Mar.
+        // under Primary) adds the year's profit / stock valuation to it.
         let p = parents();
-        let mut pl = tl("g-pl", "Profit & Loss A/c", "", -415_763, -415_763);
-        pl.balance_year_start = Some(-405_763);
+        let mut pl = tl("g-pl", "Profit & Loss A/c", "", -900_000, -900_000);
+        pl.balance_year_start = Some(-800_000);
         let tally = vec![pl];
         let i = Inputs { tally: &tally, parents: &p, natures: &HashMap::new(), vouchers: &[], postings: &[], from: d(2026, 12, 1), to: d(2026, 12, 31), year_start: d(2026, 4, 1) };
         let b = build_ledgers(&i);
         assert!(b.early_mismatched.is_empty());
-        assert_eq!(b.rows[0].tally_opening, -405_763);
+        assert_eq!(b.rows[0].tally_opening, -800_000);
         assert_eq!(b.rows[0].tally_closing_check, None);
         // A period that starts at the year start: the balance before it is
         // already the year start's.
-        let tally = vec![tl("g-pl", "Profit & Loss A/c", "", 0, -405_763)];
+        let tally = vec![tl("g-pl", "Profit & Loss A/c", "", 0, -800_000)];
         let i = Inputs { tally: &tally, from: d(2025, 4, 1), to: d(2026, 3, 31), year_start: d(2025, 4, 1), ..i };
         let b = build_ledgers(&i);
         assert_eq!((b.rows[0].tally_opening, b.rows[0].tally_closing_check), (0, None));
+    }
+
+    #[test]
+    fn a_ledger_merely_missing_its_parent_is_not_profit_and_loss() {
+        let p = parents();
+        let mut pl = tl("g-pl", "Profit & Loss A/c", "", -900_000, -900_000);
+        pl.balance_year_start = Some(-800_000);
+        let mut odd = tl("g-odd", "Loan from Navin", "", 100, 300);
+        odd.balance_year_start = Some(100);
+        let tally = vec![pl, odd];
+        let i = Inputs { tally: &tally, parents: &p, natures: &HashMap::new(), vouchers: &[], postings: &[], from: d(2026, 12, 1), to: d(2026, 12, 31), year_start: d(2026, 4, 1) };
+        let b = build_ledgers(&i);
+        assert_eq!((b.rows[0].tally_opening, b.rows[0].tally_closing_check), (-800_000, None));
+        assert_eq!((b.rows[1].tally_opening, b.rows[1].tally_closing_check), (100, Some(300)));
+        // A renamed P&L ledger is still found when it's the only parentless one.
+        let tally = vec![tl("g-pl", "P & L", "", -900_000, -900_000)];
+        let i = Inputs { tally: &tally, ..i };
+        assert_eq!(build_ledgers(&i).rows[0].tally_closing_check, None);
     }
 
     #[test]
