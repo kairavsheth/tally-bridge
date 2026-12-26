@@ -1289,6 +1289,15 @@ wire contract in `docs/mobile-protocol/PROTOCOL.md`. Pieces: `sync/` (daemon),
   **public** key, so the daemon needs no database key. While locked, pushes are
   sealed into a **spool** (X25519 to the DB-held private key) and replayed on
   unlock (`sync::install_connection`). mDNS advertises `_tallybridge._tcp`.
+- **Sources** (`facts.source`): `sms`, `manual` and `mail` (a bank's payment
+  alert mail read for the phone; `facts.mail` = sender, subject, receivedAt,
+  optional messageId / body ≤ 4,096 chars, kept inside `mobile_txns.facts`).
+  The hello response lists them (`txnSources`) — an older desktop refuses the
+  whole page on an unknown source, so the phone sends `mail` only when listed.
+  A mail row matches and waits for the statement exactly like an SMS row; on one
+  device an SMS row and a mail row for the same payment are duplicates
+  (`mobile::dedupe`, the fallback when the phone didn't fold them; a source
+  change is a matcher-facts change).
 - **Pairing** (`mobile_pair_start(company GUID, label)`): ensures the
   identity, creates a one-time 5-minute token (only its SHA-256 stored) and
   returns the PROTOCOL §2.1 QR payload (every non-loopback, non-link-local IPv4

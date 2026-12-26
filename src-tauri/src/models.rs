@@ -1028,6 +1028,17 @@ pub struct MobileDetail {
     /// With a settlement: `refund`, `split`, ... (free text).
     pub settlement_reason: Option<String>,
     pub sms: Option<MobileSms>,
+    /// The bank alert mail the phone read it from (`facts.mail`), if any.
+    pub mail: Option<MobileMail>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileMail {
+    pub sender: String,
+    pub subject: String,
+    pub received_at: i64,
+    pub body: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3024,6 +3035,10 @@ pub struct MobileTxnRow {
     /// The SMS text, when the phone sent it.
     pub sms: Option<String>,
     pub sms_sender: Option<String>,
+    /// `facts.source`: sms | manual | mail.
+    pub source: String,
+    /// The bank alert mail, when the phone read the payment from one.
+    pub mail: Option<MobileMail>,
 }
 
 /// A phone transaction the desktop user has to resolve: a tied match or an

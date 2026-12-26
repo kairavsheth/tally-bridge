@@ -272,6 +272,8 @@ pub async fn mobile_txn_list(state: State<'_, AppState>) -> Result<Vec<MobileTxn
                 notes: str_of(&input, "notes"),
                 sms: str_of(&sms, "body"),
                 sms_sender: str_of(&sms, "sender"),
+                mail: t.mail.as_deref().and_then(|j| serde_json::from_str(j).ok()),
+                source: t.source,
                 uuid: t.uuid,
                 device_name: t.device_name,
                 company: t.company,

@@ -439,6 +439,7 @@ async fn hello(ctx: &Arc<Ctx>, peer: &Peer, body: Bytes) -> Resp {
                     company: Some(company_ref(conn, &dev.company)),
                     seq: Some(mobile::current_seq(conn)?),
                     server_time: now,
+                    txn_sources: accepted_txn_sources(),
                 })
             };
             match run() {
@@ -462,6 +463,7 @@ async fn hello(ctx: &Arc<Ctx>, peer: &Peer, body: Bytes) -> Resp {
                     company: None,
                     seq: None,
                     server_time: now_ms(),
+                    txn_sources: accepted_txn_sources(),
                 },
             )
         },

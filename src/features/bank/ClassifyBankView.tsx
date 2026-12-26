@@ -3140,6 +3140,15 @@ function BankSourcePanel({
                   </p>
                 </>
               )}
+              {d.mobile.mail && (
+                <>
+                  <p class="detail-original">{d.mobile.mail.body ?? d.mobile.mail.subject}</p>
+                  <p class="hints">
+                    Mail from {d.mobile.mail.sender} · {formatDateTime(d.mobile.mail.receivedAt)}
+                    {d.mobile.mail.body ? ` · ${d.mobile.mail.subject}` : ""}
+                  </p>
+                </>
+              )}
             </div>
           )}
           {d.reference && <p class="hints">Reference: {d.reference}</p>}

@@ -508,6 +508,7 @@ mod tests {
             pattern_uid: None,
             direction_source: Some(crate::sync::protocol::DirectionSource::Fallback),
             sms: None,
+            mail: None,
         };
         let t = TxnFacts::from_protocol(&f).unwrap();
         assert!(t.deposit && t.direction_fallback && t.foreign_currency);

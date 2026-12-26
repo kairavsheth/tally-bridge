@@ -54,6 +54,9 @@ pub fn matcher_facts_differ(a: &Facts, b: &Facts) -> bool {
         || a.txn_date != b.txn_date
         || a.direction != b.direction
         || a.reference != b.reference
+        // The phone folding a mail and an SMS into one row (mail -> sms, with
+        // `facts.sms` added) re-runs matching rather than keeping a stale link.
+        || a.source != b.source
 }
 
 /// Decide what to do with one pushed txn. Order: uuid ownership, staleness,
@@ -143,6 +146,13 @@ pub fn validate(t: &Txn) -> Result<(), String> {
             return Err("currency must be an ISO 4217 code".into());
         }
     }
+    // `source: mail` without `facts.mail` is accepted on purpose: the phone may
+    // be set not to sync mail details, and matching needs only the facts.
+    if let Some(m) = &f.mail {
+        if m.body.as_deref().is_some_and(|b| b.chars().count() > crate::sync::protocol::MAIL_BODY_MAX_CHARS) {
+            return Err(format!("mail.body must be at most {} characters", crate::sync::protocol::MAIL_BODY_MAX_CHARS));
+        }
+    }
     let i = &t.input;
     if i.category_id.is_some() && i.proposed_category.as_deref().is_some_and(|s| !s.trim().is_empty()) {
         return Err("categoryId and proposedCategory are mutually exclusive".into());
@@ -177,6 +187,7 @@ pub(crate) mod tests {
             pattern_uid: None,
             direction_source: None,
             sms: None,
+            mail: None,
         }
     }
 
@@ -281,6 +292,7 @@ pub(crate) mod tests {
             Box::new(|f| f.txn_date = "2026-11-11".into()),
             Box::new(|f| f.direction = Direction::Cr),
             Box::new(|f| f.reference = Some("123".into())),
+            Box::new(|f| f.source = TxnSource::Mail),
         ];
         for m in muts {
             let mut t = txn(2);
@@ -379,5 +391,72 @@ pub(crate) mod tests {
         other.uuid = "0e5c8d73-2a9b-4f16-8c4e-6b1d7f2a9c35".into();
         let page = vec![txn(3), other, txn(2)];
         assert_eq!(processing_order(&page), vec![0, 2, 1]);
+    }
+
+    fn mail() -> MailBody {
+        MailBody {
+            sender: "alerts@bank.example".into(),
+            subject: "You have done a UPI txn".into(),
+            received_at: 1794307265000,
+            message_id: Some("<a1@bank.example>".into()),
+            body: Some("Rs.549.00 has been debited".into()),
+        }
+    }
+
+    #[test]
+    fn mail_row_is_accepted() {
+        let mut t = txn(1);
+        t.facts.source = TxnSource::Mail;
+        t.facts.mail = Some(mail());
+        assert!(!invalid(&t));
+        // Without a body (body sync off) too.
+        t.facts.mail.as_mut().unwrap().body = None;
+        assert!(!invalid(&t));
+    }
+
+    #[test]
+    fn mail_body_over_the_cap_is_rejected() {
+        let mut t = txn(1);
+        t.facts.source = TxnSource::Mail;
+        let mut m = mail();
+        m.body = Some("é".repeat(MAIL_BODY_MAX_CHARS));
+        t.facts.mail = Some(m.clone());
+        assert!(!invalid(&t), "the cap counts characters, not bytes");
+        m.body = Some("x".repeat(MAIL_BODY_MAX_CHARS + 1));
+        t.facts.mail = Some(m);
+        assert!(invalid(&t));
+    }
+
+    #[test]
+    fn folding_a_mail_row_into_sms_rematches() {
+        // The phone synced a mail first, then folded the SMS for the same payment into it.
+        let mut h = head("d1", 1);
+        h.facts.source = TxnSource::Mail;
+        h.facts.mail = Some(mail());
+        let mut t = txn(2);
+        t.facts.mail = Some(mail());
+        t.facts.sms = Some(SmsBody { sender: "AX-BANK".into(), body: "Spent".into(), received_at: 1 });
+        let PushDecision::Accepted { facts_changed, matcher_facts_changed, .. } =
+            plan_txn_push(Some(&h), "d1", &t, false)
+        else {
+            panic!()
+        };
+        assert!(facts_changed && matcher_facts_changed);
+    }
+
+    #[test]
+    fn mail_facts_parse_from_the_wire_and_stay_optional() {
+        let old = r#"{"source":"sms","institution":null,"accountTail":null,"accountKind":"bank","amountPaise":1,
+            "direction":"dr","txnDate":"2026-11-10","txnAt":0,"counterpartyRaw":null,"merchantKey":"k",
+            "reference":null,"refType":null,"balancePaise":null,"patternUid":null}"#;
+        let f: Facts = serde_json::from_str(old).unwrap();
+        assert!(f.mail.is_none());
+        assert!(!serde_json::to_string(&f).unwrap().contains("mail"), "absent stays absent on the wire");
+        let new = old.replace(r#""source":"sms""#, r#""source":"mail","mail":{"sender":"s","subject":"t","receivedAt":2}"#);
+        let f: Facts = serde_json::from_str(&new).unwrap();
+        assert_eq!(f.source, TxnSource::Mail);
+        assert_eq!(f.mail.unwrap().message_id, None);
+        let bad = old.replace(r#""source":"sms""#, r#""source":"fax""#);
+        assert!(serde_json::from_str::<Facts>(&bad).is_err(), "unknown sources stay refused");
     }
 }

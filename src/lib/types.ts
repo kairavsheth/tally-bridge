@@ -492,6 +492,15 @@ export interface MobileDetail {
   /** With a settlement: `refund`, `split`, `reimbursement`, `cashback`, `other` (free text). */
   settlementReason: string | null;
   sms: { sender: string; body: string; receivedAt: number } | null;
+  /** The bank alert mail the phone read the payment from, if any. */
+  mail: MobileMail | null;
+}
+
+export interface MobileMail {
+  sender: string;
+  subject: string;
+  receivedAt: number;
+  body: string | null;
 }
 
 /**
@@ -2107,6 +2116,9 @@ export interface MobileTxnRow {
   dismissedComment: string | null;
   sms: string | null;
   smsSender: string | null;
+  /** sms | manual | mail */
+  source: string;
+  mail: MobileMail | null;
 }
 
 export interface MobileMatchItem {
