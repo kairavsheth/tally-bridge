@@ -1351,12 +1351,14 @@ pub fn entry_detail(conn: &Connection, entry_id: i64) -> Result<Option<crate::mo
 fn mobile_detail(conn: &Connection, meta: &serde_json::Value) -> Result<Option<crate::models::MobileDetail>> {
     let Some(m) = meta.get("mobile").filter(|m| m.is_object()) else { return Ok(None) };
     let s = |k: &str| m.get(k).and_then(|v| v.as_str()).filter(|v| !v.trim().is_empty()).map(String::from);
-    let sms: Option<String> = match s("uuid") {
+    let (sms, mail): (Option<String>, Option<String>) = match s("uuid") {
         Some(uuid) => conn
-            .query_row("SELECT sms FROM mobile_txns WHERE uuid = ?1", [uuid], |r| r.get::<_, Option<String>>(0))
+            .query_row("SELECT sms, json_extract(facts, '$.mail') FROM mobile_txns WHERE uuid = ?1", [uuid], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+            })
             .optional()?
-            .flatten(),
-        None => None,
+            .unwrap_or_default(),
+        None => (None, None),
     };
     Ok(Some(crate::models::MobileDetail {
         given_name: s("givenName"),
@@ -1364,6 +1366,7 @@ fn mobile_detail(conn: &Connection, meta: &serde_json::Value) -> Result<Option<c
         receipt_type: s("receiptType"),
         settlement_reason: s("settlementReason"),
         sms: sms.and_then(|j| serde_json::from_str(&j).ok()),
+        mail: mail.and_then(|j| serde_json::from_str(&j).ok()),
     }))
 }
 

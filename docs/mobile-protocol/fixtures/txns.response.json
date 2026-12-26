@@ -4,7 +4,9 @@
     { "uuid": "b7d94a02-51c3-4e8f-a6d2-90c1f3e5a7b4", "rev": 1, "status": "accepted", "reason": null, "message": null, "categoryId": 9 },
     { "uuid": "0e5c8d73-2a9b-4f16-8c4e-6b1d7f2a9c35", "rev": 1, "status": "stale", "reason": "alreadyHaveRev", "message": "Desktop already holds rev 1 or higher for this uuid.", "categoryId": null },
     { "uuid": "d41a7e90-6c2b-4b38-a5f1-3e8c9b0d2a67", "rev": 1, "status": "accepted", "reason": null, "message": null, "categoryId": null },
-    { "uuid": "5a8e2f14-7b3c-4d90-8e61-c2f4a9b07d58", "rev": 1, "status": "accepted", "reason": null, "message": null, "categoryId": null }
+    { "uuid": "5a8e2f14-7b3c-4d90-8e61-c2f4a9b07d58", "rev": 1, "status": "accepted", "reason": null, "message": null, "categoryId": null },
+    { "uuid": "9c4e7b21-3d58-4a6f-b2e9-1f8a6c0d4e73", "rev": 1, "status": "accepted", "reason": null, "message": null, "categoryId": null },
+    { "uuid": "2b6f8d03-7e91-4c2a-9d54-a0e3b7c1f286", "rev": 2, "status": "accepted", "reason": null, "message": null, "categoryId": null }
   ],
   "accountAcks": [
     { "accountKey": "creditCard:4321", "status": "bound", "ledgerGuid": "7c1e5a90-3b24-4d68-91f7-a0e2c4b86d13-0000004a", "reason": null },

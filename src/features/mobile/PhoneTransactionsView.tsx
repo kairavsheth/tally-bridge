@@ -343,6 +343,14 @@ export function PhoneTransactionsView({
                 {sel.sms}
               </blockquote>
             )}
+            {sel.mail && (
+              <blockquote class="sms-block">
+                <div class="hints">
+                  Mail from {sel.mail.sender} · {sel.mail.subject}
+                </div>
+                {sel.mail.body ?? "(the phone didn't send the mail's text)"}
+              </blockquote>
+            )}
 
             {sel.matchedEntry && (
               <div class="drawer-section">
