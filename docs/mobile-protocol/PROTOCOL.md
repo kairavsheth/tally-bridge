@@ -366,9 +366,16 @@ bound but no entry yet (statement not imported, or window not covered);
 past the window and nothing matched; `duplicate` same spend reported by another
 device, or by the same device once as an SMS and once as a mail (desktop
 fallback for rows the phone did not fold: same match ledger, amount and
-direction, and the same reference or `txnAt` within 2 minutes; each original
-absorbs at most one row of the other source from its own device; two rows of
-the same source from one device are never duplicates); `ignored` not for matching (`notExpense`, deleted, or cash/manual with
+direction, and the same reference — on the same device also a masked
+reference whose visible last 4+ digits end the other's full reference — or
+`txnAt` within 2 minutes; when nothing qualifies, a same-device SMS/mail pair
+on the same IST day is taken only when it is the only candidate (mail alerts
+can arrive late); among several candidates a reference match wins, then the
+nearest `txnAt`, then the earlier arrival; each original absorbs at most one
+row of the other source from its own device; two rows of the same source from
+one device are never duplicates. Known gap: a duplicate's confirmed input is
+not carried to its original, so confirm details on one row, or fold on the
+phone); `ignored` not for matching (`notExpense`, deleted, or cash/manual with
 no bank side).
 
 ### 3.5 GET /v1/reference?since=n

@@ -146,6 +146,8 @@ pub fn validate(t: &Txn) -> Result<(), String> {
             return Err("currency must be an ISO 4217 code".into());
         }
     }
+    // `source: mail` without `facts.mail` is accepted on purpose: the phone may
+    // be set not to sync mail details, and matching needs only the facts.
     if let Some(m) = &f.mail {
         if m.body.as_deref().is_some_and(|b| b.chars().count() > crate::sync::protocol::MAIL_BODY_MAX_CHARS) {
             return Err(format!("mail.body must be at most {} characters", crate::sync::protocol::MAIL_BODY_MAX_CHARS));
