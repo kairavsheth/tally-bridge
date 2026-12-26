@@ -2218,3 +2218,13 @@ export interface UnpushedSpan {
   to: string | null;
   count: number;
 }
+
+/** Settings › Usage statistics. */
+export interface TelemetryStatus {
+  /** The user's switch (default on). */
+  enabled: boolean;
+  /** A PostHog key exists; without one nothing is ever sent. */
+  keyConfigured: boolean;
+  /** real | test */
+  build: string;
+}

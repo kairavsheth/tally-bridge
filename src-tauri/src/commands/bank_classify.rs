@@ -379,9 +379,44 @@ pub async fn record_bank_decisions(
     let label = decision_label(&decisions);
     with_undo(&state, &label, |conn| {
         let mut cache = Cache::default();
+        let kept = kept_proposals(conn, entry_id, &decisions);
         record_decisions(conn, &mut cache, entry_id, decisions)?;
-        entry_review(conn, &mut cache, entry_id)
+        let review = entry_review(conn, &mut cache, entry_id)?;
+        crate::telemetry::capture(crate::telemetry::entry_reviewed(
+            entry_kind_label(&review.entry.entry_type),
+            if kept { "accepted" } else { "changed" },
+        ));
+        Ok(review)
     })
+}
+
+/// Did every decision keep what the classifier had proposed for its slot?
+/// (Only for usage statistics — a read failure counts as changed.)
+fn kept_proposals(conn: &Connection, entry_id: i64, decisions: &[SlotDecision]) -> bool {
+    !decisions.is_empty()
+        && decisions.iter().all(|d| {
+            let proposed: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT label_id FROM learn_assignments WHERE domain = 'daybook' AND entity_id = ?1 AND slot = ?2",
+                    rusqlite::params![entry_id, d.slot],
+                    |r| r.get(0),
+                )
+                .ok();
+            matches!(proposed, Some(Some(p)) if Some(&p) == d.label_id.as_ref()) && !d.via_chip
+        })
+}
+
+/// An entry type as a fixed-list value for usage statistics.
+fn entry_kind_label(t: &str) -> &'static str {
+    match t {
+        "normal" => "normal",
+        "contra" => "contra",
+        "cashContra" => "cashContra",
+        "fundTransfer" => "fundTransfer",
+        "crossPosting" => "crossPosting",
+        "split" => "split",
+        _ => "other",
+    }
 }
 
 /// Apply and learn a set of decisions on one entry, then confirm an implicit
@@ -1209,7 +1244,11 @@ fn unreview_entry(conn: &Connection, cache: &mut Cache, entry_id: i64, slots: &[
 /// Ctrl+Z: revert the latest Daybook action (see `db::undo`).
 #[tauri::command]
 pub async fn undo_bank_action(state: State<'_, AppState>) -> Result<Option<db::undo::UndoResult>> {
-    with_db(&state, db::undo::undo_last)
+    let r = with_db(&state, db::undo::undo_last)?;
+    if r.is_some() {
+        crate::telemetry::capture(crate::telemetry::action_undone());
+    }
+    Ok(r)
 }
 
 /// What Ctrl+Z would undo now, if anything.

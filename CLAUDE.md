@@ -9,7 +9,7 @@ connection**, persisted as `tally.host`/`tally.port` and applied to the live
 `commands::tally::apply_tally_endpoint`). Offline except for the **mobile-sync LAN listener** (paired phones on the
 local network only — see *Mobile sync*), the **update check** (the public
 release feed, shortly after launch and every 6 h unless turned off in Settings ›
-Updates — see `docs/updates.md`) and explicit, user-triggered calls: **Fetch corporate actions** (Import Trades) reads NSE's
+Updates — see `docs/updates.md`) and **usage statistics** (anonymous PostHog events, only when a key is set — none is in the repo — and switchable off in Settings › Usage statistics; events and ids only, see `docs/telemetry.md`, `src-tauri/src/telemetry.rs`) and explicit, user-triggered calls: **Fetch corporate actions** (Import Trades) reads NSE's
 public corporate-actions feed + security lists, BSE's bhavcopy, and the
 BharatStock API for BSE-only stocks; **Create stock item** reads the same
 exchange lists (see *Corporate actions module*). Bank-side classification

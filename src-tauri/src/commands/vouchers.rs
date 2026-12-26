@@ -157,6 +157,23 @@ pub async fn push_vouchers(
     cutoff: NaiveDate,
     company: Option<String>,
 ) -> Result<Vec<VoucherResult>> {
+    let r = push_vouchers_run(state, cutoff, company).await;
+    crate::telemetry::capture(match &r {
+        Ok(v) => crate::telemetry::push_done(
+            "bank",
+            v.iter().filter(|x| x.ok).count() as i64,
+            v.iter().filter(|x| !x.ok).count() as i64,
+        ),
+        Err(e) => crate::telemetry::push_failed("bank", crate::telemetry::ErrorKind::of(e)),
+    });
+    r
+}
+
+async fn push_vouchers_run(
+    state: State<'_, AppState>,
+    cutoff: NaiveDate,
+    company: Option<String>,
+) -> Result<Vec<VoucherResult>> {
     let company = company.as_deref().filter(|c| !c.is_empty());
     // 1. Validate + snapshot under a brief lock; never hold it across the network.
     let pending: Vec<Pending> = {

@@ -490,11 +490,18 @@ async fn txns(ctx: &Arc<Ctx>, peer: &Peer, body: Bytes) -> Resp {
         move |conn, dev| {
             let req = match parsed {
                 Ok(r) => r,
-                Err(b) => return b.resp(),
+                Err(b) => {
+                    crate::telemetry::capture(crate::telemetry::sync_failed(crate::telemetry::ErrorKind::Protocol));
+                    return b.resp();
+                }
             };
             match mobile::apply_txn_page(conn, dev, &req.txns, req.accounts.as_deref().unwrap_or(&[]), now_ms()) {
                 // Matching of the touched rows ran inside `apply_txn_page`.
-                Ok(page) => json(
+                Ok(page) => {
+                    for e in crate::telemetry::rows_collected_for_page(&req.txns, &page.acks) {
+                        crate::telemetry::capture(e);
+                    }
+                    json(
                     StatusCode::OK,
                     &TxnsResponse {
                         acks: page.acks,
@@ -502,8 +509,12 @@ async fn txns(ctx: &Arc<Ctx>, peer: &Peer, body: Bytes) -> Resp {
                         seq: page.seq,
                         server_time: now_ms(),
                     },
-                ),
-                Err(e) => internal(e),
+                )
+                }
+                Err(e) => {
+                    crate::telemetry::capture(crate::telemetry::sync_failed(crate::telemetry::ErrorKind::of(&e)));
+                    internal(e)
+                }
             }
         },
         move |dev| {
