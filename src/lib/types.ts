@@ -482,6 +482,8 @@ export interface ExpenseEnrichment {
   givenName?: string | null;
   /** Who it was with, from the phone: the names, or "Just me". */
   people?: string | null;
+  /** The family place it was for, from the phone ("Nani's house"). */
+  place?: string | null;
 }
 
 /** What the phone sent about an entry, plus the SMS when the device syncs bodies. */
@@ -498,6 +500,16 @@ export interface MobileDetail {
   mail: MobileMail | null;
   /** Who it was with or for (`input.people`, confirmed on the phone). */
   people?: MobilePeople | null;
+  /** The family place it was for (`input.place`, confirmed on the phone). */
+  place?: MobilePlace | null;
+}
+
+/** A family place from the shared list. Only a name: never an address. */
+export interface MobilePlace {
+  id: string;
+  revision: number;
+  name: string;
+  noSplits: boolean;
 }
 
 /** `with` empty = "Just me". `company` = a family member's company GUID. */

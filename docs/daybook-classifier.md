@@ -536,7 +536,7 @@ Built as designed, with these deviations / specifics:
   entry that last taught it (click to open it if it is in the list). One
   that isn't an option for this entry is dimmed (it doesn't vote).
 
-## People from the phone, and what an AI may see
+## People and places from the phone, and what an AI may see
 
 Kharcha can say who a payment was with (`input.people`, PROTOCOL.md section
 3.3): names, a family member's company, and why (ride / split / other). The
@@ -546,6 +546,16 @@ it, shows it on the Daybook row and in the source column, and feeds it to the
 case and spacing ignored; `ppl=alone` for "Just me"; `pfor=`). It is not a
 name keyword, not a narration field (narrations go into Tally), never raises a
 proposal on its own, and never reaches logs, error texts or usage statistics.
+
+A payment can also name the family place it was for (`input.place`: id,
+revision, name, no-splits switch; only a name, never an address or a
+location). It is stored under `metadata.mobile.place` only when confirmed,
+with the name of the highest revision seen for its id (`mobile_places`;
+a newer name relabels unpushed entries), shown on the Daybook row and in the
+source column, and fed to the local learner by **id** only (`plc=<id>`,
+`pns=yes` when the place has no splits), so a rename keeps what was learned.
+Like people it is not a keyword, not a narration field, raises no proposal
+and never reaches logs, error texts or usage statistics.
 
 **For the AI Daybook (not built yet).** The one function that assembles what
 an AI may see about an entry must, by default, **leave out** people, places,

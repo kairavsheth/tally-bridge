@@ -1590,6 +1590,11 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
                   👥 {r.expense.people}
                 </span>
               )}
+              {r.expense?.place && (
+                <span class="pill pill-soft" title="The family place it was for, from the phone">
+                  📍 {r.expense.place}
+                </span>
+              )}
             </div>
           </div>
         );
@@ -1670,6 +1675,7 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
             {isFromPhone(e) && " · 📱 phone"}
             {e.expense?.givenName && ` · ${e.expense.givenName}`}
             {e.expense?.people && ` · with ${e.expense.people}`}
+            {e.expense?.place && ` · for ${e.expense.place}`}
             {e.expense?.category && ` · expense: ${e.expense.category}`}
             {e.expense?.tags && ` #${e.expense.tags}`}
           </div>
@@ -2077,6 +2083,7 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
                   </div>
                   <div class="dg-raw">
                     {r.expense?.people && <span class="dg-people" title="Who it was with, from the phone">👥 {r.expense.people} · </span>}
+                    {r.expense?.place && <span class="dg-people" title="The family place it was for, from the phone">📍 {r.expense.place} · </span>}
                     {r.statementNarration ?? ""}
                   </div>
                 </td>
@@ -3148,6 +3155,7 @@ function BankSourcePanel({
                   d.mobile.onBehalfOf && `On behalf of ${companyName(d.mobile.onBehalfOf)}`,
                   receivedAs(d.mobile),
                   peopleLine(d.mobile.people, companyName),
+                  d.mobile.place && `For ${d.mobile.place.name}${d.mobile.place.noSplits ? " (no splits here)" : ""}`,
                 ]
                   .filter(Boolean)
                   .join(" · ")}

@@ -496,6 +496,12 @@ pub struct MobileContext {
     pub people_for: Option<String>,
     /// The user said "Just me" (`people.with` empty).
     pub alone: bool,
+    /// The family place it was for (`input.place.id`, confirmed). Keyed by id
+    /// so a renamed place keeps what was learned; the name is never an input.
+    /// A learner input only, like `people`.
+    pub place: Option<String>,
+    /// That place's "no splits here" switch.
+    pub place_no_splits: bool,
 }
 
 fn non_blank(v: &Option<String>) -> Option<&str> {
@@ -667,6 +673,15 @@ pub fn query(field: &str, ctx: &Context, under: &Under) -> Query {
         "transferPair" | "crossPostPair" => (0.4, 0.2),
         _ => (0.0, 0.0),
     };
+    // Which family place it was for: mostly the ledger (a place's upkeep head)
+    // and which company it is booked under.
+    let w_plc = match field {
+        "counterLedger" | "crossPostHead" => 0.7,
+        "crossPostCompany" => 0.7,
+        "type" => 0.5,
+        "transferPair" | "crossPostPair" => 0.4,
+        _ => 0.0,
+    };
     let p = &ctx.parsed;
     if let Some(cp) = &p.counterparty {
         bag.text("cp", cp, w_cp);
@@ -712,6 +727,12 @@ pub fn query(field: &str, ctx: &Context, under: &Under) -> Query {
         }
         if let Some(r) = non_blank(&m.people_for) {
             bag.cat("pfor", r, w_pfor);
+        }
+        if let Some(id) = non_blank(&m.place) {
+            bag.exact("plc", id, w_plc);
+            if m.place_no_splits {
+                bag.cat("pns", "yes", w_plc * 0.5);
+            }
         }
     }
     if let Some(v) = &p.vpa {
@@ -1258,6 +1279,24 @@ mod tests {
         let mut alone = mobile_ctx();
         alone.mobile.as_mut().unwrap().alone = true;
         assert!(weight_of(&query("type", &alone, &u), "ppl=alone") > 0.0);
+    }
+
+    #[test]
+    fn a_place_is_a_learner_input_by_id_only() {
+        let mut c = mobile_ctx();
+        let m = c.mobile.as_mut().unwrap();
+        m.place = Some("pl-7".into());
+        m.place_no_splits = true;
+        let u = Under { kind: "normal", target_company: None };
+        for field in ["counterLedger", "type", "crossPostCompany"] {
+            let q = query(field, &c, &u);
+            assert!(weight_of(&q, "plc=") > 0.0, "{field}");
+            assert!(weight_of(&q, "pns=yes") > 0.0, "{field}");
+        }
+        // Never a narration input or template field, and no proposal.
+        assert_eq!(weight_of(&query("narration", &c, &u), "plc="), 0.0);
+        let feasible = feasible_types("normal", &Feasibility { links: true, ..Default::default() });
+        assert_eq!(direct_cross_post(&c, "normal", &feasible, &["co-b".to_string()]), None);
     }
 
     #[test]

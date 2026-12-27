@@ -16,6 +16,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("sql/0006_entry_splits.sql"),
     include_str!("sql/0007_statement_gap_confirmations.sql"),
     include_str!("sql/0008_split_negative_lines.sql"),
+    include_str!("sql/0009_mobile_places.sql"),
 ];
 
 pub fn apply(conn: &Connection) -> Result<()> {

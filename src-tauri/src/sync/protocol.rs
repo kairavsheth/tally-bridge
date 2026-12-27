@@ -287,6 +287,11 @@ pub struct Input {
     /// checks it, normalises it to [`People`] or drops it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub people: Option<serde_json::Value>,
+    /// The family place the payment was for (PROTOCOL.md section 3.3, Place), only from a
+    /// phone whose hello listed `place` in `inputFields`. Raw JSON for the
+    /// same reason as `people`: `mobile::place::clean_place` checks it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<serde_json::Value>,
 }
 
 impl Input {
@@ -294,6 +299,28 @@ impl Input {
     pub fn people(&self) -> Option<People> {
         self.people.clone().and_then(|v| serde_json::from_value(v).ok())
     }
+
+    /// The checked `place` field (`None` when absent or not a [`Place`]).
+    pub fn place(&self) -> Option<Place> {
+        self.place.clone().and_then(|v| serde_json::from_value(v).ok())
+    }
+}
+
+/// A place name is at most this many characters.
+pub const PLACE_NAME_MAX_CHARS: usize = 60;
+
+/// `input.place`: a family place from Sources' shared list ("Nani's house").
+/// Never an address, a route or a location. The PC learns from `id`; `name`
+/// is for display, and per id the name with the highest `revision` wins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Place {
+    pub id: String,
+    pub revision: i64,
+    pub name: String,
+    /// The place's "no splits here" switch at that revision.
+    #[serde(default)]
+    pub no_splits: bool,
 }
 
 /// At most this many names in `people.with`.
@@ -324,9 +351,9 @@ pub struct Person {
 }
 
 /// The `input` fields beyond the original set that this desktop reads
-/// (`HelloResponse.input_fields`). `place` waits for a decision.
+/// (`HelloResponse.input_fields`).
 pub fn accepted_input_fields() -> Vec<String> {
-    vec!["people".to_string()]
+    vec!["people".to_string(), "place".to_string()]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
