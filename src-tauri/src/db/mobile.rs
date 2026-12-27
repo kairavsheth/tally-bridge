@@ -736,15 +736,29 @@ pub(crate) fn note_place(conn: &Connection, place: &crate::sync::protocol::Place
              no_splits = excluded.no_splits, seen_at = excluded.seen_at",
         params![place.id, place.revision, place.name, place.no_splits, now],
     )?;
-    conn.execute(
-        "UPDATE ledger_entries
-            SET metadata = json_set(metadata, '$.mobile.place.name', ?2, '$.mobile.place.noSplits', json(?3))
-          WHERE tally_voucher_id IS NULL
-            AND json_extract(metadata, '$.mobile.place.id') = ?1
-            AND (json_extract(metadata, '$.mobile.place.name') IS NOT ?2
-                 OR json_extract(metadata, '$.mobile.place.noSplits') IS NOT ?4)",
-        params![place.id, place.name, if place.no_splits { "true" } else { "false" }, place.no_splits as i64],
-    )?;
+    let ids: Vec<i64> = conn
+        .prepare(
+            "SELECT id FROM ledger_entries
+              WHERE tally_voucher_id IS NULL
+                AND json_extract(metadata, '$.mobile.place.id') = ?1
+                AND (json_extract(metadata, '$.mobile.place.name') IS NOT ?2
+                     OR json_extract(metadata, '$.mobile.place.noSplits') IS NOT ?3)",
+        )?
+        .query_map(params![place.id, place.name, place.no_splits as i64], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in ids {
+        // The partner-aware lock: an entry whose contra / transfer partner is in
+        // Tally keeps the name it was pushed with.
+        if super::store::entry_push_locked(conn, id)? {
+            continue;
+        }
+        conn.execute(
+            "UPDATE ledger_entries
+                SET metadata = json_set(metadata, '$.mobile.place.name', ?2, '$.mobile.place.noSplits', json(?3))
+              WHERE id = ?1",
+            params![id, place.name, if place.no_splits { "true" } else { "false" }],
+        )?;
+    }
     Ok(())
 }
 
@@ -765,8 +779,12 @@ fn process_txn(
     if let Some(why) = crate::mobile::place::clean_place(&mut cleaned.input) {
         eprintln!("{}", place_dropped_log(&t.uuid, t.rev, why));
     }
-    if let Some(place) = cleaned.input.place() {
-        note_place(conn, &place, now)?;
+    // Only a confirmed row's place is taken in (PROTOCOL.md 3.3: the PC applies no
+    // input before the person confirms it), so an unconfirmed draft never renames.
+    if cleaned.input.review_state == crate::sync::protocol::ReviewState::Confirmed && !cleaned.input.deleted {
+        if let Some(place) = cleaned.input.place() {
+            note_place(conn, &place, now)?;
+        }
     }
     let t = &cleaned;
     let existing = load_existing(conn, &t.uuid)?;

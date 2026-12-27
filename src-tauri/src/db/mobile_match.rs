@@ -1036,6 +1036,7 @@ mod tests {
 
     const U1: &str = "00000000-0000-4000-8000-000000000001";
     const U2: &str = "00000000-0000-4000-8000-000000000002";
+    const U3: &str = "00000000-0000-4000-8000-000000000003";
 
     #[test]
     fn push_matches_and_enriches_with_auto_bind() {
@@ -1122,6 +1123,36 @@ mod tests {
         w.input.review_state = crate::sync::protocol::ReviewState::AutoFilled;
         push(&c, &d, w);
         assert!(meta(&c, e).pointer("/mobile/place").is_none());
+    }
+
+    #[test]
+    fn only_a_confirmed_row_names_a_place_and_a_pushed_partner_keeps_its_name() {
+        let c = db();
+        let d = pair(&c, 1);
+        let st = stmt(&c, LED, "2026-11-01", "2026-11-30");
+        let e = entry(&c, st, LED, "2026-11-11", 54900, false, "BUNDL TECH");
+        let mut x = t(U1, 1);
+        x.input.place = Some(json!({"id": "pl-1", "revision": 1, "name": "Test place"}));
+        push(&c, &d, x.clone());
+        assert_eq!(meta(&c, e)["mobile"]["place"]["name"], "Test place");
+        // An unconfirmed draft carrying a newer revision renames nothing.
+        let mut y = t(U2, 1);
+        y.input.review_state = crate::sync::protocol::ReviewState::AutoFilled;
+        y.input.place = Some(json!({"id": "pl-1", "revision": 2, "name": "Draft name"}));
+        push(&c, &d, y);
+        let rev: i64 = c.query_row("SELECT revision FROM mobile_places WHERE id = 'pl-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(rev, 1);
+        assert_eq!(meta(&c, e)["mobile"]["place"]["name"], "Test place");
+        // An entry whose transfer partner is already in Tally keeps the name it went with.
+        let other = entry(&c, st, LED, "2026-11-12", 54900, true, "TRANSFER");
+        c.execute("UPDATE ledger_entries SET tally_voucher_id = 'V1' WHERE id = ?1", [other]).unwrap();
+        c.execute("UPDATE ledger_entries SET fund_transfer_partner_id = ?2 WHERE id = ?1", [e, other]).unwrap();
+        let mut z = t(U3, 1);
+        z.input.place = Some(json!({"id": "pl-1", "revision": 3, "name": "New name"}));
+        push(&c, &d, z);
+        let name: String = c.query_row("SELECT name FROM mobile_places WHERE id = 'pl-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(name, "New name");
+        assert_eq!(meta(&c, e)["mobile"]["place"]["name"], "Test place");
     }
 
     #[test]
