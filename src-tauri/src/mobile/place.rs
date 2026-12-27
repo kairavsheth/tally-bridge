@@ -28,7 +28,7 @@ impl PlaceDropped {
         match self {
             PlaceDropped::NotAnObject => "not a place object",
             PlaceDropped::MissingId => "a missing or unreadable id",
-            PlaceDropped::BadRevision => "a revision below 1",
+            PlaceDropped::BadRevision => "a missing revision or one below 1",
             PlaceDropped::NameTooLong => "a name over 60 characters",
             PlaceDropped::BlankOrMultiLineName => "a blank or multi-line name",
         }
@@ -60,10 +60,11 @@ fn check(raw: Value) -> Result<Place, PlaceDropped> {
     if id.is_empty() || id.chars().count() > PLACE_ID_MAX_CHARS || id.chars().any(char::is_whitespace) {
         return Err(PlaceDropped::MissingId);
     }
-    let p: Place = serde_json::from_value(raw.clone()).map_err(|_| PlaceDropped::NotAnObject)?;
-    if p.revision < 1 {
+    // A missing or non-integer revision is a bad revision, not a bad object.
+    if raw.get("revision").and_then(Value::as_i64).map_or(true, |r| r < 1) {
         return Err(PlaceDropped::BadRevision);
     }
+    let p: Place = serde_json::from_value(raw.clone()).map_err(|_| PlaceDropped::NotAnObject)?;
     let name = p.name.trim();
     if name.is_empty() || name.contains(['\n', '\r']) {
         return Err(PlaceDropped::BlankOrMultiLineName);
@@ -116,7 +117,8 @@ mod tests {
             (json!({"revision": 1, "name": "Zebulon Villa"}), PlaceDropped::MissingId),
             (json!({"id": " ", "revision": 1, "name": "Zebulon Villa"}), PlaceDropped::MissingId),
             (json!({"id": 7, "revision": 1, "name": "Zebulon Villa"}), PlaceDropped::MissingId),
-            (json!({"id": "pl-1", "name": "Zebulon Villa"}), PlaceDropped::NotAnObject),
+            (json!({"id": "pl-1", "name": "Zebulon Villa"}), PlaceDropped::BadRevision),
+            (json!({"id": "pl-1", "revision": "2", "name": "Zebulon Villa"}), PlaceDropped::BadRevision),
             (json!({"id": "pl-1", "revision": 0, "name": "Zebulon Villa"}), PlaceDropped::BadRevision),
             (json!({"id": "pl-1", "revision": 1, "name": long}), PlaceDropped::NameTooLong),
             (json!({"id": "pl-1", "revision": 1, "name": "Zebulon\nVilla"}), PlaceDropped::BlankOrMultiLineName),

@@ -331,10 +331,13 @@ Place (`input.place`):
   place off; a deleted place becomes null on unpushed payments.
 - **Only a name travels.** Never an address, a route, a location or an order
   id: the desktop has no field for them.
-- **A bad value never refuses the page.** A missing id, a revision below 1, a
+- **A bad value never refuses the page.** A missing id, a missing revision or one below 1, a
   name over 60 characters, a blank or multi-line name, or a value of the wrong
   shape: the desktop drops the `place` field, keeps the row and logs that it
   did so, without the name.
+- **Only a confirmed row names a place.** The desktop takes a place's name
+  and revision only from a confirmed, not-deleted row, and relabels only
+  entries that aren't in Tally (nor linked to one that is).
 - **Privacy.** Like `people`: a hint for the desktop's own classifier only
   (no proposal of its own), never in logs, error texts or usage statistics,
   and not a narration field.
