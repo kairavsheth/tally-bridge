@@ -1017,6 +1017,10 @@ pub struct ExpenseEnrichment {
     /// the names, or "Just me". Absent when the phone didn't say.
     #[serde(default)]
     pub people: Option<String>,
+    /// The family place it was for (`metadata.mobile.place.name`). Absent when
+    /// the phone didn't say.
+    #[serde(default)]
+    pub place: Option<String>,
 }
 
 /// What the phone sent about an entry (`metadata.mobile`) plus the SMS it was
@@ -1037,6 +1041,9 @@ pub struct MobileDetail {
     /// Who it was with or for (`metadata.mobile.people`).
     #[serde(default)]
     pub people: Option<crate::sync::protocol::People>,
+    /// The family place it was for (`metadata.mobile.place`).
+    #[serde(default)]
+    pub place: Option<crate::sync::protocol::Place>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1298,7 +1298,7 @@ wire contract in `docs/mobile-protocol/PROTOCOL.md`. Pieces: `sync/` (daemon),
   device an SMS row and a mail row for the same payment are duplicates
   (`mobile::dedupe`, the fallback when the phone didn't fold them; a source
   change is a matcher-facts change).
-- **Input fields** (hello `inputFields`, today `["people"]`): the optional
+- **Input fields** (hello `inputFields`, today `["people", "place"]`): the optional
   Input fields this desktop reads; a phone sends one only when listed (an older
   desktop would drop it silently). `input.people` = who it was with
   (`with[]` name + optional family company GUID, `for` ride / split / other;
@@ -1308,7 +1308,14 @@ wire contract in `docs/mobile-protocol/PROTOCOL.md`. Pieces: `sync/` (daemon),
   Bridge = a name only), shown on the Daybook row (`ExpenseEnrichment.people`)
   and source column (`MobileDetail.people`), and a **local learner input only**
   (`ppl=` / `pfor=` features; no proposal, no narration field, never in logs or
-  usage statistics). `place` is not accepted yet. See
+  usage statistics). `input.place` = the family place it was for (`id`,
+  `revision`, `name` ≤ 60 chars, `noSplits`; never an address): checked by
+  `mobile::place::clean_place` (dropped the same way, logged without the
+  name); per id the highest revision's name is kept in `mobile_places`
+  (migration `0009`; a newer name relabels unpushed entries); stored under
+  `metadata.mobile.place` when confirmed, shown on the Daybook row
+  (`ExpenseEnrichment.place`) and source column (`MobileDetail.place`), and a
+  local learner input by id only (`plc=` / `pns=`). See
   `docs/daybook-classifier.md` for what a future AI may see.
 - **Pairing** (`mobile_pair_start(company GUID, label)`): ensures the
   identity, creates a one-time 5-minute token (only its SHA-256 stored) and
@@ -1729,7 +1736,7 @@ debit / credit ("incl. ₹x not pushed"). CSV export of the current view.
 A baseline migration, `db/sql/0001_schema.sql`, plus `0002_learn_origin.sql`
 (seed vs user learner examples) and `0003_addon_parent_card.sql`
 (`tally_ledgers.parent_card_ledger_guid`; `intercompany_links.child_company /
-parent_card_guid / parent_card_name`), `0004_mobile_sync.sql` (mobile sync: devices, pairing tokens, `mobile_txns`, account bindings) and `0005_trade_counterparty.sql` (`trade_groups.counterparty`), `0006_entry_splits.sql` and `0007_statement_gap_confirmations.sql` (gaps confirmed to have had no transactions) (applied by `db/migrations.rs`). The history was flattened on 2026-10-15 (and again on
+parent_card_guid / parent_card_name`), `0004_mobile_sync.sql` (mobile sync: devices, pairing tokens, `mobile_txns`, account bindings) and `0005_trade_counterparty.sql` (`trade_groups.counterparty`), `0006_entry_splits.sql` and `0007_statement_gap_confirmations.sql` (gaps confirmed to have had no transactions), `0008_split_negative_lines.sql` and `0009_mobile_places.sql` (the phones' named places, newest name per id) (applied by `db/migrations.rs`). The history was flattened on 2026-10-15 (and again on
 2026-10-17, folding in the trade-push tables, then statement voiding and the
 holdings-report sections) while still building v0 (all data was test data,
 wiped). From the first real release on migrations are **forward-only — never

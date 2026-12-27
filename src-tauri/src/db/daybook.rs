@@ -226,6 +226,13 @@ fn mobile_inputs(
         m.alone = people.with.is_empty();
         m.people_for = people.reason;
     }
+    if let Some(place) = meta
+        .pointer("/mobile/place")
+        .and_then(|v| serde_json::from_value::<crate::sync::protocol::Place>(v.clone()).ok())
+    {
+        m.place = Some(place.id);
+        m.place_no_splits = place.no_splits;
+    }
     if let Some((cp, mk, ref_type, txn_at, input)) = row {
         m.counterparty = m.counterparty.or(cp);
         m.merchant_key = Some(mk);

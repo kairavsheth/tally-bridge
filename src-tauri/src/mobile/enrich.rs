@@ -45,6 +45,8 @@ pub struct EnrichTxn {
     /// Who it was with or for (checked; unknown companies already cleared by
     /// the caller).
     pub people: Option<crate::sync::protocol::People>,
+    /// The family place it was for (checked; the newest name for its id).
+    pub place: Option<crate::sync::protocol::Place>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +197,9 @@ pub fn plan_enrichment(existing_metadata: &Value, txn: &EnrichTxn, entry_pushed:
     if let Some(p) = &txn.people {
         mobile["people"] = serde_json::to_value(p).expect("people serialises");
     }
+    if let Some(p) = &txn.place {
+        mobile["place"] = serde_json::to_value(p).expect("place serialises");
+    }
     finish(
         existing_metadata,
         MetadataEdit {
@@ -238,6 +243,7 @@ mod tests {
             receipt_type: None,
             settlement_reason: None,
             people: None,
+            place: None,
         }
     }
 

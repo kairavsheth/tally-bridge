@@ -712,6 +712,42 @@ pub(crate) fn people_dropped_log(uuid: &str, rev: i64, why: crate::mobile::peopl
     format!("mobile sync: txn {uuid} rev {rev}: dropped its people field ({})", why.as_str())
 }
 
+/// The log line for a dropped `place` value: the txn and the rule broken,
+/// never the place's name (PROTOCOL.md section 3.3, Place).
+pub(crate) fn place_dropped_log(uuid: &str, rev: i64, why: crate::mobile::place::PlaceDropped) -> String {
+    format!("mobile sync: txn {uuid} rev {rev}: dropped its place field ({})", why.as_str())
+}
+
+/// Remember a place's name: the highest revision seen for its id wins. When
+/// the name changes, unpushed entries that carry the place show the new one
+/// (the learner keys on the id, so nothing learned changes).
+pub(crate) fn note_place(conn: &Connection, place: &crate::sync::protocol::Place, now: i64) -> Result<()> {
+    let newer: bool = conn.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM mobile_places WHERE id = ?1 AND revision >= ?2)",
+        params![place.id, place.revision],
+        |r| r.get(0),
+    )?;
+    if !newer {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO mobile_places (id, revision, name, no_splits, seen_at) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(id) DO UPDATE SET revision = excluded.revision, name = excluded.name,
+             no_splits = excluded.no_splits, seen_at = excluded.seen_at",
+        params![place.id, place.revision, place.name, place.no_splits, now],
+    )?;
+    conn.execute(
+        "UPDATE ledger_entries
+            SET metadata = json_set(metadata, '$.mobile.place.name', ?2, '$.mobile.place.noSplits', json(?3))
+          WHERE tally_voucher_id IS NULL
+            AND json_extract(metadata, '$.mobile.place.id') = ?1
+            AND (json_extract(metadata, '$.mobile.place.name') IS NOT ?2
+                 OR json_extract(metadata, '$.mobile.place.noSplits') IS NOT ?4)",
+        params![place.id, place.name, if place.no_splits { "true" } else { "false" }, place.no_splits as i64],
+    )?;
+    Ok(())
+}
+
 fn process_txn(
     conn: &Connection,
     device: &Device,
@@ -724,6 +760,13 @@ fn process_txn(
     let mut cleaned = t.clone();
     if let Some(why) = crate::mobile::people::clean_people(&mut cleaned.input) {
         eprintln!("{}", people_dropped_log(&t.uuid, t.rev, why));
+    }
+    // The same for `place` (PROTOCOL.md 3.3, Place): the log never names the place.
+    if let Some(why) = crate::mobile::place::clean_place(&mut cleaned.input) {
+        eprintln!("{}", place_dropped_log(&t.uuid, t.rev, why));
+    }
+    if let Some(place) = cleaned.input.place() {
+        note_place(conn, &place, now)?;
     }
     let t = &cleaned;
     let existing = load_existing(conn, &t.uuid)?;

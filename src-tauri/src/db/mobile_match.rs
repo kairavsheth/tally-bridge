@@ -303,6 +303,27 @@ fn known_people(conn: &Connection, input: &Input) -> Result<Option<crate::sync::
     Ok(Some(p))
 }
 
+/// The txn's checked `place`, with the name (and no-splits flag) of the
+/// highest revision this PC has seen for its id.
+fn current_place(conn: &Connection, input: &Input) -> Result<Option<crate::sync::protocol::Place>> {
+    let Some(mut p) = input.place() else { return Ok(None) };
+    if let Some((rev, name, no_splits)) = conn
+        .query_row(
+            "SELECT revision, name, no_splits FROM mobile_places WHERE id = ?1",
+            [&p.id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?)),
+        )
+        .optional()?
+    {
+        if rev > p.revision {
+            p.revision = rev;
+            p.name = name;
+            p.no_splits = no_splits;
+        }
+    }
+    Ok(Some(p))
+}
+
 /// (Re)write this txn's enrichment onto its linked entry: confirmed input is
 /// written, anything else (needs details / auto-filled) removes what mobile
 /// wrote. Records `applied_rev` (the rev whose confirmed input the entry now
@@ -346,6 +367,7 @@ pub fn sync_enrichment(conn: &Connection, uuid: &str, now: i64) -> Result<()> {
         receipt_type: input.receipt_type.map(|r| r.as_str().to_string()),
         settlement_reason: input.settlement_reason.clone(),
         people: known_people(conn, &input)?,
+        place: current_place(conn, &input)?,
     };
     let meta = store::entry_metadata(conn, entry_id)?;
     let pushed = store::entry_push_locked(conn, entry_id)?;
@@ -1063,6 +1085,74 @@ mod tests {
         y.input.review_state = crate::sync::protocol::ReviewState::AutoFilled;
         push(&c, &d, y);
         assert!(meta(&c, e).pointer("/mobile/people").is_none());
+    }
+
+    #[test]
+    fn a_confirmed_place_reaches_the_entry_and_its_newest_name_wins() {
+        let c = db();
+        let d = pair(&c, 1);
+        let st = stmt(&c, LED, "2026-11-01", "2026-11-30");
+        let e = entry(&c, st, LED, "2026-11-11", 54900, false, "BUNDL TECH");
+        let mut x = t(U1, 1);
+        x.input.place = Some(json!({"id": "pl-1", "revision": 2, "name": " Nani's house ", "noSplits": true}));
+        assert_eq!(push(&c, &d, x.clone()), AckStatus::Accepted);
+        assert_eq!(
+            meta(&c, e)["mobile"]["place"],
+            json!({"id": "pl-1", "revision": 2, "name": "Nani's house", "noSplits": true})
+        );
+        let row = store::get_entry(&c, e).unwrap().unwrap();
+        let mc = crate::db::daybook::context(&c, &row).unwrap().mobile.unwrap();
+        assert_eq!((mc.place.as_deref(), mc.place_no_splits), (Some("pl-1"), true));
+        let detail = store::expense_for_entry_test(&c, e);
+        assert_eq!(detail.as_deref(), Some("Nani's house"));
+        // An older revision of the place never takes the name back …
+        let mut y = t(U2, 1);
+        y.input.place = Some(json!({"id": "pl-1", "revision": 1, "name": "Old name"}));
+        push(&c, &d, y);
+        assert_eq!(meta(&c, e)["mobile"]["place"]["name"], "Nani's house");
+        // … a newer one renames it on the entry too.
+        let mut z = t(U2, 2);
+        z.input.place = Some(json!({"id": "pl-1", "revision": 3, "name": "Nani's flat"}));
+        push(&c, &d, z);
+        assert_eq!(meta(&c, e)["mobile"]["place"]["name"], "Nani's flat");
+        assert_eq!(meta(&c, e)["mobile"]["place"]["noSplits"], false);
+        // Un-confirming takes it off with the rest.
+        let mut w = x;
+        w.rev = 2;
+        w.input.review_state = crate::sync::protocol::ReviewState::AutoFilled;
+        push(&c, &d, w);
+        assert!(meta(&c, e).pointer("/mobile/place").is_none());
+    }
+
+    #[test]
+    fn a_bad_place_value_is_dropped_without_its_name_anywhere() {
+        let c = db();
+        let d = pair(&c, 1);
+        let st = stmt(&c, LED, "2026-11-01", "2026-11-30");
+        let e = entry(&c, st, LED, "2026-11-11", 54900, false, "BUNDL TECH");
+        let mut x = t(U1, 1);
+        x.input.place = Some(json!({"id": "pl-1", "revision": 1, "name": format!("Zebulon {}", "x".repeat(60))}));
+        let page = apply_txn_page(&c, &d, std::slice::from_ref(&x), &[], NOW).unwrap();
+        assert_eq!(page.acks[0].status, AckStatus::Accepted);
+        let m = meta(&c, e);
+        assert_eq!(m["expense"]["category"], "Food");
+        assert!(m.pointer("/mobile/place").is_none());
+        let stored: String = c.query_row("SELECT input FROM mobile_txns WHERE uuid=?1", [U1], |r| r.get(0)).unwrap();
+        assert!(!stored.contains("Zebulon"), "{stored}");
+        let places: i64 = c.query_row("SELECT COUNT(*) FROM mobile_places", [], |r| r.get(0)).unwrap();
+        assert_eq!(places, 0);
+        assert!(!serde_json::to_string(&page.acks).unwrap().contains("Zebulon"));
+        let why = crate::mobile::place::clean_place(&mut x.input.clone()).unwrap();
+        let line = mobile::place_dropped_log(U1, 1, why);
+        assert!(!line.contains("Zebulon") && line.contains(U1), "{line}");
+        let events = format!("{:?}", crate::telemetry::rows_collected_for_page(&[x.clone()], &page.acks));
+        assert!(!events.contains("Zebulon"), "{events}");
+        // A good place never reaches the statistics either.
+        let mut ok = x;
+        ok.input.place = Some(json!({"id": "pl-1", "revision": 1, "name": "Zebulon Villa"}));
+        let page = apply_txn_page(&c, &d, std::slice::from_ref(&ok), &[], NOW).unwrap();
+        let events = format!("{:?}", crate::telemetry::rows_collected_for_page(&[ok], &page.acks));
+        assert!(!events.contains("Zebulon") && !serde_json::to_string(&page.acks).unwrap().contains("Zebulon"));
     }
 
     #[test]

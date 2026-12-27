@@ -1368,6 +1368,7 @@ fn mobile_detail(conn: &Connection, meta: &serde_json::Value) -> Result<Option<c
         sms: sms.and_then(|j| serde_json::from_str(&j).ok()),
         mail: mail.and_then(|j| serde_json::from_str(&j).ok()),
         people: m.get("people").and_then(|p| serde_json::from_value(p.clone()).ok()),
+        place: m.get("place").and_then(|p| serde_json::from_value(p.clone()).ok()),
     }))
 }
 
@@ -1850,6 +1851,13 @@ fn transfer_detection_from_metadata(metadata: &str) -> Option<crate::models::Tra
     })
 }
 
+/// Test helper: the Daybook row's place label for an entry.
+#[cfg(test)]
+pub(crate) fn expense_for_entry_test(conn: &Connection, id: i64) -> Option<String> {
+    let m: String = conn.query_row("SELECT metadata FROM ledger_entries WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+    expense_from_metadata(&m).and_then(|e| e.place)
+}
+
 fn expense_from_metadata(metadata: &str) -> Option<crate::models::ExpenseEnrichment> {
     let v = serde_json::from_str::<serde_json::Value>(metadata).ok()?;
     let e = v.get("expense")?;
@@ -1863,6 +1871,10 @@ fn expense_from_metadata(metadata: &str) -> Option<crate::models::ExpenseEnrichm
         .pointer("/mobile/people")
         .and_then(|p| serde_json::from_value::<crate::sync::protocol::People>(p.clone()).ok())
         .map(|p| people_summary(&p));
+    let place = v
+        .pointer("/mobile/place")
+        .and_then(|p| serde_json::from_value::<crate::sync::protocol::Place>(p.clone()).ok())
+        .map(|p| p.name);
     Some(crate::models::ExpenseEnrichment {
         category: s("category"),
         tags: s("tags"),
@@ -1870,6 +1882,7 @@ fn expense_from_metadata(metadata: &str) -> Option<crate::models::ExpenseEnrichm
         source: s("source"),
         given_name,
         people,
+        place,
     })
 }
 

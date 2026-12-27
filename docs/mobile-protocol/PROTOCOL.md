@@ -143,7 +143,7 @@ Response 200:
 | seq | integer | when unlocked | Current desktop change sequence. **Absent when locked** (the sequence lives in the database); the phone keeps its stored cursors and must not treat absence as a reset. |
 | serverTime | integer | yes | Epoch ms, for display only; no logic may depend on clock agreement. |
 | txnSources | array of string | no | The `facts.source` values this desktop accepts, e.g. `["sms","manual","mail"]`. Sent whether locked or not. **Absent from older desktops**, which accept only `sms` and `manual`: the phone MUST treat a missing list as `["sms","manual"]` and keep rows of any other source queued (not refused, not errors) until a hello lists it. A row with a source the desktop doesn't accept makes the whole `POST /v1/txns` page fail with `400`. |
-| inputFields | array of string | no | The optional Input fields this desktop reads beyond the original set, e.g. `["people"]`. Sent whether locked or not. **Absent from older desktops**, which would quietly drop such a field: the phone MUST leave out every Input field the list doesn't name. When a hello first lists a field, the phone sends a new `rev` of each unpushed, confirmed payment that has it, so nothing entered earlier is lost. |
+| inputFields | array of string | no | The optional Input fields this desktop reads beyond the original set, e.g. `["people", "place"]`. Sent whether locked or not. **Absent from older desktops**, which would quietly drop such a field: the phone MUST leave out every Input field the list doesn't name. When a hello first lists a field, the phone sends a new `rev` of each unpushed, confirmed payment that has it, so nothing entered earlier is lost. |
 
 If `request.protocol != desktop protocol`, or `appVersion < minAppVersion`:
 `426 protocolMismatch`.
@@ -279,6 +279,7 @@ Input (owned by the phone; the desktop treats it as read-only):
 | deleted | boolean | yes | Phone-side soft delete. |
 | deletedReason | string | nullable | Reason, when `deleted` is true. |
 | people | People | no | Who the payment was with or for (see *People* below). Sent only to a desktop whose hello lists `people` in `inputFields`. Absent or null: nobody was asked or said. |
+| place | Place | no | The family place the payment was for (see *Place* below). Sent only to a desktop whose hello lists `place` in `inputFields`. Absent or null: no place. |
 
 People (`input.people`):
 
@@ -311,6 +312,32 @@ People (`input.people`):
   with case and spacing ignored.
 - **Privacy.** Names stay on the desktop: never in logs, error texts or usage
   statistics, and not offered as a narration field (narrations go into Tally).
+
+Place (`input.place`):
+
+```json
+"place": { "id": "<place id>", "revision": 3, "name": "Nani's house", "noSplits": false }
+```
+
+| Field | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| id | string | yes | The place's id in the family's shared list of named places. What the desktop learns from, so a renamed place keeps what was learned. At most 64 characters, no spaces. |
+| revision | integer | yes | The place's revision (1 or more). Per id the desktop keeps the name and `noSplits` of the highest revision it has seen, and shows that name on unpushed entries carrying the place. |
+| name | string | yes | One line, trimmed, at most 60 characters. For display only. |
+| noSplits | boolean | no | The place's "no splits here" switch at that revision. Absent = false. |
+
+- **Set only from a place the person picked, or the place an order's details
+  named.** Never guessed from a location; a withdrawn order detail takes its
+  place off; a deleted place becomes null on unpushed payments.
+- **Only a name travels.** Never an address, a route, a location or an order
+  id: the desktop has no field for them.
+- **A bad value never refuses the page.** A missing id, a revision below 1, a
+  name over 60 characters, a blank or multi-line name, or a value of the wrong
+  shape: the desktop drops the `place` field, keeps the row and logs that it
+  did so, without the name.
+- **Privacy.** Like `people`: a hint for the desktop's own classifier only
+  (no proposal of its own), never in logs, error texts or usage statistics,
+  and not a narration field.
 
 **Only phone-confirmed input counts.** `reviewState` is the sole signal of
 confirmation; there is no separate flag. The desktop writes phone input into a
@@ -642,6 +669,9 @@ the opposite one. A change of `directionSource` alone does not release a link
   Input fields the desktop reads (`inputFields`); `input.people` is the first.
   A phone sends such a field only when listed. Not a version bump (new
   optional fields).
+- **Change (`place`).** `inputFields` gains `place` and `input.place` is
+  added (a family place's id, revision, name and no-splits switch). Not a
+  version bump.
 
 ## 12. Fixtures
 
