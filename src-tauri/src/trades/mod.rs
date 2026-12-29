@@ -475,10 +475,10 @@ mod tests {
     #[test]
     fn dedupe_key_prefers_isin_and_normalizes() {
         let d = NaiveDate::from_ymd_opt(2024, 10, 16).unwrap();
-        let a = dedupe_key("zerodha", Some("GX6889"), "NAVIN  DESAI", Some("INE040A01034"), "HDFCBANK", d);
-        let b = dedupe_key("Zerodha", Some("gx6889"), "navin desai", Some("INE040A01034"), "HDFC", d);
+        let a = dedupe_key("zerodha", Some("ZZ0001"), "NAVIN  DESAI", Some("INE040A01034"), "HDFCBANK", d);
+        let b = dedupe_key("Zerodha", Some("zz0001"), "navin desai", Some("INE040A01034"), "HDFC", d);
         assert_eq!(a, b);
-        assert_eq!(a, "zerodha|gx6889|ine040a01034|2024-10-16|navin desai");
+        assert_eq!(a, "zerodha|zz0001|ine040a01034|2024-10-16|navin desai");
 
         let c = dedupe_key("nj", None, "X", None, "ITC", d);
         assert_eq!(c, "nj||itc|2024-10-16|x");

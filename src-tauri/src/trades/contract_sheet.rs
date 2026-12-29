@@ -249,10 +249,10 @@ mod tests {
             rows: vec![
                 r(&["CONTRACT NOTE CUM TAX INVOICE"]),
                 r(&["Zerodha Broking Limited\n #153/154 4th Cross"]),
-                r(&["CONTRACT NOTE NO:", "", "", "CNT-24/25-166320619"]),
+                r(&["CONTRACT NOTE NO:", "", "", "CNT-24/25-000000003"]),
                 r(&["Trade Date:", "", "", "16-10-2024"]),
                 r(&["Name of the Client:", "", "", "TEST CLIENT"]),
-                r(&["UCC of Client:", "", "", "GX6889"]),
+                r(&["UCC of Client:", "", "", "ZZ0001"]),
                 r(&[
                     "Order No.", "Order Time.", "Trade No.", "Trade Time",
                     "Security/Contract Description", "Buy(B) / Sell(S)", "Quantity",
@@ -262,12 +262,12 @@ mod tests {
                 ]),
                 r(&["Equity"]),
                 r(&[
-                    "1000000035405471", "14:04:58", "5932100", "14:04:58",
+                    "1000000000000003", "14:04:58", "5000006", "14:04:58",
                     "ASIANPAINT-EQ/INE021A01026", "S", "5", "NSE", "3076.9", "0", "0", "",
                     "15384.5", "",
                 ]),
                 r(&[
-                    "1729066427748890765", "14:09:08", "26068100", "14:09:08",
+                    "1700000000000000004", "14:09:08", "20000005", "14:09:08",
                     "JSWINFRA-B/INE880J01026", "B", "50", "BSE", "323.75", "0", "0", "",
                     "-16187.5", "",
                 ]),
@@ -293,9 +293,9 @@ mod tests {
         assert_eq!(f.broker, "zerodha");
         assert_eq!(f.groups.len(), 1);
         let g = &f.groups[0];
-        assert_eq!(g.contract_no.as_deref(), Some("CNT-24/25-166320619"));
+        assert_eq!(g.contract_no.as_deref(), Some("CNT-24/25-000000003"));
         assert_eq!(g.investor, "TEST CLIENT");
-        assert_eq!(g.demat.as_deref(), Some("GX6889"));
+        assert_eq!(g.demat.as_deref(), Some("ZZ0001"));
         assert_eq!(g.trade_date.to_string(), "2024-10-16");
 
         assert_eq!(g.trades.len(), 2);

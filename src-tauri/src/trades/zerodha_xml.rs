@@ -303,7 +303,7 @@ mod tests {
     const SAMPLE: &str = r#"<contract_note version="0.1">
   <contracts>
     <contract>
-      <id>CNT-23/24-130875557</id>
+      <id>CNT-23/24-000000002</id>
       <name>CONTRACT NOTE CUM BILL</name>
       <timestamp>2023-10-10</timestamp>
       <issuer>
@@ -315,13 +315,13 @@ mod tests {
         <name>TEST CLIENT</name>
         <identities>
           <identity><name>PAN</name><value>ABCDE1234F</value></identity>
-          <identity segment_id="Equity / Derivatives"><name>UCC</name><value>GX6889</value></identity>
+          <identity segment_id="Equity / Derivatives"><name>UCC</name><value>ZZ0001</value></identity>
         </identities>
       </client>
       <trades>
         <trade segment_id="NSE-EQ " instrument_id="NSE:JUBLPHARMA - EQ / INE700A01033">
-          <id>42756639</id>
-          <order_id>1200000017707319</order_id>
+          <id>10000001</id>
+          <order_id>1200000000000001</order_id>
           <timestamp>11:58:32</timestamp>
           <exchange>NSE</exchange>
           <type>S</type>
@@ -331,8 +331,8 @@ mod tests {
           <charges><charge><name>None</name><value>None</value></charge></charges>
         </trade>
         <trade segment_id="NSE-EQ " instrument_id="NSE:SUMICHEM - EQ / INE258G01013">
-          <id>62710652</id>
-          <order_id>1300000014657607</order_id>
+          <id>10000002</id>
+          <order_id>1300000000000002</order_id>
           <timestamp>11:57:33</timestamp>
           <exchange>NSE</exchange>
           <type>S</type>
@@ -363,8 +363,8 @@ mod tests {
         assert_eq!(f.groups.len(), 1);
         let g = &f.groups[0];
         assert_eq!(g.investor, "TEST CLIENT");
-        assert_eq!(g.demat.as_deref(), Some("GX6889"));
-        assert_eq!(g.contract_no.as_deref(), Some("CNT-23/24-130875557"));
+        assert_eq!(g.demat.as_deref(), Some("ZZ0001"));
+        assert_eq!(g.contract_no.as_deref(), Some("CNT-23/24-000000002"));
         assert_eq!(g.trade_date.to_string(), "2023-10-10");
 
         assert_eq!(g.trades.len(), 2);
