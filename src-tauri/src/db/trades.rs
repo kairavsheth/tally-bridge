@@ -1409,7 +1409,7 @@ mod tests {
     fn group(investor: &str, date: &str, trades: Vec<TradeLine>) -> ParsedTradeGroup {
         ParsedTradeGroup {
             investor: investor.into(),
-            demat: Some("GX6889".into()),
+            demat: Some("ZZ0001".into()),
             trade_date: NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap(),
             contract_no: None,
             trades,
@@ -1474,7 +1474,7 @@ mod tests {
             ("STT", 3400),
             ("Rounding", -24)
         ]);
-        assert!(g.trades[0].dedupe_key.starts_with("zerodha|gx6889|ine021a01026|2024-10-16|"));
+        assert!(g.trades[0].dedupe_key.starts_with("zerodha|zz0001|ine021a01026|2024-10-16|"));
         assert_eq!(source_bytes(&conn, g.id).unwrap(), b"doc", "source kept at save");
 
         // Same file again: a duplicate (same file + same trades).
@@ -1519,7 +1519,7 @@ mod tests {
             line("JUBLPHARMA", "INE700A01033", "sell", 10, 424_850),
             line("SUMICHEM", "INE258G01013", "sell", 40, 1_705_800),
         ]);
-        old.contract_no = Some("CNT-23/24-130875557".into());
+        old.contract_no = Some("CNT-23/24-000000002".into());
         save_file(&mut conn, &file("old.xml", "hash-old", vec![old])).unwrap();
 
         // A different file (e.g. the PDF of the same note): the contract
@@ -1527,7 +1527,7 @@ mod tests {
         let mut newer = group("NAVIN", "2023-10-10", vec![
             line("HDFCBANK", "INE040A01034", "buy", 10, 1_477_550),
         ]);
-        newer.contract_no = Some("cnt-23/24-130875557 ".into());
+        newer.contract_no = Some("cnt-23/24-000000002 ".into());
         let dup = find_duplicates(&conn, "zerodha", "hash-new", std::slice::from_ref(&newer))
             .unwrap()
             .unwrap();

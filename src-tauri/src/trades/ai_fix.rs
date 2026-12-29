@@ -148,7 +148,7 @@ const SCHEMA: &str = r#"{
   "broker": "Zerodha Broking Limited",
   "contractNotes": [
     {
-      "contractNo": "CNT-24/25-166320619",
+      "contractNo": "CNT-24/25-000000003",
       "tradeDate": "2024-10-16",
       "investor": "NAME OF THE CLIENT",
       "demat": "UCC / client code / demat BO id, or null",
@@ -555,10 +555,10 @@ mod tests {
       "isContractNote": true,
       "broker": "Zerodha Broking Limited",
       "contractNotes": [{
-        "contractNo": "CNT-24/25-166320619",
+        "contractNo": "CNT-24/25-000000003",
         "tradeDate": "2024-10-16",
         "investor": "TEST CLIENT",
-        "demat": "GX6889",
+        "demat": "ZZ0001",
         "payInPayOutObligation": -803.00,
         "netAmount": "-838.32",
         "trades": [
