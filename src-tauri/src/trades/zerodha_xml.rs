@@ -68,7 +68,12 @@ pub fn parse(text: &str) -> Result<ParsedTradeFile> {
                 }
                 if let Some(c) = cur.as_mut() {
                     if let Some(tr) = cur_trade.as_mut() {
-                        tr.field(path.last().map(String::as_str).unwrap_or(""), &text);
+                        // Only the trade's own fields: a trade can carry its
+                        // own <charges><charge><id/type/value> children, which
+                        // must not overwrite the trade's id, type or value.
+                        if path.len() >= 2 && path[path.len() - 2] == "trade" {
+                            tr.field(path.last().map(String::as_str).unwrap_or(""), &text);
+                        }
                     } else if at(&path, &["contract", "id"]) {
                         c.id = text;
                     } else if at(&path, &["contract", "timestamp"]) {
@@ -244,12 +249,17 @@ fn finish_contract(c: Contract, out: &mut ParsedTradeFile) {
     let mut obligation = None;
     for (name, val) in &c.totals {
         let Some(paise) = value::parse_paise(val) else { continue };
+        // Zerodha's XML prints the obligation and the net from the client's
+        // side as "payable" (a buy note: both positive; a sell note: both
+        // negative). Internally positive = receivable by the client, so both
+        // are negated. Charges are printed as a positive cost and keep their
+        // sign.
         if charges::is_net_label(name) {
-            net_obligation = Some(paise);
+            net_obligation = Some(-paise);
             continue;
         }
         if charges::is_obligation_label(name) {
-            obligation = Some(paise);
+            obligation = Some(-paise);
             continue;
         }
         if charges::is_total_label(name) || paise == 0 {
@@ -368,8 +378,84 @@ mod tests {
         let kinds: Vec<&str> = g.charges.iter().map(|c| c.kind.as_str()).collect();
         assert_eq!(kinds, vec!["brokerage", "exchangeTxn", "gstIgst", "stt"]);
         assert_eq!(g.charges[3].amount, 3_400);
-        assert_eq!(g.net_obligation, Some(-3_402_886));
-        assert_eq!(g.obligation, Some(-3_406_425));
+        // Printed as payable (negative here: money comes to the client);
+        // stored as receivable-positive.
+        assert_eq!(g.net_obligation, Some(3_402_886));
+        assert_eq!(g.obligation, Some(3_406_425));
+    }
+
+    /// A buy-only note in the newer export: each trade carries its own
+    /// `<charges>` block (with `<id>`, `<type>`, `<value>` children that must
+    /// not overwrite the trade's), trade values are positive, and the
+    /// obligation and net are printed positive (payable by the client).
+    const BUY_NOTE: &str = r#"<contract_note version="0.1">
+  <contracts>
+    <contract>
+      <id>CNT-26/27-000000001</id>
+      <timestamp>2026-10-08</timestamp>
+      <issuer><name>Zerodha Broking Limited</name></issuer>
+      <client>
+        <name>KISHAN DESAI</name>
+        <identities><identity segment_id="Equity / Derivatives"><name>UCC</name><value>AB1234</value></identity></identities>
+      </client>
+      <trades>
+        <trade segment_id="NSE-EQ" instrument_id="NSE:DUMMY - EQ / INE000A01019">
+          <id>1001</id>
+          <order_id>2001</order_id>
+          <description>DUMMY</description>
+          <exchange>NSE</exchange>
+          <type>buy</type>
+          <quantity>10</quantity>
+          <average_price>1250.00</average_price>
+          <value>12500.00</value>
+          <charges><charge><id>brokerage</id><name>Brokerage</name><description>None</description><type>Charge</type><value>0.0000</value></charge></charges>
+        </trade>
+        <trade segment_id="NSE-EQ" instrument_id="NSE:DUMMY - EQ / INE000A01019">
+          <id>1002</id>
+          <order_id>2002</order_id>
+          <exchange>NSE</exchange>
+          <type>buy</type>
+          <quantity>8</quantity>
+          <average_price>1245.00</average_price>
+          <value>9960.00</value>
+          <charges><charge><id>brokerage</id><name>Brokerage</name><type>Charge</type><value>0.0000</value></charge></charges>
+        </trade>
+      </trades>
+      <grandtotals>
+        <grandtotal><name>PAY IN / PAY OUT OBLIGATION</name><type>Tax</type><value>22460.00</value></grandtotal>
+        <grandtotal><name>Brokerage</name><type>Charge</type><value>0.01</value></grandtotal>
+        <grandtotal><name>Exchange Transaction Charges</name><type>Tax</type><value>0.69</value></grandtotal>
+        <grandtotal><name>Integrated GST</name><type>Tax</type><value>0.13</value></grandtotal>
+        <grandtotal><name>Securities Transaction Tax</name><type>Tax</type><value>22.00</value></grandtotal>
+        <grandtotal><name>SEBI Turnover Fees</name><type>Tax</type><value>0.02</value></grandtotal>
+        <grandtotal><name>Stamp Duty</name><type>Tax</type><value>3.37</value></grandtotal>
+        <grandtotal><name>Net amount receivable/(payable by client)</name><type>Net</type><value>22486.23</value></grandtotal>
+      </grandtotals>
+    </contract>
+  </contracts>
+</contract_note>"#;
+
+    #[test]
+    fn buy_note_with_per_trade_charges_reconciles() {
+        let f = parse(BUY_NOTE).unwrap();
+        let g = &f.groups[0];
+        assert_eq!(g.trades.len(), 2);
+        let t = &g.trades[0];
+        assert_eq!(t.action, "buy");
+        assert_eq!(t.quantity, 10);
+        assert_eq!(t.amount, 1_250_000);
+        assert_eq!(t.trade_ref.as_deref(), Some("1001"));
+        assert_eq!(g.trades[1].amount, 996_000);
+        // Payable: negative internally; charges (26.22) on top of the
+        // purchase, the net one paisa off from rounding.
+        assert_eq!(g.obligation, Some(-2_246_000));
+        assert_eq!(g.net_obligation, Some(-2_248_623));
+        let issues = crate::trades::reconcile::check(&f);
+        assert!(issues.is_empty(), "{issues:?}");
+
+        // A wrong net is still caught.
+        let f = parse(&BUY_NOTE.replace("22486.23", "22436.23")).unwrap();
+        assert!(!crate::trades::reconcile::check(&f).is_empty());
     }
 
     #[test]
