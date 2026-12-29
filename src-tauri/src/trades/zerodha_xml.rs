@@ -68,7 +68,12 @@ pub fn parse(text: &str) -> Result<ParsedTradeFile> {
                 }
                 if let Some(c) = cur.as_mut() {
                     if let Some(tr) = cur_trade.as_mut() {
-                        tr.field(path.last().map(String::as_str).unwrap_or(""), &text);
+                        // Only the trade's own fields: a trade can carry its
+                        // own <charges><charge><id/type/value> children, which
+                        // must not overwrite the trade's id, type or value.
+                        if path.len() >= 2 && path[path.len() - 2] == "trade" {
+                            tr.field(path.last().map(String::as_str).unwrap_or(""), &text);
+                        }
                     } else if at(&path, &["contract", "id"]) {
                         c.id = text;
                     } else if at(&path, &["contract", "timestamp"]) {
@@ -206,9 +211,11 @@ fn finish_contract(c: Contract, out: &mut ParsedTradeFile) {
         let (Some(qty), Some(rate)) = (qty, value::parse_rate(&t.average_price)) else {
             continue; // placeholder rows (the export pads with empties)
         };
-        let action = match t.typ.trim() {
-            "S" | "s" => "sell",
-            "B" | "b" => "buy",
+        // The older export prints S / B with signed quantities; the newer one
+        // prints "sell" / "buy" with positive quantities.
+        let action = match t.typ.trim().to_ascii_lowercase().as_str() {
+            "s" | "sell" => "sell",
+            "b" | "buy" => "buy",
             _ if qty < 0 => "sell",
             _ => "buy",
         };
@@ -244,12 +251,17 @@ fn finish_contract(c: Contract, out: &mut ParsedTradeFile) {
     let mut obligation = None;
     for (name, val) in &c.totals {
         let Some(paise) = value::parse_paise(val) else { continue };
+        // Zerodha's XML prints the obligation and the net from the client's
+        // side as "payable" (a buy note: both positive; a sell note: both
+        // negative). Internally positive = receivable by the client, so both
+        // are negated. Charges are printed as a positive cost and keep their
+        // sign.
         if charges::is_net_label(name) {
-            net_obligation = Some(paise);
+            net_obligation = Some(-paise);
             continue;
         }
         if charges::is_obligation_label(name) {
-            obligation = Some(paise);
+            obligation = Some(-paise);
             continue;
         }
         if charges::is_total_label(name) || paise == 0 {
@@ -368,8 +380,124 @@ mod tests {
         let kinds: Vec<&str> = g.charges.iter().map(|c| c.kind.as_str()).collect();
         assert_eq!(kinds, vec!["brokerage", "exchangeTxn", "gstIgst", "stt"]);
         assert_eq!(g.charges[3].amount, 3_400);
-        assert_eq!(g.net_obligation, Some(-3_402_886));
-        assert_eq!(g.obligation, Some(-3_406_425));
+        // Printed as payable (negative here: money comes to the client);
+        // stored as receivable-positive.
+        assert_eq!(g.net_obligation, Some(3_402_886));
+        assert_eq!(g.obligation, Some(3_406_425));
+    }
+
+    /// A note in the newer export (made-up figures): each trade carries its
+    /// own `<charges>` block (with `<id>`, `<type>`, `<value>` children that
+    /// must not overwrite the trade's), `<type>` is spelled `buy` / `sell`,
+    /// quantities and values are positive, and the obligation and net are
+    /// printed payable-positive.
+    fn new_layout(trades: &[(&str, u32, &str, &str)], totals: &[(&str, &str)]) -> String {
+        let mut x = String::from(
+            r#"<contract_note version="0.1"><contracts><contract>
+      <id>CNT-26/27-000000001</id>
+      <timestamp>2026-10-08</timestamp>
+      <issuer><name>Zerodha Broking Limited</name></issuer>
+      <client>
+        <name>KISHAN DESAI</name>
+        <identities><identity segment_id="Equity / Derivatives"><name>UCC</name><value>AB1234</value></identity></identities>
+      </client>
+      <trades>"#,
+        );
+        for (n, (typ, qty, rate, value)) in trades.iter().enumerate() {
+            x.push_str(&format!(
+                r#"<trade segment_id="NSE-EQ" instrument_id="NSE:DUMMY - EQ / INE000A01019">
+          <id>{}</id><order_id>{}</order_id><description>DUMMY</description>
+          <exchange>NSE</exchange><type>{typ}</type><quantity>{qty}</quantity>
+          <average_price>{rate}</average_price><value>{value}</value>
+          <charges><charge><id>brokerage</id><name>Brokerage</name><description>None</description><type>Charge</type><value>0.0000</value></charge></charges>
+        </trade>"#,
+                1001 + n,
+                2001 + n
+            ));
+        }
+        x.push_str("</trades><grandtotals>");
+        for (name, value) in totals {
+            x.push_str(&format!("<grandtotal><name>{name}</name><type>Tax</type><value>{value}</value></grandtotal>"));
+        }
+        x.push_str("</grandtotals></contract></contracts></contract_note>");
+        x
+    }
+
+    const OBLIGATION: &str = "PAY IN / PAY OUT OBLIGATION";
+    const NET: &str = "Net amount receivable/(payable by client)";
+
+    #[test]
+    fn new_layout_buy_note_adds_charges_to_the_purchase() {
+        let xml = new_layout(
+            &[("buy", 5, "820.00", "4100.00"), ("buy", 3, "815.50", "2446.50")],
+            &[
+                (OBLIGATION, "6546.50"),
+                ("Brokerage", "0.01"),
+                ("Exchange Transaction Charges", "0.20"),
+                ("Integrated GST", "0.04"),
+                ("Securities Transaction Tax", "7.00"),
+                ("SEBI Turnover Fees", "0.01"),
+                ("Stamp Duty", "0.98"),
+                // 6546.50 + 8.24, one paisa off from rounding.
+                (NET, "6554.75"),
+            ],
+        );
+        let f = parse(&xml).unwrap();
+        let g = &f.groups[0];
+        assert_eq!(g.trades.len(), 2);
+        let t = &g.trades[0];
+        assert_eq!(t.action, "buy");
+        assert_eq!(t.quantity, 5);
+        assert_eq!(t.amount, 410_000);
+        assert_eq!(t.trade_ref.as_deref(), Some("1001"));
+        assert_eq!(g.trades[1].amount, 244_650);
+        assert_eq!(g.obligation, Some(-654_650));
+        assert_eq!(g.net_obligation, Some(-655_475));
+        let issues = crate::trades::reconcile::check(&f);
+        assert!(issues.is_empty(), "{issues:?}");
+
+        // A wrong net is still caught.
+        let f = parse(&xml.replace("6554.75", "6504.75")).unwrap();
+        assert!(!crate::trades::reconcile::check(&f).is_empty());
+    }
+
+    #[test]
+    fn new_layout_sell_note_reconciles() {
+        let xml = new_layout(
+            &[("sell", 4, "1000.00", "4000.00")],
+            &[
+                (OBLIGATION, "-4000.00"),
+                ("Securities Transaction Tax", "4.00"),
+                ("Exchange Transaction Charges", "0.12"),
+                (NET, "-3995.88"),
+            ],
+        );
+        let f = parse(&xml).unwrap();
+        let g = &f.groups[0];
+        assert_eq!(g.trades[0].action, "sell");
+        assert_eq!(g.trades[0].quantity, 4);
+        assert_eq!(g.obligation, Some(400_000));
+        assert_eq!(g.net_obligation, Some(399_588));
+        let issues = crate::trades::reconcile::check(&f);
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    #[test]
+    fn new_layout_mixed_note_reconciles() {
+        let xml = new_layout(
+            &[("buy", 5, "820.00", "4100.00"), ("Sell", 4, "1000.00", "4000.00")],
+            &[
+                (OBLIGATION, "100.00"),
+                ("Securities Transaction Tax", "8.10"),
+                ("Stamp Duty", "0.62"),
+                (NET, "108.72"),
+            ],
+        );
+        let f = parse(&xml).unwrap();
+        let actions: Vec<&str> = f.groups[0].trades.iter().map(|t| t.action.as_str()).collect();
+        assert_eq!(actions, vec!["buy", "sell"]);
+        let issues = crate::trades::reconcile::check(&f);
+        assert!(issues.is_empty(), "{issues:?}");
     }
 
     #[test]
