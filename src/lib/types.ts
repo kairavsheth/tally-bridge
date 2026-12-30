@@ -2290,3 +2290,31 @@ export interface TelemetryStatus {
   /** real | test */
   build: string;
 }
+
+/** Settings › Mailed statements (`commands::sources`). */
+export interface SourcesDocCounts {
+  /** Statements collected and not yet imported or dismissed (locked ones excluded). */
+  statementsNew: number;
+  contractNotesNew: number;
+  /** Files still locked at Sources: they come again once a password opens them. */
+  locked: number;
+  /** Files Sources didn't serve yet (tried again on later rounds). */
+  unfetched: number;
+  total: number;
+}
+
+export interface SourcesStatus {
+  paired: boolean;
+  url: string | null;
+  label: string | null;
+  /** Unix seconds. */
+  pairedAt: number | null;
+  lastSyncAt: number | null;
+  lastError: string | null;
+  counts: SourcesDocCounts;
+}
+
+export interface SourcesSync {
+  received: number;
+  status: SourcesStatus;
+}

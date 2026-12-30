@@ -9,6 +9,7 @@ import {
   startIntercompanyMonitor,
   useIntercompanyMonitor,
 } from "./lib/intercompanyMonitor";
+import { startSourcesMonitor } from "./lib/sourcesMonitor";
 import {
   dismissLaunchedNotice,
   dismissMissingAlert,
@@ -294,6 +295,11 @@ export function App() {
   useEffect(() => {
     if (auth?.unlocked && companiesReady) return startIntercompanyMonitor();
   }, [auth?.unlocked, companiesReady]);
+
+  // Mailed statements and contract notes from Sources (when paired).
+  useEffect(() => {
+    if (auth?.unlocked) return startSourcesMonitor();
+  }, [auth?.unlocked]);
 
   // "What needs attention" counts (Home + section badges): re-read on every
   // screen switch and every 2 minutes.

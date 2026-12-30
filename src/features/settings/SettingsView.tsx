@@ -9,6 +9,7 @@ import { GroupRolesSection } from "./GroupRolesSection";
 import { TallyConnectionSection } from "./TallyConnectionSection";
 import { UpdatesSection } from "./UpdatesSection";
 import { UsageStatsSection } from "./UsageStatsSection";
+import { SourcesSection } from "./SourcesSection";
 import { BackupRecoverSection, DeleteAllDataSection } from "./DataSection";
 import { TradeDefaultsSection } from "../trades/TradeDefaultsSection";
 import { Combobox, type ComboOption } from "../../components/Combobox";
@@ -1140,6 +1141,7 @@ export type SettingsSectionId =
   | "intercompany"
   | "devices"
   | "bankSeed"
+  | "sources"
   | "tradeDefaults"
   | "tradeImport"
   | "caApi"
@@ -1173,6 +1175,7 @@ export const SETTINGS_SECTIONS: {
     group: "Bank",
     items: [
       { id: "devices", title: "Mobile devices", desc: "Phones paired to sync with this computer." },
+      { id: "sources", title: "Mailed statements", desc: "Collect the statements and contract notes Sources finds in the family's mail." },
       { id: "bankSeed", title: "Classifier starting knowledge", desc: "Seed the bank classifier with historical decisions from Tally." },
     ],
   },
@@ -1219,6 +1222,7 @@ function renderSection(
     case "intercompany": return <IntercompanyLinksSection />;
     case "devices": return <DevicesView embedded onOpenPhoneTxns={onOpenPhoneTxns} />;
     case "bankSeed": return <BankSeedSection />;
+    case "sources": return <SourcesSection />;
     case "tradeDefaults": return <TradeDefaultsSection />;
     case "tradeImport":
       return (
