@@ -281,7 +281,9 @@ changes an existing binding.
 Without a proposal the desktop **auto-binds** an account when exactly one bank /
 bank-OD / add-on-card ledger fits its tail (account number on 4+ trailing digits,
 or the tail in the ledger's name): in the device's own company, else, when no
-ledger of that company fits at all, in exactly one other company. A joint
+ledger of that company fits at all, in exactly one other company, and there
+only on the account number with the bank's name in the ledger's name (a
+name-only fit could be a relative's card with the same last four). A joint
 account is a ledger only in its primary holder's company, so another holder's
 phone binds there (since 2026-12-30; the binding stays keyed by the device's
 company). The desktop's work list offers every company's ledgers too.
@@ -471,7 +473,8 @@ deleted) comes before every unconfirmed one: a confirmed row that arrives later
 becomes the original, and the earlier unconfirmed copy (and every copy that
 pointed at it) turns `duplicate` of it, letting go of its entry. So a joint
 account's quiet backup from a non-manager phone folds into the manager's
-answered copy whichever arrives first. Since 2026-12-30; two confirmed copies
+answered copy whichever arrives first, unless the backup's entry was already
+pushed to Tally (then the backup stays the original). Since 2026-12-30; two confirmed copies
 still keep the earlier, so confirm details on one row); `ignored` not for matching (`notExpense`, deleted, or cash/manual with
 no bank side).
 
