@@ -10,6 +10,7 @@
 //! the HTTP calls are in `client`, the commands in `commands::sources`.
 
 pub mod client;
+pub mod reading;
 
 use base64::Engine;
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -260,6 +261,175 @@ pub fn counts(conn: &Connection) -> Result<DocCounts> {
         .unwrap_or_default())
 }
 
+/// One account of a queued statement.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuePart {
+    pub part: usize,
+    /// The account / card number as printed (may be masked).
+    pub entity: Option<String>,
+    pub rows: usize,
+    pub period_from: Option<String>,
+    pub period_to: Option<String>,
+    /// Already saved (from this queue or a file picked by hand).
+    pub imported: bool,
+}
+
+/// A mailed statement waiting on Import statement.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueItem {
+    pub id: String,
+    /// `ready` · `locked` (no password opens it yet) · `unreadable`.
+    pub status: String,
+    pub file_name: String,
+    pub from: String,
+    pub subject: String,
+    pub mailed_at: String,
+    /// Whose mailbox it came to: a hint for the company.
+    pub member_name: Option<String>,
+    /// What doesn't add up, in Sources' words.
+    pub problems: Vec<String>,
+    /// Empty when Sources has no reading (locked, or unreadable without one).
+    pub parts: Vec<QueuePart>,
+    /// Why the reading can't be used here (it didn't parse).
+    pub reading_error: Option<String>,
+}
+
+/// A queued statement's stored reading and what's needed to save it.
+pub struct QueuedReading {
+    pub reading: reading::WireReading,
+    pub mailed_sha256: String,
+    pub file_name: String,
+    pub member_name: Option<String>,
+}
+
+/// The stored reading of a statement still in the queue.
+pub fn queued_reading(conn: &Connection, id: &str) -> Result<QueuedReading> {
+    type Row = (String, Option<String>, String, String, Option<String>, String);
+    let row: Option<Row> = conn
+        .query_row(
+            "SELECT kind, reading, mailed_sha256, file_name, member_name, queue_state FROM sources_docs WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .optional()?;
+    let (kind, json, mailed_sha256, file_name, member_name, state) =
+        row.ok_or_else(|| Error::InvalidInput(format!("mailed statement {id} is no longer here")))?;
+    if kind != "statement" {
+        return Err(Error::InvalidInput("this mailed file is not a statement".into()));
+    }
+    if state == "dismissed" {
+        return Err(Error::InvalidInput("this mailed statement was dismissed".into()));
+    }
+    let json = json.ok_or_else(|| Error::InvalidInput("Sources has no reading of this statement (yet)".into()))?;
+    Ok(QueuedReading { reading: reading::parse(&json)?, mailed_sha256, file_name, member_name })
+}
+
+/// One account's statement, file hash and saved name.
+pub fn queued_part(q: &QueuedReading, id: &str, part: usize) -> Result<(crate::models::ParsedStatement, String, String)> {
+    let all = reading::accounts(&q.reading);
+    let r = all.get(part).ok_or_else(|| Error::InvalidInput(format!("this statement has no account {}", part + 1)))?;
+    Ok((reading::to_statement(r)?, reading::file_hash(&q.mailed_sha256, id, part), reading::file_name(&q.file_name, r, all.len())))
+}
+
+fn hash_saved(conn: &Connection, hash: &str) -> Result<bool> {
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM statements WHERE file_hash = ?1)", [hash], |r| r.get(0))?)
+}
+
+/// The statements still to import (newest mail first). A statement whose every
+/// account is saved — here or as a file picked by hand — is marked imported
+/// and leaves the queue; one whose saved statement was voided since (its hash
+/// renamed) comes back.
+pub fn statement_queue(conn: &Connection) -> Result<Vec<QueueItem>> {
+    type Row = (String, String, String, String, String, String, String, Option<String>, String, Option<String>, String);
+    let rows: Vec<Row> = {
+        let mut st = conn.prepare(
+            "SELECT id, status, file_name, mailed_sha256, mail_from, subject, mailed_at, member_name, problems, reading, queue_state
+             FROM sources_docs WHERE kind = 'statement' AND queue_state IN ('new', 'imported')
+             ORDER BY mailed_at DESC, received_at DESC",
+        )?;
+        let it = st.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?))
+        })?;
+        it.collect::<rusqlite::Result<_>>()?
+    };
+    let mut out = Vec::new();
+    for (id, status, file_name, sha, from, subject, mailed_at, member_name, problems, json, state) in rows {
+        let (mut parts, mut reading_error) = (Vec::new(), None);
+        if let Some(json) = json.filter(|_| status != "locked") {
+            match reading::parse(&json) {
+                Ok(r) => {
+                    for (i, a) in reading::accounts(&r).into_iter().enumerate() {
+                        parts.push(QueuePart {
+                            part: i,
+                            entity: a.entity.clone().filter(|e| !e.is_empty()),
+                            rows: a.rows.len(),
+                            period_from: a.period_from.clone(),
+                            period_to: a.period_to.clone(),
+                            imported: hash_saved(conn, &reading::file_hash(&sha, &id, i))?,
+                        });
+                    }
+                }
+                Err(e) => reading_error = Some(e.to_string()),
+            }
+        }
+        let done = !parts.is_empty() && parts.iter().all(|p| p.imported);
+        if done != (state == "imported") {
+            let to = if done { "imported" } else { "new" };
+            conn.execute("UPDATE sources_docs SET queue_state = ?2 WHERE id = ?1", params![&id, to])?;
+        }
+        if done {
+            continue;
+        }
+        out.push(QueueItem {
+            id,
+            status,
+            file_name,
+            from,
+            subject,
+            mailed_at,
+            member_name,
+            problems: serde_json::from_str(&problems).unwrap_or_default(),
+            parts,
+            reading_error,
+        });
+    }
+    Ok(out)
+}
+
+/// After a save from the queue: the statement leaves it once every account is in.
+pub fn mark_imported_if_done(conn: &Connection, id: &str) -> Result<()> {
+    let q = match queued_reading(conn, id) {
+        Ok(q) => q,
+        Err(_) => return Ok(()),
+    };
+    let n = reading::accounts(&q.reading).len();
+    for i in 0..n {
+        if !hash_saved(conn, &reading::file_hash(&q.mailed_sha256, id, i))? {
+            return Ok(());
+        }
+    }
+    conn.execute("UPDATE sources_docs SET queue_state = 'imported' WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// Takes a mailed file off its queue for good (a reason is required).
+pub fn dismiss(conn: &Connection, id: &str, comment: &str) -> Result<()> {
+    let comment = comment.trim();
+    if comment.is_empty() {
+        return Err(Error::InvalidInput("say why this mailed file is dismissed".into()));
+    }
+    let n = conn.execute(
+        "UPDATE sources_docs SET queue_state = 'dismissed', queue_comment = ?2 WHERE id = ?1 AND queue_state = 'new'",
+        params![id, comment],
+    )?;
+    if n == 0 {
+        return Err(Error::InvalidInput(format!("mailed file {id} is no longer in the queue")));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,5 +546,55 @@ mod tests {
         assert_eq!(counts(&c).unwrap().unfetched, 0);
         let has: bool = c.query_row("SELECT file IS NOT NULL FROM sources_docs", [], |r| r.get(0)).unwrap();
         assert!(has);
+    }
+
+    // A combined statement lists each account; one saved (here or by hand) is marked,
+    // all saved takes it off the queue. Locked statements wait, a dismissal needs a reason.
+    #[test]
+    fn the_statement_queue() {
+        let c = conn();
+        let mut d = page().items.remove(0);
+        upsert_doc(&c, &d, FileState::None, 10).unwrap();
+        let q = statement_queue(&c).unwrap();
+        assert_eq!((q.len(), q[0].status.as_str(), q[0].parts.len()), (1, "locked", 0));
+        d.status = "ready".into();
+        d.reading = Some(serde_json::json!({"entity": "XX1111", "rows": [{"date": "2026-11-02", "particulars": "A", "paise": 100}],
+            "parts": [{"entity": "XX2222", "rows": [{"date": "2026-11-04", "particulars": "B", "paise": -200}]}]}));
+        upsert_doc(&c, &d, FileState::Bytes(b"%PDF"), 20).unwrap();
+        let q = statement_queue(&c).unwrap();
+        assert_eq!(q[0].parts.iter().map(|p| (p.entity.clone().unwrap(), p.imported)).collect::<Vec<_>>(),
+            vec![("XX1111".to_string(), false), ("XX2222".to_string(), false)]);
+        let r = queued_reading(&c, "7").unwrap();
+        let (st, hash, name) = queued_part(&r, "7", 1).unwrap();
+        assert_eq!((st.transactions[0].amount, hash.as_str(), name.as_str()), (-200, "ab#part1", "stmt.pdf · ····2222"));
+        assert!(queued_part(&r, "7", 2).is_err());
+        let save = |hash: &str| {
+            c.execute("INSERT INTO statements (file_name, file_hash, company, bank_ledger_guid) VALUES ('x', ?1, 'co', 'l')", [hash]).unwrap();
+        };
+        save("ab");
+        mark_imported_if_done(&c, "7").unwrap();
+        let q = statement_queue(&c).unwrap();
+        assert_eq!(q[0].parts.iter().map(|p| p.imported).collect::<Vec<_>>(), vec![true, false]);
+        save("ab#part1");
+        assert!(statement_queue(&c).unwrap().is_empty());
+        let state: String = c.query_row("SELECT queue_state FROM sources_docs", [], |r| r.get(0)).unwrap();
+        assert_eq!(state, "imported");
+        assert!(dismiss(&c, "7", "wrong").is_err(), "no longer in the queue");
+        // Voiding a saved account (its hash renamed) brings the statement back.
+        c.execute("UPDATE statements SET file_hash = file_hash || '~voided~1' WHERE file_hash = 'ab'", []).unwrap();
+        let q = statement_queue(&c).unwrap();
+        assert_eq!(q[0].parts.iter().map(|p| p.imported).collect::<Vec<_>>(), vec![false, true]);
+        let state: String = c.query_row("SELECT queue_state FROM sources_docs", [], |r| r.get(0)).unwrap();
+        assert_eq!(state, "new");
+        save("ab");
+        assert!(statement_queue(&c).unwrap().is_empty());
+
+        d.id = "8".into();
+        d.file_sha256 = "cd".into();
+        upsert_doc(&c, &d, FileState::None, 30).unwrap();
+        assert!(dismiss(&c, "8", "  ").is_err());
+        dismiss(&c, "8", "a sample mail").unwrap();
+        assert!(statement_queue(&c).unwrap().is_empty());
+        assert!(queued_reading(&c, "8").is_err());
     }
 }

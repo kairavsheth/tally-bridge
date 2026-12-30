@@ -2,6 +2,9 @@ import { useEffect, useState } from "preact/hooks";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { PageHeader } from "../../components/PageHeader";
 import { ImportView } from "./ImportView";
+import { MailedQueue } from "./MailedQueue";
+import { sourcesStatementQueue } from "../../lib/ipc";
+import type { SourcesQueueItem } from "../../lib/types";
 
 /**
  * Bank › Import statement. (The expense-report import was removed: expenses
@@ -36,12 +39,32 @@ export function BankImportPage({
   const [single, setSingle] = useState<string | null>(null);
   const [over, setOver] = useState(false);
   const [note, setNote] = useState<string | null>(null);
+  // Mailed statements (Sources): the queue, the account under review, and
+  // what was saved from it this visit (opened in the Daybook together).
+  const [mailedItems, setMailedItems] = useState<SourcesQueueItem[]>([]);
+  const [mailed, setMailed] = useState<{ id: string; part: number; label: string } | null>(null);
+  const [mailedSaved, setMailedSaved] = useState<string[]>([]);
+  const loadMailed = () =>
+    sourcesStatementQueue()
+      .then(setMailedItems)
+      .catch(() => setMailedItems([]));
+  useEffect(() => {
+    void loadMailed();
+  }, []);
+  const reviewMailed = (it: SourcesQueueItem, part: number) => {
+    setQueue([]);
+    setSingle(null);
+    const p = it.parts.find((x) => x.part === part);
+    const tail = (p?.entity ?? "").replace(/\D/g, "").slice(-4);
+    setMailed({ id: it.id, part, label: it.parts.length > 1 && tail ? `${it.fileName} · ····${tail}` : it.fileName });
+  };
 
   const enqueue = (paths: string[]) => {
     const ok = paths.filter((p) => EXTENSIONS.includes(p.split(".").pop()?.toLowerCase() ?? ""));
     const dropped = paths.length - ok.length;
     setNote(dropped ? `${dropped} file${dropped === 1 ? "" : "s"} skipped — not a statement export (${EXTENSIONS.join(" / ")}).` : null);
     if (!ok.length) return;
+    setMailed(null);
     if (ok.length === 1 && !queue.some((q) => q.state === "waiting" || q.state === "current")) {
       setQueue([]);
       setSingle(ok[0]);
@@ -116,6 +139,20 @@ export function BankImportPage({
           </button>
         )}
       </PageHeader>
+      <MailedQueue
+        items={mailedItems}
+        current={mailed ? `${mailed.id}#${mailed.part}` : null}
+        onReview={reviewMailed}
+        onChanged={() => void loadMailed()}
+      />
+      {mailedSaved.length > 0 && (
+        <p class="hints">
+          {mailedSaved.length} mailed statement{mailedSaved.length === 1 ? "" : "s"} saved.{" "}
+          <button class="link-btn" onClick={() => onDone(mailedSaved)}>
+            Review {mailedSaved.length === 1 ? "it" : "them"} in the Daybook →
+          </button>
+        </p>
+      )}
       {over && <div class="drop-hint">Drop the statement files to import them</div>}
       {note && <p class="hints">{note}</p>}
       {queue.length > 0 && (
@@ -148,7 +185,23 @@ export function BankImportPage({
           )}
         </div>
       )}
-      {current ? (
+      {mailed && (
+        <button class="link-btn" onClick={() => setMailed(null)} title="Leave this mailed statement in the queue">
+          ← Leave it in the queue and pick a file instead
+        </button>
+      )}
+      {mailed ? (
+        <ImportView
+          key={`mailed:${mailed.id}#${mailed.part}`}
+          embedded
+          mailed={mailed}
+          onSaved={(h) => {
+            setMailedSaved((s) => [...s, h]);
+            setMailed(null);
+            void loadMailed();
+          }}
+        />
+      ) : current ? (
         <ImportView key={current.path} embedded path={current.path} onPickMany={enqueue} onSaved={(h) => advance("saved", h)} />
       ) : (
         <ImportView

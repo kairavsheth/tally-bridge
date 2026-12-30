@@ -32,7 +32,11 @@ fn refused(status: reqwest::StatusCode, body: &str) -> Error {
 }
 
 fn unreachable(e: reqwest::Error) -> Error {
-    Error::Sources(format!("couldn't reach Sources: {e}"))
+    if e.is_timeout() || e.is_body() || e.is_decode() {
+        Error::Sources(format!("Sources didn't answer in time: {e}"))
+    } else {
+        Error::Sources(format!("couldn't reach Sources: {e}"))
+    }
 }
 
 /// Pairs this PC: returns the link to store.
@@ -106,10 +110,24 @@ pub enum Fetched {
 }
 
 /// A file's bytes. `Err` only when the whole round should stop: Sources can't be
-/// reached, or it no longer accepts this PC (401).
+/// reached at all, or it no longer accepts this PC (401). A download that
+/// times out or breaks off partway is this file's problem (a large file on a
+/// slow line), so it is `Refused` and the feed moves on.
 pub async fn file(link: &Link, id: &str, file_name: &str) -> Result<Fetched> {
     let path = format!("/bridge/v1/docs/{}/file", urlencode(id));
-    let resp = send_signed(link, reqwest::Method::GET, &path).await?;
+    let headers = sign(link, "GET", &path, now(), b"")?;
+    let mut req = http().get(format!("{}{path}", link.url));
+    for (k, v) in headers {
+        req = req.header(k, v);
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        // Sent but no answer in time: this file's problem, not the round's.
+        Err(e) if e.is_timeout() || e.is_body() || e.is_decode() => {
+            return Ok(Fetched::Refused(format!("the download of {file_name} took too long: {e}")))
+        }
+        Err(e) => return Err(unreachable(e)),
+    };
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
@@ -120,7 +138,10 @@ pub async fn file(link: &Link, id: &str, file_name: &str) -> Result<Fetched> {
     if resp.content_length().is_some_and(|n| n as usize > MAX_FILE) {
         return too_large();
     }
-    let bytes = resp.bytes().await.map_err(unreachable)?;
+    let bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => return Ok(Fetched::Refused(format!("the download of {file_name} broke off: {e}"))),
+    };
     if bytes.len() > MAX_FILE {
         return too_large();
     }

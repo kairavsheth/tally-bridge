@@ -3674,6 +3674,7 @@ pub(crate) mod tests {
             period_from: None,
             period_to: None,
             suggested_ledger_guid: None,
+            sources_doc_id: None,
             rows,
         }
     }
