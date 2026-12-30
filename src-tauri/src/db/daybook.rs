@@ -236,12 +236,12 @@ fn mobile_inputs(
     let Some(uuid) = get("uuid") else {
         return Ok((get("givenName"), get("onBehalfOf"), None));
     };
-    type Row = (Option<String>, String, Option<String>, i64, String);
+    type Row = (Option<String>, String, Option<String>, i64, String, String);
     let row: Option<Row> = conn
         .query_row(
-            "SELECT counterparty, merchant_key, ref_type, txn_at, input FROM mobile_txns WHERE uuid = ?1",
+            "SELECT counterparty, merchant_key, ref_type, txn_at, input, company FROM mobile_txns WHERE uuid = ?1",
             [&uuid],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()?;
     let mut m = MobileContext {
@@ -265,7 +265,8 @@ fn mobile_inputs(
         m.place = Some(place.id);
         m.place_no_splits = place.no_splits;
     }
-    if let Some((cp, mk, ref_type, txn_at, input)) = row {
+    if let Some((cp, mk, ref_type, txn_at, input, payer)) = row {
+        m.payer = Some(payer);
         m.counterparty = m.counterparty.or(cp);
         m.merchant_key = Some(mk);
         m.ref_type = ref_type;

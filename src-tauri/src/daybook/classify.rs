@@ -595,6 +595,11 @@ pub struct MobileContext {
     pub place: Option<String>,
     /// That place's "no splits here" switch.
     pub place_no_splits: bool,
+    /// The company of the phone that sent it (`mobile_txns.company`): who
+    /// paid, by Kharcha's pairing (a person's phone is their company). On an
+    /// add-on card it is the add-on holder, while the line is booked on the
+    /// primary card in the primary holder's company.
+    pub payer: Option<String>,
 }
 
 fn non_blank(v: &Option<String>) -> Option<&str> {
@@ -672,6 +677,18 @@ impl Context {
             .filter(|c| !c.is_empty() && *c != self.company)
     }
 
+    /// The paying phone's company, when it is *another* company than the
+    /// entry's own: an add-on holder's spend on the primary card, or a backup
+    /// copy from another holder's phone. A learner input only (history must
+    /// show where such spends go); it never raises a proposal by itself.
+    pub fn paid_by_other(&self) -> Option<&str> {
+        self.mobile
+            .as_ref()
+            .and_then(|m| m.payer.as_deref())
+            .map(str::trim)
+            .filter(|c| !c.is_empty() && !self.company.is_empty() && *c != self.company)
+    }
+
     /// The phone explicitly said the spend was for the entry's **own**
     /// company (Kharcha leaves the field blank unless the user picks one, so
     /// this is a deliberate statement: "not a cross-posting").
@@ -745,6 +762,14 @@ pub fn query(field: &str, ctx: &Context, under: &Under) -> Query {
         "transferPair" | "crossPostPair" => 0.5,
         _ => 0.0,
     };
+    // Who paid, when it is another company's phone (an add-on holder's spend
+    // on the primary card): what history did with that payer's spends.
+    let w_payer = match field {
+        "type" => 0.5,
+        "crossPostCompany" => 0.8,
+        "transferPair" | "crossPostPair" => 0.5,
+        _ => 0.0,
+    };
     // The phone's other inputs, per field: (merchant key, SMS counterparty,
     // user kind, receipt type / settlement reason, time of day).
     let (w_mk, w_smscp, w_kind, w_rt, w_when) = match field {
@@ -786,6 +811,9 @@ pub fn query(field: &str, ctx: &Context, under: &Under) -> Query {
         bag.exact("obo", c, w_obo);
     } else if ctx.on_behalf_of_self() {
         bag.cat("obo", "self", w_obo * 0.7);
+    }
+    if let Some(c) = ctx.paid_by_other() {
+        bag.exact("payer", c, w_payer);
     }
     if let Some(m) = &ctx.mobile {
         if let Some(k) = m.merchant_key() {
@@ -955,6 +983,9 @@ pub fn query(field: &str, ctx: &Context, under: &Under) -> Query {
 /// * Type: **on behalf of** decides cross-posting (1.2 — the user's explicit
 ///   statement); the phone's kind (ownTransfer / cashWithdrawal …) 0.8; the
 ///   merchant's habit 0.6.
+/// * The **paying phone's company**, when another company's (an add-on
+///   holder's spend on the primary card): type 1.0, cross-posted company 1.2,
+///   linked pair 0.8. Learned only: with no history it votes nothing.
 /// * Cross-posted company: **on behalf of** dominates (1.5); the card holder
 ///   (add-on spends) 0.6, tags / merchant / category weaker.
 /// * Linked pair: on behalf of (0.8) and the holder (0.5).
@@ -980,10 +1011,12 @@ pub fn facets(field: &str, ctx: &Context) -> Vec<Facet> {
         "type" => vec![
             Facet::new("on behalf of", obo, &["obo="], 1.2),
             Facet::new("phone kind", m.and_then(MobileContext::kind).unwrap_or(""), &["mkind="], 0.8),
+            Facet::new("paid from another company's phone", "", &["payer="], 1.0),
             Facet::new("merchant", merchant, &["mk="], 0.6).scoped(&dir),
         ],
         "crossPostCompany" => vec![
             Facet::new("on behalf of", "", &["obo="], 1.5),
+            Facet::new("paid from another company's phone", "", &["payer="], 1.2),
             Facet::new("card holder", holder, &["holder~"], 0.6),
             Facet::new("tags", "", &["tag~"], 0.5),
             Facet::new("merchant", merchant, &["mk="], 0.4),
@@ -991,6 +1024,7 @@ pub fn facets(field: &str, ctx: &Context) -> Vec<Facet> {
         ],
         "transferPair" | "crossPostPair" => vec![
             Facet::new("on behalf of", "", &["obo="], 0.8),
+            Facet::new("paid from another company's phone", "", &["payer="], 0.8),
             Facet::new("card holder", holder, &["holder~"], 0.5),
         ],
         "narration" => vec![
@@ -1287,6 +1321,26 @@ mod tests {
         }
         assert_eq!(weight_of(&query("counterLedger", &other, &u), "obo"), 0.0);
         assert_ne!(query("type", &other, &u).features, query("type", &plain, &u).features);
+    }
+
+    #[test]
+    fn the_paying_phones_company_is_a_feature_only_when_another() {
+        let plain = ctx("POS 4321XXXXXXXX1234 CAFE ONE", None);
+        let mut own = plain.clone();
+        own.mobile = Some(MobileContext { payer: Some("co-a".into()), ..Default::default() });
+        let mut other = plain.clone();
+        other.mobile = Some(MobileContext { payer: Some("co-b".into()), ..Default::default() });
+        assert_eq!((own.paid_by_other(), other.paid_by_other()), (None, Some("co-b")));
+        let u = Under::default();
+        for f in ["type", "crossPostCompany", "crossPostPair", "transferPair"] {
+            assert!(weight_of(&query(f, &other, &u), "payer=") > 0.0, "{f}");
+            assert_eq!(weight_of(&query(f, &own, &u), "payer="), 0.0, "{f}");
+            assert!(query(f, &other, &u).facets.iter().any(|x| x.keys.iter().any(|k| k == "payer=")), "{f}");
+        }
+        // Not a ledger or narration input.
+        for f in ["counterLedger", "crossPostHead", "narration"] {
+            assert_eq!(weight_of(&query(f, &other, &u), "payer="), 0.0, "{f}");
+        }
     }
 
     #[test]
