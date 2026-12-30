@@ -60,6 +60,8 @@ hmac = "0.12"
 hkdf = "0.12"
 chacha20poly1305 = "0.10"
 rand = "0.8"
+# Ed25519 for the Sources link (the PC signs every request; plan step 2).
+ring = "0.17"
 base64 = "0.22"
 ctap-hid-fido2 = "3.5.11"
 zeroize = "1.8"

@@ -14,6 +14,7 @@ pub mod ipo;
 pub mod offmarket;
 pub mod passbook;
 pub mod reports;
+pub mod sources;
 pub mod splitwise;
 pub mod mobile;
 pub mod stock_items;

@@ -26,6 +26,10 @@ pub enum Error {
     #[error("market data: {0}")]
     MarketData(String),
 
+    /// The Sources link (mailed statements and contract notes) failed or refused.
+    #[error("Sources: {0}")]
+    Sources(String),
+
     #[error("authentication error: {0}")]
     Auth(String),
 

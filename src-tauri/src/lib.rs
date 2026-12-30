@@ -34,6 +34,7 @@ mod intercompany;
 mod learn;
 mod models;
 mod reports;
+mod sources;
 mod mobile;
 mod state;
 mod sync;
@@ -78,6 +79,10 @@ pub fn run() {
             commands::auth::auth_status,
             commands::telemetry::telemetry_status,
             commands::telemetry::set_telemetry_enabled,
+            commands::sources::sources_status,
+            commands::sources::sources_pair,
+            commands::sources::sources_unpair,
+            commands::sources::sources_sync,
             commands::auth::list_fido_devices,
             commands::auth::setup_database,
             commands::auth::unlock_database,

@@ -6,6 +6,8 @@ import { rememberCompanies } from "./companies";
 import type {
   TestWriteCompanies,
   TelemetryStatus,
+  SourcesStatus,
+  SourcesSync,
   TradeTool,
   TradeToolCheck,
   StatementAccountGuess,
@@ -438,6 +440,25 @@ export function telemetryStatus(): Promise<TelemetryStatus> {
 
 export function setTelemetryEnabled(enabled: boolean): Promise<TelemetryStatus> {
   return invoke("set_telemetry_enabled", { enabled });
+}
+
+export function sourcesStatus(): Promise<SourcesStatus> {
+  return invoke("sources_status");
+}
+
+/** Pairs with the text `moneyctl pair-bridge` printed. */
+export function sourcesPair(text: string, label: string): Promise<SourcesStatus> {
+  return invoke("sources_pair", { text, label });
+}
+
+/** `forgetAnyway`: forget the link here even when Sources can't be reached. */
+export function sourcesUnpair(forgetAnyway: boolean): Promise<SourcesStatus> {
+  return invoke("sources_unpair", { forgetAnyway });
+}
+
+/** Collects the files new or changed since the last time. */
+export function sourcesSync(): Promise<SourcesSync> {
+  return invoke("sources_sync");
 }
 
 export function getSetting(key: string): Promise<string | null> {
