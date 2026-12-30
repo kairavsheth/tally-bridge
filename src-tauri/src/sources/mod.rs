@@ -146,22 +146,41 @@ pub fn wants_file(d: &WireDoc) -> bool {
     d.status != "locked"
 }
 
+/// What became of a feed item's bytes this round.
+pub enum FileState<'a> {
+    /// Not fetched: a locked file (it comes again once Sources opens it).
+    None,
+    Bytes(&'a [u8]),
+    /// The fetch failed; the item is stored without (new) bytes and tried again later.
+    Failed(&'a str),
+}
+
+/// How often one version's bytes are fetched again after a failure, one try a round.
+pub const MAX_FILE_TRIES: i64 = 5;
+
 /// Stores a feed item (with its bytes, when fetched). A file already imported or
 /// dismissed keeps that decision; its details are refreshed.
-pub fn upsert_doc(conn: &Connection, d: &WireDoc, file: Option<&[u8]>, now: i64) -> Result<()> {
+pub fn upsert_doc(conn: &Connection, d: &WireDoc, file: FileState, now: i64) -> Result<()> {
     if !matches!(d.kind.as_str(), "statement" | "contractNote") || !matches!(d.status.as_str(), "ready" | "locked" | "unreadable") {
         return Err(Error::InvalidInput(format!("Sources sent an unknown kind or status ({} / {})", d.kind, d.status)));
     }
-    let file_sha = file.map(|b| hex(&Sha256::digest(b)));
+    let (bytes, error) = match file {
+        FileState::None => (None, None),
+        FileState::Bytes(b) => (Some(b), None),
+        FileState::Failed(e) => (None, Some(e)),
+    };
+    let file_sha = bytes.map(|b| hex(&Sha256::digest(b)));
+    let tries = i64::from(error.is_some());
     conn.execute(
         "INSERT INTO sources_docs (id, kind, status, file_name, mailed_sha256, mail_from, subject, mailed_at,
-             member_id, member_name, problems, reading, file, file_sha256, received_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             member_id, member_name, problems, reading, file, file_sha256, file_error, file_tries, received_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
          ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, status = excluded.status, file_name = excluded.file_name,
              mailed_sha256 = excluded.mailed_sha256, mail_from = excluded.mail_from, subject = excluded.subject,
              mailed_at = excluded.mailed_at, member_id = excluded.member_id, member_name = excluded.member_name,
              problems = excluded.problems, reading = excluded.reading,
              file = COALESCE(excluded.file, sources_docs.file), file_sha256 = COALESCE(excluded.file_sha256, sources_docs.file_sha256),
+             file_error = excluded.file_error, file_tries = excluded.file_tries,
              received_at = excluded.received_at",
         params![
             d.id,
@@ -176,11 +195,39 @@ pub fn upsert_doc(conn: &Connection, d: &WireDoc, file: Option<&[u8]>, now: i64)
             d.member_name,
             serde_json::to_string(&d.problems).expect("strings"),
             d.reading.as_ref().map(|r| r.to_string()),
-            file,
+            bytes,
             file_sha,
+            error,
+            tries,
             now
         ],
     )?;
+    Ok(())
+}
+
+/// Files whose last fetch failed and are due another try: (id, file name).
+pub fn refetch_due(conn: &Connection, limit: usize) -> Result<Vec<(String, String)>> {
+    let mut st = conn.prepare(
+        "SELECT id, file_name FROM sources_docs
+         WHERE file_error IS NOT NULL AND file_tries < ?1 AND status != 'locked' AND queue_state = 'new'
+         ORDER BY received_at, id LIMIT ?2",
+    )?;
+    let rows = st.query_map(params![MAX_FILE_TRIES, limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Records a later try's result for one file.
+pub fn record_refetch(conn: &Connection, id: &str, file: FileState) -> Result<()> {
+    match file {
+        FileState::Bytes(b) => conn.execute(
+            "UPDATE sources_docs SET file = ?2, file_sha256 = ?3, file_error = NULL, file_tries = 0 WHERE id = ?1",
+            params![id, b, hex(&Sha256::digest(b))],
+        )?,
+        FileState::Failed(e) => {
+            conn.execute("UPDATE sources_docs SET file_error = ?2, file_tries = file_tries + 1 WHERE id = ?1", params![id, e])?
+        }
+        FileState::None => 0,
+    };
     Ok(())
 }
 
@@ -191,6 +238,8 @@ pub struct DocCounts {
     pub statements_new: i64,
     pub contract_notes_new: i64,
     pub locked: i64,
+    /// Files whose bytes couldn't be fetched (yet).
+    pub unfetched: i64,
     pub total: i64,
 }
 
@@ -201,10 +250,11 @@ pub fn counts(conn: &Connection) -> Result<DocCounts> {
                 COALESCE(SUM(kind = 'statement' AND queue_state = 'new' AND status != 'locked'), 0),
                 COALESCE(SUM(kind = 'contractNote' AND queue_state = 'new' AND status != 'locked'), 0),
                 COALESCE(SUM(queue_state = 'new' AND status = 'locked'), 0),
+                COALESCE(SUM(queue_state = 'new' AND file_error IS NOT NULL), 0),
                 COUNT(*)
              FROM sources_docs",
             [],
-            |r| Ok(DocCounts { statements_new: r.get(0)?, contract_notes_new: r.get(1)?, locked: r.get(2)?, total: r.get(3)? }),
+            |r| Ok(DocCounts { statements_new: r.get(0)?, contract_notes_new: r.get(1)?, locked: r.get(2)?, unfetched: r.get(3)?, total: r.get(4)? }),
         )
         .optional()?
         .unwrap_or_default())
@@ -289,18 +339,42 @@ mod tests {
         let c = conn();
         let mut d = page().items.remove(0);
         assert!(!wants_file(&d));
-        upsert_doc(&c, &d, None, 10).unwrap();
+        upsert_doc(&c, &d, FileState::None, 10).unwrap();
         assert_eq!(counts(&c).unwrap(), DocCounts { locked: 1, total: 1, ..Default::default() });
         c.execute("UPDATE sources_docs SET queue_state = 'dismissed'", []).unwrap();
         d.status = "ready".into();
         d.reading = Some(serde_json::json!({"rows": []}));
-        upsert_doc(&c, &d, Some(b"%PDF-1.4"), 20).unwrap();
+        upsert_doc(&c, &d, FileState::Bytes(b"%PDF-1.4"), 20).unwrap();
         let (state, sha, reading): (String, String, String) =
             c.query_row("SELECT queue_state, file_sha256, reading FROM sources_docs", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
         assert_eq!(state, "dismissed");
         assert_eq!(sha, hex(&Sha256::digest(b"%PDF-1.4")));
         assert_eq!(reading, r#"{"rows":[]}"#);
         d.kind = "other".into();
-        assert!(upsert_doc(&c, &d, None, 30).is_err());
+        assert!(upsert_doc(&c, &d, FileState::None, 30).is_err());
+    }
+
+    // A file Sources won't serve is stored without bytes, tried again a few rounds,
+    // and given up on after MAX_FILE_TRIES; a later success clears the error.
+    #[test]
+    fn a_failed_file_is_retried_a_few_times() {
+        let c = conn();
+        let mut d = page().items.remove(0);
+        d.status = "ready".into();
+        upsert_doc(&c, &d, FileState::Failed("500"), 10).unwrap();
+        assert_eq!(counts(&c).unwrap().unfetched, 1);
+        assert_eq!(refetch_due(&c, 20).unwrap(), vec![("7".to_string(), "stmt.pdf".to_string())]);
+        for _ in 1..MAX_FILE_TRIES {
+            record_refetch(&c, "7", FileState::Failed("500")).unwrap();
+        }
+        assert!(refetch_due(&c, 20).unwrap().is_empty());
+        // A new version from Sources starts the tries again.
+        upsert_doc(&c, &d, FileState::Failed("500"), 20).unwrap();
+        assert_eq!(refetch_due(&c, 20).unwrap().len(), 1);
+        record_refetch(&c, "7", FileState::Bytes(b"%PDF")).unwrap();
+        assert!(refetch_due(&c, 20).unwrap().is_empty());
+        assert_eq!(counts(&c).unwrap().unfetched, 0);
+        let has: bool = c.query_row("SELECT file IS NOT NULL FROM sources_docs", [], |r| r.get(0)).unwrap();
+        assert!(has);
     }
 }

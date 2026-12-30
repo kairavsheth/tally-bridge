@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use super::{sign, Link, WireDoc, WirePage};
+use super::{sign, Link, WirePage};
 use crate::error::{Error, Result};
 
 /// The most the PC accepts for one file (statements and contract notes are small).
@@ -24,7 +24,7 @@ fn refused(status: reqwest::StatusCode, body: &str) -> Error {
         .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
         .unwrap_or_else(|| body.chars().take(200).collect());
     Error::Sources(match status.as_u16() {
-        401 => "Sources no longer knows this PC (it was unpaired there): pair again".into(),
+        401 => "Sources no longer knows this PC (it was unpaired there), or this PC's clock is off by more than 5 minutes: check the clock, else pair again".into(),
         410 => "this pairing text no longer works (it is used, or older than 10 minutes): make a new one".into(),
         429 => "too many tries: wait a few minutes".into(),
         _ => format!("{status}: {msg}"),
@@ -65,13 +65,18 @@ pub async fn pair(url: &str, code: &str, label: &str) -> Result<Link> {
     })
 }
 
-async fn signed(link: &Link, method: reqwest::Method, path: &str) -> Result<reqwest::Response> {
+/// Sends a signed request; any answer (also a refusal) comes back as the response.
+async fn send_signed(link: &Link, method: reqwest::Method, path: &str) -> Result<reqwest::Response> {
     let headers = sign(link, method.as_str(), path, now(), b"")?;
     let mut req = http().request(method, format!("{}{path}", link.url));
     for (k, v) in headers {
         req = req.header(k, v);
     }
-    let resp = req.send().await.map_err(unreachable)?;
+    req.send().await.map_err(unreachable)
+}
+
+async fn signed(link: &Link, method: reqwest::Method, path: &str) -> Result<reqwest::Response> {
+    let resp = send_signed(link, method, path).await?;
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
@@ -91,18 +96,35 @@ pub async fn docs(link: &Link, cursor: &str) -> Result<WirePage> {
     serde_json::from_str(&text).map_err(|e| Error::Sources(format!("Sources sent a feed this PC can't read: {e}")))
 }
 
-/// A file's bytes.
-pub async fn file(link: &Link, doc: &WireDoc) -> Result<Vec<u8>> {
-    let path = format!("/bridge/v1/docs/{}/file", urlencode(&doc.id));
-    let resp = signed(link, reqwest::Method::GET, &path).await?;
+/// A file fetch that Sources answered.
+#[derive(Debug)]
+pub enum Fetched {
+    Bytes(Vec<u8>),
+    /// Sources refused this one file, or it is too large: stored as the file's error,
+    /// tried again on later rounds, and the rest of the feed still comes.
+    Refused(String),
+}
+
+/// A file's bytes. `Err` only when the whole round should stop: Sources can't be
+/// reached, or it no longer accepts this PC (401).
+pub async fn file(link: &Link, id: &str, file_name: &str) -> Result<Fetched> {
+    let path = format!("/bridge/v1/docs/{}/file", urlencode(id));
+    let resp = send_signed(link, reqwest::Method::GET, &path).await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        let e = refused(status, &text);
+        return if status.as_u16() == 401 { Err(e) } else { Ok(Fetched::Refused(e.to_string())) };
+    }
+    let too_large = || Ok(Fetched::Refused(format!("{file_name} is larger than {} MiB", MAX_FILE >> 20)));
     if resp.content_length().is_some_and(|n| n as usize > MAX_FILE) {
-        return Err(Error::Sources(format!("{} is too large", doc.file_name)));
+        return too_large();
     }
     let bytes = resp.bytes().await.map_err(unreachable)?;
     if bytes.len() > MAX_FILE {
-        return Err(Error::Sources(format!("{} is too large", doc.file_name)));
+        return too_large();
     }
-    Ok(bytes.to_vec())
+    Ok(Fetched::Bytes(bytes.to_vec()))
 }
 
 /// Unpairs this PC at Sources.
@@ -148,7 +170,7 @@ mod live {
         assert!(!page.items.is_empty(), "the feed has the mailed file");
         for d in &page.items {
             if crate::sources::wants_file(d) {
-                assert!(!file(&link, d).await.unwrap().is_empty());
+                assert!(matches!(file(&link, &d.id, &d.file_name).await.unwrap(), Fetched::Bytes(b) if !b.is_empty()));
             }
         }
         let again = docs(&link, &page.cursor).await.unwrap();

@@ -126,15 +126,18 @@ const MAX_PAGES: usize = 50;
 async fn collect(state: &AppState, link: &mut Link, received: &mut usize) -> Result<()> {
     for _ in 0..MAX_PAGES {
         let page = client::docs(link, &link.cursor).await?;
+        // A file Sources won't serve is stored without bytes (and tried again
+        // later), so one bad file never holds back the rest of the feed. Only an
+        // unreachable Sources or a refused PC stops the round.
         let mut files = Vec::with_capacity(page.items.len());
         for d in &page.items {
-            files.push(if sources::wants_file(d) { Some(client::file(link, d).await?) } else { None });
+            files.push(if sources::wants_file(d) { Some(client::file(link, &d.id, &d.file_name).await?) } else { None });
         }
         let now = chrono::Utc::now().timestamp();
         with_db(state, |c| {
             let tx = c.unchecked_transaction()?;
             for (d, f) in page.items.iter().zip(&files) {
-                sources::upsert_doc(&tx, d, f.as_deref(), now)?;
+                sources::upsert_doc(&tx, d, file_state(f.as_ref()), now)?;
             }
             let mut stored = sources::read_link(&tx)?.filter(|s| s.pc_id == link.pc_id).ok_or_else(|| Error::Sources("the link changed while collecting".into()))?;
             stored.cursor = page.cursor.clone();
@@ -145,8 +148,24 @@ async fn collect(state: &AppState, link: &mut Link, received: &mut usize) -> Res
         *received += page.items.len();
         link.cursor = page.cursor;
         if !page.more {
-            return Ok(());
+            break;
         }
     }
+    // Files whose fetch failed on an earlier round: one more try each.
+    for (id, name) in with_db(state, |c| sources::refetch_due(c, REFETCH_PER_ROUND))? {
+        let f = client::file(link, &id, &name).await?;
+        with_db(state, |c| sources::record_refetch(c, &id, file_state(Some(&f))))?;
+    }
     Ok(())
+}
+
+/// Failed files tried again in one round.
+const REFETCH_PER_ROUND: usize = 20;
+
+fn file_state(f: Option<&client::Fetched>) -> sources::FileState<'_> {
+    match f {
+        None => sources::FileState::None,
+        Some(client::Fetched::Bytes(b)) => sources::FileState::Bytes(b),
+        Some(client::Fetched::Refused(e)) => sources::FileState::Failed(e),
+    }
 }

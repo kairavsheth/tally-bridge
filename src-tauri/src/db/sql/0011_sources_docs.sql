@@ -17,6 +17,8 @@ CREATE TABLE sources_docs (
     reading TEXT,                        -- JSON: Sources' reading of a statement
     file BLOB,                           -- the bytes served (a locked PDF Sources opened comes unlocked)
     file_sha256 TEXT,                    -- of `file`
+    file_error TEXT,                     -- why the last fetch of the bytes failed (retried later)
+    file_tries INTEGER NOT NULL DEFAULT 0, -- failed fetches of this version; retried up to a limit
     received_at INTEGER NOT NULL,        -- unix seconds this version arrived
     queue_state TEXT NOT NULL DEFAULT 'new' CHECK (queue_state IN ('new', 'imported', 'dismissed')),
     queue_comment TEXT

@@ -2296,6 +2296,8 @@ export interface SourcesDocCounts {
   contractNotesNew: number;
   /** Files still locked at Sources: they come again once a password opens them. */
   locked: number;
+  /** Files Sources didn't serve yet (tried again on later rounds). */
+  unfetched: number;
   total: number;
 }
 

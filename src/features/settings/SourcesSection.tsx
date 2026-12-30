@@ -111,7 +111,8 @@ export function SourcesSection() {
             {status.lastSyncAt ? `Last collected ${formatDateTime(status.lastSyncAt * 1000)}.` : "Not collected yet."}{" "}
             Waiting for you: {status.counts.statementsNew} statement{status.counts.statementsNew === 1 ? "" : "s"},{" "}
             {status.counts.contractNotesNew} contract note{status.counts.contractNotesNew === 1 ? "" : "s"}
-            {status.counts.locked > 0 && `; ${status.counts.locked} still locked at Sources`}.
+            {status.counts.locked > 0 && `; ${status.counts.locked} still locked at Sources`}
+            {status.counts.unfetched > 0 && `; ${status.counts.unfetched} not fetched yet (tried again later)`}.
           </p>
           {status.lastError && <p class="error">Last try failed: {status.lastError}</p>}
           <button disabled={busy} autoFocus onClick={() => run(requestSourcesSync)}>
