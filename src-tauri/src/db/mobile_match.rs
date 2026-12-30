@@ -724,7 +724,7 @@ pub(crate) fn on_entry_removed(conn: &Connection, entry_id: i64, reason: &'stati
     for uuid in linked_uuids(conn, entry_id)? {
         release_link(conn, &uuid, "pending", Some(reason), now)?;
     }
-    Ok(())
+    super::card_fees::touch_purchase_of(conn, entry_id)
 }
 
 /// `from` was superseded by a contra merge into `to`: links move to the
@@ -787,6 +787,9 @@ pub(crate) fn on_entry_restored(conn: &Connection, entry_id: i64) {
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     );
     let Ok((date, debit, dl, credit, cl)) = sides else { return };
+    if let Err(e) = super::card_fees::touch_purchase_of(conn, entry_id) {
+        eprintln!("card fee touch on restore failed: {e}");
+    }
     let Some(date) = parse_date(&date) else { return };
     let pad = Duration::days(CANDIDATE_DAYS);
     for g in [debit.filter(|_| dl != 0), credit.filter(|_| cl != 0)].into_iter().flatten() {
@@ -1429,6 +1432,31 @@ mod tests {
         // A later estimate outside the band releases the link (a matcher-facts change).
         push(&c, &d, usd(U1, 3, Some(200_000)));
         assert_eq!(state(&c, U1).2, None);
+    }
+
+    #[test]
+    fn a_matched_payment_reports_its_card_fees_to_the_phone() {
+        let c = db();
+        let d = pair(&c, 1);
+        let st = stmt(&c, LED, "2026-11-01", "2026-11-13");
+        let purchase = entry(&c, st, LED, "2026-11-11", 123_950, false, "EXAMPLE APP");
+        push(&c, &d, usd(U1, 1, Some(120_000)));
+        assert_eq!(state(&c, U1).2, Some(purchase));
+        let before = crate::db::mobile::changes_since(&c, &d, 0, 200).unwrap();
+        assert_eq!(before.changes[0].card_fees, None);
+        // The fee lines arrive later (1.75 % = 21.69, 18 % GST = 3.90; invented).
+        let markup = entry(&c, st, LED, "2026-11-13", 2_169, false, "MARKUP FEE");
+        entry(&c, st, LED, "2026-11-13", 390, false, "IGST ON MARKUP");
+        crate::db::card_fees::link_range(&c, LED, "2026-11-01".parse().unwrap(), "2026-11-13".parse().unwrap()).unwrap();
+        let ch = crate::db::mobile::changes_since(&c, &d, before.next_since, 200).unwrap();
+        assert_eq!(ch.changes.len(), 1, "linking re-stamps the phone's row");
+        let fees = ch.changes[0].card_fees.clone().unwrap();
+        assert_eq!((fees.markup_paise, fees.gst_paise, fees.rate_bps), (2_169, 390, 175));
+        // The markup line is deleted: the row is re-stamped and the fees are gone.
+        crate::db::store::soft_delete(&c, markup, "wrong line").unwrap();
+        let after = crate::db::mobile::changes_since(&c, &d, ch.next_since, 200).unwrap();
+        assert_eq!(after.changes.len(), 1);
+        assert_eq!(after.changes[0].card_fees, None);
     }
 
     #[test]

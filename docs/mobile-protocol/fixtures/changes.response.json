@@ -17,7 +17,12 @@
       "appliedRev": 2,
       "ledgerGuid": "7c1e5a90-3b24-4d68-91f7-a0e2c4b86d13-0000003b",
       "duplicateOf": null,
-      "receivedRev": 2
+      "receivedRev": 2,
+      "cardFees": {
+        "markupPaise": 961,
+        "gstPaise": 173,
+        "rateBps": 175
+      }
     },
     {
       "uuid": "b7d94a02-51c3-4e8f-a6d2-90c1f3e5a7b4",

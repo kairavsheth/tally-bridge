@@ -439,6 +439,7 @@ Change:
 | appliedRev | integer | nullable | The `rev` whose confirmed input the desktop last wrote to the entry. |
 | ledgerGuid | string | nullable | The bound ledger for this account, if resolved. |
 | duplicateOf | string | nullable | uuid of the earlier (this or another device's) transaction this is a duplicate of, when `matchStatus` is `duplicate`. |
+| cardFees | object | no | Only when `matched` and the desktop linked the card's fee lines to the entry (a foreign-currency or DCC markup and the GST on it, billed as lines of their own a few days later): `{ markupPaise: int, gstPaise: int, rateBps: int }`, all positive; `rateBps` = the markup's rate on the entry (175 = 1.75 %). What the payment cost in all = `entryRef.amountPaise + markupPaise + gstPaise`. The row is re-stamped when fee lines are linked, deleted or restored, so absent on a later change = no fees linked now. Added 2026-12-30; an older desktop never sends it. |
 
 `matchStatus` meanings: `unbound` the account tail has no ledger yet; `pending`
 bound but no entry yet (statement not imported, or window not covered);

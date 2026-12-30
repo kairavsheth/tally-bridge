@@ -534,6 +534,22 @@ pub struct Change {
     pub applied_rev: Option<i64>,
     pub ledger_guid: Option<String>,
     pub duplicate_of: Option<String>,
+    /// The card fee lines (markup + GST) the desktop linked to the matched
+    /// entry (`db::card_fees`), so the phone can show what the payment cost
+    /// in all: `entryRef.amountPaise + markupPaise + gstPaise`. Absent when
+    /// none are linked. Added 2026-12-30; an older desktop never sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_fees: Option<CardFees>,
+}
+
+/// The fee lines linked to a matched entry (all positive paise).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardFees {
+    pub markup_paise: i64,
+    pub gst_paise: i64,
+    /// The markup's rate on the entry, in basis points (175 = 1.75 %).
+    pub rate_bps: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

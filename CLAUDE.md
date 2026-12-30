@@ -347,8 +347,12 @@ the narration "Card fee (1.75%) on {purchase}, ₹4,000.00 on 2 May 2026" /
 review. A decision or type change on the purchase re-decides its fee lines'
 unreviewed slots (`commands::bank_classify::follow_fees`; a differing value
 becomes a conflict) and the screen re-reads them (`BankEntryReview.
-fee_entry_ids`). Not yet: CGST + SGST billed as two 9 % lines (only one 18 %
-line links).
+fee_entry_ids`). **Phones learn the fees**: `/v1/changes` carries
+`cardFees {markupPaise, gstPaise, rateBps}` on a matched row whose entry has
+linked fee lines (`db::mobile::changes_since`); linking (`link_range`) and
+deleting / restoring a fee line (`card_fees::touch_purchase_of`, from the
+mobile lifecycle hooks) re-stamp the purchase's phone rows. Not yet: CGST +
+SGST billed as two 9 % lines (only one 18 % line links).
 
 ### Reconciliation rules (kept-rows-only)
 
