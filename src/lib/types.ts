@@ -563,7 +563,7 @@ export interface EntryDetail {
 
 /** A card fee line's purchase (`ingest::card_fees`). */
 export interface CardFeeOf {
-  role: "markup" | "gst";
+  role: "markup" | "gst" | "refund" | "refundMarkup" | "refundGst";
   /** The markup rate that fitted, in basis points. */
   rateBps: number;
   purchase: EntryRef;
@@ -571,7 +571,7 @@ export interface CardFeeOf {
 
 /** One fee line of a card purchase. */
 export interface CardFee {
-  role: "markup" | "gst";
+  role: "markup" | "gst" | "refund" | "refundMarkup" | "refundGst";
   rateBps: number;
   entry: EntryRef;
 }

@@ -271,6 +271,9 @@ fn fee_follows(ctx: &dc::Context) -> bool {
 fn fee_what(ctx: &dc::Context) -> String {
     match ctx.card_fee.as_ref() {
         Some(f) if f.role == "gst" => "the GST on a card fee".into(),
+        Some(f) if f.role == "refund" => "a refund of a purchase".into(),
+        Some(f) if f.role == "refundMarkup" => "a card fee refunded on a purchase".into(),
+        Some(f) if f.role == "refundGst" => "the GST refunded on a card fee".into(),
         Some(f) => format!("a card fee ({}) on a purchase", dc::percent(f.rate_bps)),
         None => String::new(),
     }

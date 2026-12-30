@@ -355,6 +355,20 @@ deleting / restoring a fee line (`card_fees::touch_purchase_of`, from the
 mobile lifecycle hooks) re-stamp the purchase's phone rows. Not yet: CGST +
 SGST billed as two 9 % lines (only one 18 % line links).
 
+**Card refunds** (`ingest::card_refunds`, pure; `db::card_refunds`, migration
+`0012_card_refund_links.sql`, run by `confirm_import` after the fee lines): a
+refund is a deposit on the card up to 90 days after a withdrawal of at least
+its amount whose payee shares a name word with it (refund / reversal / fee …
+words ignored, so a bill payment never fits); the same-amount purchase wins,
+else the only one that fits, a tie links nothing, each purchase is refunded
+once. On a purchase with a linked markup, a deposit within 10 days that is
+that rate of the refund is the **card fee refund**, and 18 % of it a day apart
+the **GST refund**. Refund lines follow their purchase on Classify Bank
+exactly like fee lines (`CardFeeContext.role` = `refund` / `refundMarkup` /
+`refundGst`; narration "Refund on Store, ₹2,500.00 on 2 May 2026"), and show
+in the source column ("Card fees and refunds"). Not yet: the phone hears of
+refunds.
+
 ### Reconciliation rules (kept-rows-only)
 
 Reconciliation is over the rows being **kept** (skipped rows excluded), and
@@ -1774,7 +1788,7 @@ debit / credit ("incl. ₹x not pushed"). CSV export of the current view.
 A baseline migration, `db/sql/0001_schema.sql`, plus `0002_learn_origin.sql`
 (seed vs user learner examples) and `0003_addon_parent_card.sql`
 (`tally_ledgers.parent_card_ledger_guid`; `intercompany_links.child_company /
-parent_card_guid / parent_card_name`), `0004_mobile_sync.sql` (mobile sync: devices, pairing tokens, `mobile_txns`, account bindings) and `0005_trade_counterparty.sql` (`trade_groups.counterparty`), `0006_entry_splits.sql` and `0007_statement_gap_confirmations.sql` (gaps confirmed to have had no transactions), `0008_split_negative_lines.sql` and `0009_mobile_places.sql` (the phones' named places, newest name per id), `0010_card_fee_links.sql` (card fee lines → their purchase) (applied by `db/migrations.rs`). The history was flattened on 2026-10-15 (and again on
+parent_card_guid / parent_card_name`), `0004_mobile_sync.sql` (mobile sync: devices, pairing tokens, `mobile_txns`, account bindings) and `0005_trade_counterparty.sql` (`trade_groups.counterparty`), `0006_entry_splits.sql` and `0007_statement_gap_confirmations.sql` (gaps confirmed to have had no transactions), `0008_split_negative_lines.sql` and `0009_mobile_places.sql` (the phones' named places, newest name per id), `0010_card_fee_links.sql` (card fee lines → their purchase), `0012_card_refund_links.sql` (card refunds → their purchase) (applied by `db/migrations.rs`). The history was flattened on 2026-10-15 (and again on
 2026-10-17, folding in the trade-push tables, then statement voiding and the
 holdings-report sections) while still building v0 (all data was test data,
 wiped). From the first real release on migrations are **forward-only — never

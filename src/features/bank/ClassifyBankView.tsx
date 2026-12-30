@@ -210,6 +210,18 @@ const RECEIPT_LABELS: Record<string, string> = { income: "Income", settlement: "
 /** A rate in basis points as a percent: 175 → "1.75%". */
 const pct = (bps: number): string => `${(bps / 100).toFixed(2).replace(/\.?0+$/, "")}%`;
 
+/** A card fee / refund line's role in words (`db::card_fees`, `db::card_refunds`). */
+const feeRole = (role: string, rateBps: number): string =>
+  role === "markup"
+    ? `Card fee (${pct(rateBps)})`
+    : role === "gst"
+      ? "GST on the card fee"
+      : role === "refund"
+        ? "Refund"
+        : role === "refundMarkup"
+          ? "Card fee refund"
+          : "GST refund on the card fee";
+
 /** "Received as: Settlement (refund)" from the phone's receipt type, or null. */
 const receivedAs = (m: { receiptType: string | null; settlementReason: string | null }): string | null => {
   if (!m.receiptType) return null;
@@ -3186,10 +3198,10 @@ function BankSourcePanel({
           )}
           {(d.cardFeeOf || (d.cardFees && d.cardFees.length > 0)) && (
             <div class="detail-block">
-              <h4 class="detail-h">Card fees</h4>
+              <h4 class="detail-h">Card fees and refunds</h4>
               {d.cardFeeOf && (
                 <p class="hints">
-                  {d.cardFeeOf.role === "markup" ? `Card fee (${pct(d.cardFeeOf.rateBps)})` : "GST on the card fee"} on the
+                  {feeRole(d.cardFeeOf.role, d.cardFeeOf.rateBps)} on the
                   purchase of {rupee(d.cardFeeOf.purchase.amount)} on {formatDate(d.cardFeeOf.purchase.entryDate)}{" "}
                   <button type="button" class="link-btn" onClick={() => onOpen(d.cardFeeOf!.purchase.id)} title="Open it (if it is in the list)">
                     open
@@ -3198,7 +3210,7 @@ function BankSourcePanel({
               )}
               {d.cardFees?.map((f) => (
                 <p class="hints" key={f.entry.id}>
-                  {f.role === "markup" ? `Card fee (${pct(f.rateBps)})` : "GST on the card fee"}: {rupee(f.entry.amount)} on{" "}
+                  {feeRole(f.role, f.rateBps)}: {rupee(f.entry.amount)} on{" "}
                   {formatDate(f.entry.entryDate)}{" "}
                   <button type="button" class="link-btn" onClick={() => onOpen(f.entry.id)} title="Open it (if it is in the list)">
                     open
