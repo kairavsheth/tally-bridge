@@ -1432,6 +1432,7 @@ mod tests {
     use super::*;
     use crate::db::store::tests::{bank_args, id_of, row};
     use crate::models::{LinkGroupKind, TallyLedger};
+    use rusqlite::params;
 
     fn led(guid: &str, name: &str, bank: bool, group: Option<LinkGroupKind>) -> TallyLedger {
         TallyLedger {
@@ -2074,6 +2075,81 @@ mod tests {
         let r = review(&conn, ids[2]);
         assert_eq!(slot(&r, "type").state.as_deref(), Some("reviewed"));
         assert_eq!(r.item.entry_type, "normal");
+    }
+
+    /// Ties an entry to a phone transaction from `company`'s phone, the way
+    /// matching leaves it (`metadata.mobile.uuid` + the `mobile_txns` row).
+    fn from_phone(conn: &Connection, id: i64, company: &str) {
+        conn.execute(
+            "INSERT OR IGNORE INTO devices (id, name, company, cert_sha256, paired_at) VALUES (?1, 'Phone', ?2, ?1, 0)",
+            params![format!("dev-{company}"), company],
+        )
+        .unwrap();
+        let uuid = format!("txn-{id}");
+        conn.execute(
+            "INSERT INTO mobile_txns (uuid, device_id, rev, company, account_kind, entry_date, txn_at, amount, deposit,
+                merchant_key, facts, input, review_state, status, matched_entry_id, seq, created_at, updated_at)
+             SELECT ?1, ?2, 1, ?3, 'creditCard', entry_date, 0, amount, 0, 'shop' || ?4, '{}', '{}', 'confirmed',
+                'matched', id, 1, 0, 0 FROM ledger_entries WHERE id = ?4",
+            params![uuid, format!("dev-{company}"), company, id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE ledger_entries SET metadata = json_set(COALESCE(metadata, '{}'), '$.mobile', json_object('uuid', ?2, 'source', 'mobile')) WHERE id = ?1",
+            params![id, uuid],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_add_on_holders_spends_are_cross_posted_from_history_of_who_paid() {
+        let mut conn = setup();
+        import(
+            &mut conn,
+            "h1",
+            &[
+                ("POS 4321XXXXXXXX1234 CAFE ONE", -10_000),
+                ("POS 4321XXXXXXXX1234 BOOK HOUSE", -12_000),
+                ("POS 4321XXXXXXXX1234 SHOE STOP", -11_000),
+                ("POS 4321XXXXXXXX1234 FUEL POINT", -11_500),
+            ],
+        );
+        let ids: Vec<i64> = conn
+            .prepare("SELECT id FROM ledger_entries WHERE is_mirror = 0 ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        // Company B's phone paid the first three (an add-on card on this
+        // company's card); nobody's phone told us about the fourth.
+        for id in &ids[..3] {
+            from_phone(&conn, *id, "Company B");
+        }
+        classify_all(&mut conn);
+        // Who paid alone proposes nothing: no history yet.
+        assert_eq!(slot(&review(&conn, ids[2]), "type").state.as_deref(), Some("auto"));
+
+        for id in &ids[..2] {
+            cross_post(&mut conn, *id);
+            decide_one(&mut conn, *id, "narration", "stmt", true);
+            assert_eq!(review(&conn, *id).item.entry_type, "crossPosting");
+        }
+
+        let mut cache = Cache::default();
+        let mut out = TradeClassifyResult::default();
+        for id in &ids[2..] {
+            classify_entry(&conn, &mut cache, *id, true, &mut out).unwrap();
+        }
+        // Another payee, but the same payer: the change to Company B is proposed.
+        let r2 = review(&conn, ids[2]);
+        let t = slot(&r2, "type");
+        assert_eq!((t.state.as_deref(), t.assigned_id.as_deref()), (Some("conflict"), Some("crossPosting")), "{t:?}");
+        assert_eq!(t.assigned_name.as_deref(), Some("Cross-posting → Company B"));
+        // The line no phone paid stays as it is.
+        let r3 = review(&conn, ids[3]);
+        let t = slot(&r3, "type");
+        assert_ne!(t.state.as_deref(), Some("conflict"), "{t:?}");
     }
 
     #[test]

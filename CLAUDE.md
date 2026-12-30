@@ -2339,7 +2339,14 @@ clears it.
   UPI handle 0.8, counterparty 0.6, tags 0.4 (all scoped to the direction);
   the type row **on behalf of** 1.2 and the phone kind 0.8; the cross-posted
   company **on behalf of** 1.5 (+ holder, tags …); the linked pair on behalf
-  of 0.8. A facet counts as history support for auto-assign and its reason
+  of 0.8. **Who paid** (`MobileContext.payer` = the sending phone's company,
+  `mobile_txns.company`; `Context::paid_by_other` when it isn't the entry's
+  company — an add-on holder's spend booked on the primary card, in the
+  primary holder's company) is the exact feature `payer=` and a facet on the
+  type row (1.0), the cross-posted company (1.2) and the linked pair (0.8):
+  learned only, so an add-on line is never proposed for cross-posting just
+  for being one — two past cross-postings of that payer's spends make the
+  third a "Change to Cross-posting → …" proposal. A facet counts as history support for auto-assign and its reason
   ("category “Food” → this in 3 of 3 past decisions", `Scored.facet_basis`)
   shows on the slot. `onBehalfOf` (another company) also raises a **direct
   proposal** (`classify::direct_cross_post`): on a normal entry whose company
