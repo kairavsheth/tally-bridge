@@ -3,8 +3,10 @@ import { HelpToggle } from "../../components/Menu";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useDialogs } from "../../components/dialogs";
-import { confirmTradeImport, importTradeFiles, onTradeImportProgress } from "../../lib/ipc";
+import { confirmTradeImport, importTradeFiles, onTradeImportProgress, sourcesContractQueue } from "../../lib/ipc";
+import { MailedContractNotes } from "./MailedContractNotes";
 import type {
+  SourcesContractItem,
   TradeDuplicate,
   TradeImportFile,
   TradeImportGroup,
@@ -68,7 +70,14 @@ export function TradeImportView({
   const pickBtn = useRef<HTMLButtonElement>(null);
   const importBtn = useRef<HTMLButtonElement>(null);
 
-  useEffect(() => pickBtn.current?.focus(), []);
+  /** Contract notes mailed to the family (Sources link), still to import. */
+  const [mailed, setMailed] = useState<SourcesContractItem[]>([]);
+  const loadMailed = () => sourcesContractQueue().then(setMailed, () => setMailed([]));
+
+  useEffect(() => {
+    pickBtn.current?.focus();
+    void loadMailed();
+  }, []);
 
   const pickFiles = async () => {
     const selected = await open({
@@ -81,7 +90,10 @@ export function TradeImportView({
     });
     const files = Array.isArray(selected) ? selected : typeof selected === "string" ? [selected] : [];
     if (files.length === 0) return;
+    await runPreview(files, []);
+  };
 
+  const runPreview = async (files: string[], sourcesIds: string[]) => {
     setParsing(true);
     setPreview(null);
     setError(null);
@@ -90,7 +102,7 @@ export function TradeImportView({
     setOverwrite({});
     const unlisten = await onTradeImportProgress(setProgress).catch(() => null);
     try {
-      setPreview(await importTradeFiles(files));
+      setPreview(await importTradeFiles(files, sourcesIds));
     } catch (e) {
       setError(String(e));
     } finally {
@@ -202,6 +214,8 @@ export function TradeImportView({
           </button>
         </div>
       </div>
+
+      {!preview && <MailedContractNotes items={mailed} onPreview={(ids) => void runPreview([], ids)} onChanged={() => void loadMailed()} />}
 
       {!preview && !error && (
         <div class="empty-state">
