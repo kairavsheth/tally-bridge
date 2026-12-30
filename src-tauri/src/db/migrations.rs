@@ -19,6 +19,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("sql/0009_mobile_places.sql"),
     include_str!("sql/0010_card_fee_links.sql"),
     include_str!("sql/0011_sources_docs.sql"),
+    include_str!("sql/0012_card_refund_links.sql"),
 ];
 
 pub fn apply(conn: &Connection) -> Result<()> {

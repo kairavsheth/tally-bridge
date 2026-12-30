@@ -184,9 +184,16 @@ pub fn context(conn: &Connection, e: &LedgerEntryRow) -> Result<Context> {
     })
 }
 
-/// A card fee line's purchase as it is booked now (`db::card_fees`).
+/// A card fee or refund line's purchase as it is booked now (`db::card_fees`,
+/// `db::card_refunds`).
 fn card_fee(conn: &Connection, entry_id: i64) -> Result<Option<CardFeeContext>> {
-    let Some(of) = super::card_fees::fee_of(conn, entry_id)? else { return Ok(None) };
+    let of = match super::card_fees::fee_of(conn, entry_id)? {
+        Some(of) => of,
+        None => match super::card_refunds::refund_of(conn, entry_id)? {
+            Some(of) => of,
+            None => return Ok(None),
+        },
+    };
     let Some(p) = store::get_entry(conn, of.purchase.id)? else { return Ok(None) };
     let f = facts(conn, &p)?;
     let statement = p.statement_narration.clone().unwrap_or_default();

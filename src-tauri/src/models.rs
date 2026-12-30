@@ -989,7 +989,7 @@ pub struct EntryDetail {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CardFeeOf {
-    /// "markup" | "gst"
+    /// "markup" | "gst" | "refund" | "refundMarkup" | "refundGst"
     pub role: String,
     /// The markup rate that fitted, in basis points (also on the GST line).
     pub rate_bps: u32,
@@ -1000,7 +1000,7 @@ pub struct CardFeeOf {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CardFee {
-    /// "markup" | "gst"
+    /// "markup" | "gst" | "refund" | "refundMarkup" | "refundGst"
     pub role: String,
     pub rate_bps: u32,
     pub entry: EntryRef,

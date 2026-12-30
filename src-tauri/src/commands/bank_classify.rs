@@ -127,7 +127,8 @@ fn entry_review(conn: &Connection, cache: &mut Cache, id: i64) -> Result<BankEnt
             .collect()
     };
     let split_lines = if l.facts.kind == "split" { db::split::split_lines(conn, id)? } else { Vec::new() };
-    let fee_entry_ids = db::card_fees::fees_for(conn, id)?.into_iter().map(|f| f.entry.id).collect();
+    let mut fee_entry_ids: Vec<i64> = db::card_fees::fees_for(conn, id)?.into_iter().map(|f| f.entry.id).collect();
+    fee_entry_ids.extend(db::card_refunds::refunds_for(conn, id)?.into_iter().map(|f| f.entry.id));
     Ok(BankEntryReview { entry: l.row, item, options, partner, feasible_types: feasible, split_lines, fee_entry_ids })
 }
 
@@ -470,7 +471,9 @@ fn record_decisions(conn: &mut Connection, cache: &mut Cache, entry_id: i64, mut
 /// conflict, never an overwrite).
 fn follow_fees(conn: &Connection, cache: &mut Cache, purchase: i64) -> Result<()> {
     let mut out = TradeClassifyResult::default();
-    for f in db::card_fees::fees_for(conn, purchase)? {
+    let mut lines = db::card_fees::fees_for(conn, purchase)?;
+    lines.extend(db::card_refunds::refunds_for(conn, purchase)?);
+    for f in lines {
         classify_entry(conn, cache, f.entry.id, true, &mut out)?;
     }
     Ok(())
@@ -1994,6 +1997,29 @@ mod tests {
         decide_one(&mut conn, g, "counterLedger", "rent-a", false);
         record_decisions(&mut conn, &mut cache, p, vec![]).unwrap();
         assert_eq!(slot(&review(&conn, g), "counterLedger").state.as_deref(), Some("reviewed"));
+    }
+
+    #[test]
+    fn a_card_refund_follows_its_purchases_ledger_and_names_it() {
+        let mut conn = setup();
+        // Invented: 2,500.00 at a store, refunded in full.
+        import(&mut conn, "h1", &[("POS SHOPKART RETAIL", -250_000), ("REFUND SHOPKART RETAIL", 250_000)]);
+        let may = |d: u32| chrono::NaiveDate::from_ymd_opt(2026, 5, d).unwrap();
+        assert_eq!(db::card_refunds::link_range(&conn, "bank-guid-1", may(1), may(31)).unwrap(), 1);
+        classify_all(&mut conn);
+        let (p, r) = (id_of(&conn, "POS SHOPKART RETAIL"), id_of(&conn, "REFUND SHOPKART RETAIL"));
+        assert_eq!(review(&conn, p).fee_entry_ids, vec![r]);
+        let narr = slot(&review(&conn, r), "narration").assigned_name.clone().unwrap();
+        assert!(narr.starts_with("Refund on ") && narr.ends_with(", ₹2,500.00 on 1 May 2026"), "{narr}");
+        let mut cache = Cache::default();
+        let d = |slot: &str, id: &str| SlotDecision { slot: slot.into(), label_id: Some(id.into()), label_name: None, via_chip: false };
+        record_decisions(&mut conn, &mut cache, p, vec![d("counterLedger", "food-a")]).unwrap();
+        let rv = review(&conn, r);
+        let s = slot(&rv, "counterLedger");
+        assert_eq!(s.assigned_id.as_deref(), Some("food-a"));
+        assert!(s.reason.as_deref().unwrap_or("").contains("refund"), "{:?}", s.reason);
+        // A deposit: the purchase's ledger goes on the credit side.
+        assert_eq!(rv.entry.credit_ledger_guid.as_deref(), Some("food-a"));
     }
 
     #[test]

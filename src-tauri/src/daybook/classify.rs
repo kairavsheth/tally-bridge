@@ -489,7 +489,8 @@ pub struct Context {
 /// `db::daybook::context` from `card_fee_links`.
 #[derive(Debug, Clone, Default)]
 pub struct CardFeeContext {
-    /// `markup` | `gst`.
+    /// `markup` | `gst` (a fee line), `refund` | `refundMarkup` | `refundGst`
+    /// (a refund line, `db::card_refunds`).
     pub role: String,
     /// The fee's rate on the purchase, in basis points.
     pub rate_bps: u32,
@@ -509,10 +510,17 @@ pub struct CardFeeContext {
 
 impl CardFeeContext {
     /// The narration proposed for the fee line: "Card fee (1.75%) on Store,
-    /// ₹4,000.00 on 2 May 2026" / "GST on card fee on …". ("Card fee", not
+    /// ₹4,000.00 on 2 May 2026" / "GST on card fee on …"; for a refund line
+    /// "Refund on Store, …" / "Card fee refund on …" / "GST refund on card fee on …". ("Card fee", not
     /// "markup": a fuel surcharge or cash-advance fee links the same way.)
     pub fn narration(&self) -> String {
-        let what = if self.role == "gst" { "GST on card fee".to_string() } else { format!("Card fee ({})", percent(self.rate_bps)) };
+        let what = match self.role.as_str() {
+            "gst" => "GST on card fee".to_string(),
+            "refund" => "Refund".to_string(),
+            "refundMarkup" => "Card fee refund".to_string(),
+            "refundGst" => "GST refund on card fee".to_string(),
+            _ => format!("Card fee ({})", percent(self.rate_bps)),
+        };
         format!(
             "{what} on {}, {} on {}",
             self.purchase_label.trim(),

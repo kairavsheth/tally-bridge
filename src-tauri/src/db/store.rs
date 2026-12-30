@@ -1344,8 +1344,15 @@ pub fn entry_detail(conn: &Connection, entry_id: i64) -> Result<Option<crate::mo
         mobile: mobile_detail(conn, &meta)?,
         account: entry_ref(conn, entry_id)?,
         statement,
-        card_fee_of: crate::db::card_fees::fee_of(conn, entry_id)?,
-        card_fees: crate::db::card_fees::fees_for(conn, entry_id)?,
+        card_fee_of: match crate::db::card_fees::fee_of(conn, entry_id)? {
+            Some(f) => Some(f),
+            None => crate::db::card_refunds::refund_of(conn, entry_id)?,
+        },
+        card_fees: {
+            let mut v = crate::db::card_fees::fees_for(conn, entry_id)?;
+            v.extend(crate::db::card_refunds::refunds_for(conn, entry_id)?);
+            v
+        },
     }))
 }
 
