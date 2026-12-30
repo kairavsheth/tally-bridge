@@ -391,7 +391,8 @@ pub fn feasible_types(current: &str, f: &Feasibility) -> Vec<&'static str> {
 }
 
 /// The direct cross-posting proposal: the phone said the spend was made on
-/// behalf of another company (`ctx.on_behalf_of`). When the entry is a plain
+/// behalf of another company (`ctx.on_behalf_of`), or a card fee line's
+/// purchase was cross-posted ([`cross_post_target`]). When the entry is a plain
 /// one, cross-posting is feasible and the entry's company is linked to that
 /// company, returns it — the `type` slot then proposes "Cross-posting →
 /// company" at once, without two consistent past decisions. Only ever a
@@ -402,11 +403,28 @@ pub fn direct_cross_post(
     feasible: &[&str],
     linked_companies: &[String],
 ) -> Option<String> {
-    let target = ctx.on_behalf_of_other()?;
+    let target = cross_post_target(ctx)?;
     (current == "normal"
         && feasible.contains(&"crossPosting")
         && linked_companies.iter().any(|c| c == target))
     .then(|| target.to_string())
+}
+
+/// The company an entry should be cross-posted to without history: the one
+/// the phone says it was paid on behalf of, else — for a card fee line — the
+/// company its purchase was cross-posted to (unless the phone said "for this
+/// company").
+pub fn cross_post_target(ctx: &Context) -> Option<&str> {
+    ctx.on_behalf_of_other().or_else(|| {
+        if ctx.on_behalf_of_self() {
+            return None;
+        }
+        ctx.card_fee
+            .as_ref()
+            .filter(|f| f.purchase_kind == "crossPosting")
+            .and_then(|f| f.cross_post_company.as_deref())
+            .filter(|c| *c != ctx.company)
+    })
 }
 
 /// The direct cash-contra proposal: the user marked the transaction a **cash
@@ -461,6 +479,73 @@ pub struct Context {
     pub on_behalf_of: Option<String>,
     /// Everything else the phone (Kharcha) knows about the transaction.
     pub mobile: Option<MobileContext>,
+    /// This entry is a card fee line (a markup or its GST) linked to a
+    /// purchase (`db::card_fees`): how that purchase is booked.
+    pub card_fee: Option<CardFeeContext>,
+}
+
+/// A card fee line's purchase, as booked: the fee follows it — the same
+/// ledger, the same cross-posting — and its narration names it. Built by
+/// `db::daybook::context` from `card_fee_links`.
+#[derive(Debug, Clone, Default)]
+pub struct CardFeeContext {
+    /// `markup` | `gst`.
+    pub role: String,
+    /// The fee's rate on the purchase, in basis points.
+    pub rate_bps: u32,
+    pub purchase_date: chrono::NaiveDate,
+    pub purchase_amount: i64,
+    /// What the purchase is called in a narration: its own narration, else
+    /// the payee read from its statement narration, else that narration.
+    pub purchase_label: String,
+    /// The purchase's type (see [`TYPES`]).
+    pub purchase_kind: String,
+    /// A normal purchase's ledger.
+    pub ledger: Option<(String, String)>,
+    /// A cross-posted purchase: its company and the head there.
+    pub cross_post_company: Option<String>,
+    pub cross_post_head: Option<(String, String)>,
+}
+
+impl CardFeeContext {
+    /// The narration proposed for the fee line: "Card fee (1.75%) on Store,
+    /// ₹4,000.00 on 2 May 2026" / "GST on card fee on …". ("Card fee", not
+    /// "markup": a fuel surcharge or cash-advance fee links the same way.)
+    pub fn narration(&self) -> String {
+        let what = if self.role == "gst" { "GST on card fee".to_string() } else { format!("Card fee ({})", percent(self.rate_bps)) };
+        format!(
+            "{what} on {}, {} on {}",
+            self.purchase_label.trim(),
+            inr(self.purchase_amount),
+            self.purchase_date.format("%-d %b %Y")
+        )
+    }
+}
+
+/// "1.75%", "2%".
+pub fn percent(bps: u32) -> String {
+    let s = format!("{}.{:02}", bps / 100, bps % 100);
+    format!("{}%", s.trim_end_matches('0').trim_end_matches('.'))
+}
+
+/// "₹1,23,456.78" (Indian grouping).
+pub fn inr(paise: i64) -> String {
+    let (sign, p) = if paise < 0 { ("−", -paise) } else { ("", paise) };
+    let rupees = (p / 100).to_string();
+    let mut out = String::new();
+    let (head, tail) = if rupees.len() > 3 { rupees.split_at(rupees.len() - 3) } else { ("", rupees.as_str()) };
+    let head_chars: Vec<char> = head.chars().collect();
+    for (i, c) in head_chars.iter().enumerate() {
+        if i > 0 && (head_chars.len() - i) % 2 == 0 {
+            out.push(',');
+        }
+        out.push(*c);
+    }
+    if !head.is_empty() {
+        out.push(',');
+    }
+    out.push_str(tail);
+    format!("{sign}₹{out}.{:02}", p % 100)
 }
 
 /// The phone's facts and input beyond the given name / on-behalf-of (which
@@ -1194,6 +1279,44 @@ mod tests {
         }
         assert_eq!(weight_of(&query("counterLedger", &other, &u), "obo"), 0.0);
         assert_ne!(query("type", &other, &u).features, query("type", &plain, &u).features);
+    }
+
+    #[test]
+    fn percent_inr_and_the_fee_narration() {
+        assert_eq!((percent(175), percent(200), percent(350), percent(99)), ("1.75%".into(), "2%".into(), "3.5%".into(), "0.99%".into()));
+        assert_eq!(inr(5), "₹0.05");
+        assert_eq!(inr(400_000), "₹4,000.00");
+        assert_eq!(inr(1_234_567_89), "₹12,34,567.89");
+        let f = CardFeeContext {
+            role: "markup".into(),
+            rate_bps: 175,
+            purchase_date: chrono::NaiveDate::from_ymd_opt(2026, 5, 2).unwrap(),
+            purchase_amount: 400_000,
+            purchase_label: "Online Store".into(),
+            purchase_kind: "normal".into(),
+            ..Default::default()
+        };
+        assert_eq!(f.narration(), "Card fee (1.75%) on Online Store, ₹4,000.00 on 2 May 2026");
+        let g = CardFeeContext { role: "gst".into(), ..f };
+        assert_eq!(g.narration(), "GST on card fee on Online Store, ₹4,000.00 on 2 May 2026");
+    }
+
+    #[test]
+    fn a_fee_line_is_cross_posted_where_its_purchase_was_unless_the_phone_says_otherwise() {
+        let fee = |kind: &str| CardFeeContext {
+            purchase_kind: kind.into(),
+            cross_post_company: Some("co-b".into()),
+            ..Default::default()
+        };
+        let mut c = Context { company: "co-a".into(), card_fee: Some(fee("crossPosting")), ..Default::default() };
+        assert_eq!(cross_post_target(&c), Some("co-b"));
+        c.card_fee = Some(fee("normal"));
+        assert_eq!(cross_post_target(&c), None);
+        c.card_fee = Some(fee("crossPosting"));
+        c.on_behalf_of = Some("co-a".into());
+        assert_eq!(cross_post_target(&c), None, "the phone said: for this company");
+        c.on_behalf_of = Some("co-c".into());
+        assert_eq!(cross_post_target(&c), Some("co-c"), "the phone wins");
     }
 
     #[test]

@@ -207,10 +207,10 @@ const saved = savedQueryStore("classifyBank");
 
 const RECEIPT_LABELS: Record<string, string> = { income: "Income", settlement: "Settlement" };
 
-/** "Received as: Settlement (refund)" from the phone's receipt type, or null. */
 /** A rate in basis points as a percent: 175 → "1.75%". */
 const pct = (bps: number): string => `${(bps / 100).toFixed(2).replace(/\.?0+$/, "")}%`;
 
+/** "Received as: Settlement (refund)" from the phone's receipt type, or null. */
 const receivedAs = (m: { receiptType: string | null; settlementReason: string | null }): string | null => {
   if (!m.receiptType) return null;
   const type = RECEIPT_LABELS[m.receiptType] ?? m.receiptType;
@@ -1210,6 +1210,8 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
     add(before);
     add(d.entry);
     if (d.partner) ids.add(d.partner.id);
+    // A purchase's card fee lines follow its ledger: re-read them too.
+    for (const x of d.feeEntryIds ?? []) ids.add(x);
     for (const x of decisions) if (x.slot === "opposite" && Number(x.labelId) > 0) ids.add(Number(x.labelId));
     const pid = pairs.partnerOf.get(d.entry.id) ?? pairs.leadOf.get(d.entry.id);
     if (pid != null) ids.add(pid);
@@ -3187,7 +3189,7 @@ function BankSourcePanel({
               <h4 class="detail-h">Card fees</h4>
               {d.cardFeeOf && (
                 <p class="hints">
-                  {d.cardFeeOf.role === "markup" ? `Markup (${pct(d.cardFeeOf.rateBps)})` : "GST on the markup"} on the
+                  {d.cardFeeOf.role === "markup" ? `Card fee (${pct(d.cardFeeOf.rateBps)})` : "GST on the card fee"} on the
                   purchase of {rupee(d.cardFeeOf.purchase.amount)} on {formatDate(d.cardFeeOf.purchase.entryDate)}{" "}
                   <button type="button" class="link-btn" onClick={() => onOpen(d.cardFeeOf!.purchase.id)} title="Open it (if it is in the list)">
                     open
@@ -3196,7 +3198,7 @@ function BankSourcePanel({
               )}
               {d.cardFees?.map((f) => (
                 <p class="hints" key={f.entry.id}>
-                  {f.role === "markup" ? `Markup (${pct(f.rateBps)})` : "GST on the markup"}: {rupee(f.entry.amount)} on{" "}
+                  {f.role === "markup" ? `Card fee (${pct(f.rateBps)})` : "GST on the card fee"}: {rupee(f.entry.amount)} on{" "}
                   {formatDate(f.entry.entryDate)}{" "}
                   <button type="button" class="link-btn" onClick={() => onOpen(f.entry.id)} title="Open it (if it is in the list)">
                     open

@@ -1887,6 +1887,8 @@ export interface BankEntryReview {
   feasibleTypes: BankEntryType[];
   /** The entry's split lines (empty unless it is split). */
   splitLines: SplitLine[];
+  /** This purchase's card fee lines (they follow its ledger). */
+  feeEntryIds?: number[];
 }
 
 /** What a type change would need, pre-decided by the classifier. */

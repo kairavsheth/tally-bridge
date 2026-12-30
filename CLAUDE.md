@@ -335,8 +335,20 @@ then 1.75 % / 3.5 %, then the other published ones (0.99–3 %); only listed
 rates, so a round annual fee + GST never fits some round purchase. A tie
 between purchases links nothing. Stored in `card_fee_links` (one row per fee
 line, role markup / gst, the rate); a link whose side is deleted no longer
-counts. Shown in the Daybook's source column ("Card fees", both ways). Not
-yet: proposing the purchase's ledger / cross-posting for the fee lines.
+counts. Shown in the Daybook's source column ("Card fees", both ways).
+**Fee lines follow their purchase** on Classify Bank (`Context.card_fee`,
+built by `db::daybook::context`; only a normal or cross-posted purchase, never
+a cash withdrawal or transfer): the counterpart is proposed as the purchase's
+ledger (booked to the same ledger as the expense, not bank charges), a
+cross-posted purchase proposes the same cross-posting and head there
+(`daybook::classify::cross_post_target`, the phone's on-behalf-of wins), and
+the narration "Card fee (1.75%) on {purchase}, ₹4,000.00 on 2 May 2026" /
+"GST on card fee on …" (`CardFeeContext::narration`). Each is a proposal to
+review. A decision or type change on the purchase re-decides its fee lines'
+unreviewed slots (`commands::bank_classify::follow_fees`; a differing value
+becomes a conflict) and the screen re-reads them (`BankEntryReview.
+fee_entry_ids`). Not yet: CGST + SGST billed as two 9 % lines (only one 18 %
+line links).
 
 ### Reconciliation rules (kept-rows-only)
 
