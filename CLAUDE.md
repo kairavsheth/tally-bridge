@@ -1424,9 +1424,16 @@ wire contract in `docs/mobile-protocol/PROTOCOL.md`. Pieces: `sync/` (daemon),
   `confirm_import` (statement period ± 3 days; failures are logged, never fail the
   caller). Per eligible row (unbound / pending / ambiguous / unmatched /
   duplicate): auto-bind when `rank_ledgers` has exactly one hit (never over a
-  removed binding or a phone proposal), route add-on cards to the parent ledger
-  (holder check = company name + add-on ledger, `expense::routing::holder_check`), dedupe across devices
-  (arrival order = rowid), load **free** candidates in SQL
+  removed binding or a phone proposal) in the device's company, else (no hit
+  there) exactly one in another company, on its account number with the
+  bank's name in the ledger name (never a name-only fit) — a joint account is a ledger only in
+  its primary holder's company (`auto_ledger`; the Devices work list offers
+  every company's ledgers) —, route add-on cards to the parent ledger
+  (holder check = the name of the company the add-on ledger is in + the add-on ledger, `expense::routing::holder_check`), dedupe across devices
+  (arrival order = rowid, but a confirmed row comes before every unconfirmed
+  one: a later confirmed copy displaces the standing unconfirmed one,
+  `fold_into` — a joint account's manager answers after another holder's quiet
+  backup arrived; a copy linked to a pushed entry is never displaced), load **free** candidates in SQL
   (`store::entries_for_match(.., MatchFor::Mobile)`: not deleted / pushed /
   mirror, no non-mobile `metadata.expense`, side not already linked; a merged
   contra offers both sides), `match_txn` → `matched` (+ enrichment of confirmed

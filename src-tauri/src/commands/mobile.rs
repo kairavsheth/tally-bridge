@@ -195,9 +195,16 @@ pub async fn mobile_bind_account(
     let conn = guard.as_ref().ok_or_else(locked)?;
     let ledger = cache::ledger_by_guid(conn, &ledger_guid)?
         .ok_or_else(|| Error::InvalidInput("that ledger is not in the cache — refresh the ledgers from Tally".into()))?;
-    let (company_ledgers, _) = cache::read_ledgers(conn, &company, false)?;
-    if !company_ledgers.iter().any(|l| l.guid == ledger.guid) {
-        return Err(Error::InvalidInput("that ledger belongs to another company".into()));
+    // Usually the phone's own company; a joint account held by somebody else
+    // is a ledger only in its primary holder's company.
+    let in_bridge: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM tally_ledgers l JOIN tally_companies c ON c.guid = l.company
+            WHERE l.guid = ?1 AND c.in_bridge = 1)",
+        [&ledger.guid],
+        |r| r.get(0),
+    )?;
+    if !in_bridge {
+        return Err(Error::InvalidInput("that ledger isn't in one of Tally Bridge's companies".into()));
     }
     if !(ledger.is_bank || ledger.link_group == Some(LinkGroupKind::AddonCard)) {
         return Err(Error::InvalidInput("choose a bank, bank-OD or add-on-card ledger".into()));

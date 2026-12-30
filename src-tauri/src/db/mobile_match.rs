@@ -23,7 +23,7 @@ use super::mobile::{binding_of, next_seq};
 use super::store::{self, MatchFor};
 use crate::error::{Error, Result};
 use crate::expense::routing::addon_route;
-use crate::mobile::binding::rank_ledgers;
+use crate::mobile::binding::{rank_ledgers, HitBy};
 use crate::mobile::dedupe::{find_duplicate_of, DedupeKey};
 use crate::mobile::enrich::{plan_enrichment, plan_release, EnrichTxn, EnrichmentPlan, NoOpReason};
 use crate::mobile::matching::{match_txn, MatchContext, MatchOutcome, MatchedOn, TxnFacts};
@@ -437,7 +437,13 @@ struct Route {
 }
 
 fn route_of(conn: &Connection, row: &Row, ledger: &crate::models::TallyLedger) -> Result<Route> {
-    let company_name = super::mobile::company_name(conn, &row.company)?.unwrap_or_default();
+    // The add-on card's holder is the person of the company its ledger is in,
+    // which is the phone's own unless the card was bound across companies.
+    let ledger_company: Option<String> = conn
+        .query_row("SELECT company FROM tally_ledgers WHERE guid = ?1", [&ledger.guid], |r| r.get(0))
+        .optional()?;
+    let company = ledger_company.unwrap_or_else(|| row.company.clone());
+    let company_name = super::mobile::company_name(conn, &company)?.unwrap_or_default();
     let names = [company_name];
     let parent = if ledger.link_group == Some(LinkGroupKind::AddonCard) {
         super::intercompany::parent_card_of(conn, &ledger.guid)?
@@ -450,8 +456,24 @@ fn route_of(conn: &Connection, row: &Row, ledger: &crate::models::TallyLedger) -
     })
 }
 
-fn find_duplicate(conn: &Connection, row: &Row, facts: &Facts, match_ledger: &str) -> Result<Option<String>> {
-    let rowid: i64 = conn.query_row("SELECT rowid FROM mobile_txns WHERE uuid = ?1", [&row.uuid], |r| r.get(0))?;
+/// Sorts after every confirmed copy in [`find_duplicate`]'s order.
+const UNCONFIRMED: i64 = 1 << 40;
+
+/// Whether `row` is a copy of another phone's (or the same phone's mail /
+/// SMS) report of the same payment, and which standing copies are copies of
+/// `row`. The original is the earliest arrival, except that a copy whose
+/// details were confirmed on the phone comes before every unconfirmed one: a
+/// joint account's manager answers before sending, so another holder's quiet
+/// backup arrives first but the manager's answered copy keeps the payment.
+/// A displaced copy is folded into `row` by the caller ([`fold_into`]).
+fn find_duplicate(conn: &Connection, row: &Row, facts: &Facts, match_ledger: &str) -> Result<(Option<String>, Vec<String>)> {
+    let (rowid, confirmed): (i64, bool) = conn.query_row(
+        &format!("SELECT rowid, {CONFIRMED} FROM mobile_txns WHERE uuid = ?1"),
+        [&row.uuid],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let rank = |rowid: i64, confirmed: bool| if confirmed { rowid } else { rowid + UNCONFIRMED };
+    let rowid = rank(rowid, confirmed);
     let key = |uuid: &str,
                device: &str,
                rowid: i64,
@@ -462,7 +484,7 @@ fn find_duplicate(conn: &Connection, row: &Row, facts: &Facts, match_ledger: &st
                source: crate::sync::protocol::TxnSource| DedupeKey {
         uuid: uuid.to_string(),
         device_id: device.to_string(),
-        seq: rowid, // arrival order: the rowid is stable, `seq` is restamped on every change
+        seq: rowid, // arrival order (the rowid is stable, `seq` is restamped on every change), confirmed first
         match_ledger_guid: match_ledger.to_string(),
         amount: facts.amount_paise,
         deposit: facts.direction == crate::sync::protocol::Direction::Cr,
@@ -475,9 +497,11 @@ fn find_duplicate(conn: &Connection, row: &Row, facts: &Facts, match_ledger: &st
     let this = key(&row.uuid, &row.device_id, rowid, &facts.reference, facts.txn_at, true, &None, facts.source);
     let others: Vec<DedupeKey> = conn
         .prepare(
-            "SELECT uuid, device_id, rowid, reference, txn_at, deleted, status, duplicate_of,
-                    json_extract(facts, '$.source') FROM mobile_txns
-              WHERE match_ledger_guid = ?1 AND amount = ?2 AND deposit = ?3 AND uuid != ?4",
+            &format!(
+                "SELECT uuid, device_id, rowid, reference, txn_at, deleted, status, duplicate_of,
+                        json_extract(facts, '$.source'), {CONFIRMED} FROM mobile_txns
+                  WHERE match_ledger_guid = ?1 AND amount = ?2 AND deposit = ?3 AND uuid != ?4"
+            ),
         )?
         .query_map(params![match_ledger, this.amount, this.deposit as i64, row.uuid], |r| {
             let deleted = r.get::<_, i64>(5)? != 0;
@@ -492,7 +516,7 @@ fn find_duplicate(conn: &Connection, row: &Row, facts: &Facts, match_ledger: &st
             Ok(key(
                 &r.get::<_, String>(0)?,
                 &r.get::<_, String>(1)?,
-                r.get(2)?,
+                rank(r.get(2)?, r.get(9)?),
                 &reference,
                 r.get(4)?,
                 !deleted && status != "ignored" && status != "rejected",
@@ -501,7 +525,64 @@ fn find_duplicate(conn: &Connection, row: &Row, facts: &Facts, match_ledger: &st
             ))
         })?
         .collect::<std::result::Result<_, _>>()?;
-    Ok(find_duplicate_of(&this, &others))
+    let original = find_duplicate_of(&this, &others);
+    if original.is_some() {
+        return Ok((original, Vec::new()));
+    }
+    // Standing originals that now come after `row`.
+    let mut displaced = Vec::new();
+    for o in others.iter().filter(|o| o.active && o.duplicate_of.is_none() && o.seq > this.seq) {
+        let mut pool: Vec<DedupeKey> = others.iter().filter(|x| x.uuid != o.uuid).cloned().collect();
+        pool.push(this.clone());
+        if find_duplicate_of(o, &pool).as_deref() == Some(this.uuid.as_str()) {
+            if linked_to_pushed(conn, &o.uuid)? {
+                // Already in Tally: it keeps the payment, `row` folds into it.
+                return Ok((Some(o.uuid.clone()), Vec::new()));
+            }
+            displaced.push(o.uuid.clone());
+        }
+    }
+    Ok((None, displaced))
+}
+
+/// Whether the row is linked to an entry already pushed to Tally. Such a copy
+/// stays the keeper: a pushed entry is never a match candidate, so a later
+/// copy could not take the payment over.
+fn linked_to_pushed(conn: &Connection, uuid: &str) -> Result<bool> {
+    let entry: Option<i64> =
+        conn.query_row("SELECT matched_entry_id FROM mobile_txns WHERE uuid = ?1", [uuid], |r| r.get(0))?;
+    match entry {
+        Some(id) => super::store::entry_push_locked(conn, id),
+        None => Ok(false),
+    }
+}
+
+/// SQL: the row's phone input is confirmed and not deleted.
+const CONFIRMED: &str = "(COALESCE(json_extract(input, '$.reviewState') = 'confirmed', 0)
+    AND COALESCE(json_extract(input, '$.deleted'), 0) = 0)";
+
+/// Make `keeper` the copy that stands for the payment `old` stood for: `old`
+/// lets go of its entry (its enrichment stripped) and, with every copy that
+/// pointed at it, becomes a duplicate of `keeper`.
+fn fold_into(conn: &Connection, old: &str, keeper: &str, now: i64) -> Result<()> {
+    release_link(conn, old, "pending", Some("awaitingStatement"), now)?;
+    let followers: Vec<String> = conn
+        .prepare("SELECT uuid FROM mobile_txns WHERE duplicate_of = ?1 AND uuid != ?2")?
+        .query_map(params![old, keeper], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    for uuid in std::iter::once(old.to_string()).chain(followers) {
+        let Some(r) = load_row(conn, &uuid)? else { continue };
+        let new = NewState {
+            status: "duplicate",
+            reason: None,
+            entry: None,
+            matched_on: None,
+            duplicate_of: Some(keeper.to_string()),
+            match_ledger: r.match_ledger_guid.clone(),
+        };
+        apply_state(conn, &r, &new, now)?;
+    }
+    Ok(())
 }
 
 fn matched_on_str(m: MatchedOn) -> &'static str {
@@ -513,15 +594,54 @@ fn matched_on_str(m: MatchedOn) -> &'static str {
     }
 }
 
-/// Bind an unbound row's account when exactly one of the company's ledgers
-/// fits it. Never over a removed binding or a phone proposal awaiting review.
+/// The one ledger a phone's account tail fits: in the phone's own company,
+/// else, when none of its ledgers fits at all, in exactly one other company.
+/// A joint account is a ledger only in its primary holder's company, so
+/// another holder's phone (a quiet backup, or the manager's own questions)
+/// binds there and its copy folds into the same entry.
+fn auto_ledger(conn: &Connection, company: &str, institution: &str, tail: &str) -> Result<Option<String>> {
+    let (ledgers, _) = super::cache::read_ledgers(conn, company, false)?;
+    let own = rank_ledgers(tail, &ledgers);
+    if !own.hits.is_empty() {
+        return Ok(own.auto);
+    }
+    // Another company's ledger is taken only on a strong signal: its account
+    // number ends in the tail and its name carries the bank's name. A
+    // name-only hit ("HDFC CC 4321") could be a relative's card with the same
+    // last four; that row stays unbound for the Devices work list, which
+    // offers every company's ledgers.
+    let bank = institution.split_whitespace().next().unwrap_or("").to_lowercase();
+    let mut hits = Vec::new();
+    for c in super::cache::read_companies(conn)?.0 {
+        if c.guid == company {
+            continue;
+        }
+        let (ledgers, _) = super::cache::read_ledgers(conn, &c.guid, false)?;
+        for h in rank_ledgers(tail, &ledgers).hits {
+            if h.by == HitBy::Name || bank.is_empty() {
+                continue;
+            }
+            let named = ledgers.iter().any(|l| l.guid == h.guid && l.name.to_lowercase().contains(&bank));
+            if named {
+                hits.push(h);
+            }
+        }
+    }
+    Ok(match hits.as_slice() {
+        [one] => Some(one.guid.clone()),
+        _ => None,
+    })
+}
+
+/// Bind an unbound row's account when exactly one ledger fits it
+/// ([`auto_ledger`]). Never over a removed binding or a phone proposal
+/// awaiting review.
 fn try_auto_bind(conn: &Connection, row: &Row, now: i64) -> Result<Option<(String, AccountKind)>> {
     let (Some(inst), Some(tail)) = (row.institution.as_deref(), row.tail.as_deref()) else { return Ok(None) };
     if binding_of(conn, &row.company, inst, tail, &row.kind)?.is_some() {
         return Ok(None);
     }
-    let (ledgers, _) = super::cache::read_ledgers(conn, &row.company, false)?;
-    let Some(guid) = rank_ledgers(tail, &ledgers).auto else { return Ok(None) };
+    let Some(guid) = auto_ledger(conn, &row.company, inst, tail)? else { return Ok(None) };
     let kind: AccountKind =
         serde_json::from_value(serde_json::Value::String(row.kind.clone())).unwrap_or(AccountKind::Unknown);
     super::mobile::bind_account_only(conn, &row.company, inst, tail, kind, &guid, BindingSource::Auto, now)?;
@@ -558,7 +678,8 @@ fn process_row(conn: &Connection, uuid: &str, now: i64, rebound: &mut Vec<(Strin
 
     // Another device already reported this spend: stop before competing.
     if !txn.foreign_currency {
-        if let Some(original) = find_duplicate(conn, &row, &facts, &route.match_ledger)? {
+        let (original, displaced) = find_duplicate(conn, &row, &facts, &route.match_ledger)?;
+        if let Some(original) = original {
             let new = NewState {
                 status: "duplicate",
                 reason: None,
@@ -568,6 +689,10 @@ fn process_row(conn: &Connection, uuid: &str, now: i64, rebound: &mut Vec<(Strin
                 match_ledger: ml,
             };
             return Ok(Some(apply_state(conn, &row, &new, now)? || changed));
+        }
+        for old in displaced {
+            fold_into(conn, &old, &row.uuid, now)?;
+            changed = true;
         }
     }
 
@@ -1301,6 +1426,138 @@ mod tests {
         assert_eq!(dup.as_deref(), Some(U1));
         assert_eq!(state(&c, U1).2, Some(e));
         assert_eq!(meta(&c, e)["mobile"]["uuid"], U1);
+    }
+
+    /// A second company with no bank ledger of its own, and a phone paired to it.
+    fn other_company_phone(c: &Connection) -> Device {
+        c.execute("INSERT INTO tally_companies (guid, name) VALUES ('co-2', 'Rita Desai')", []).unwrap();
+        let (tok, _) = create_pairing_token(c, "co-2", None, 300, NOW).unwrap();
+        pair_device(c, &tok, "Phone 9", "0.1.0", 1, &format!("{:064x}", 9), NOW).unwrap()
+    }
+
+    fn quiet(uuid: &str) -> Txn {
+        let mut x = t(uuid, 1);
+        x.input.review_state = ReviewState::NeedsDetails;
+        x.input.category_id = None;
+        x
+    }
+
+    fn dup_of(c: &Connection, uuid: &str) -> Option<String> {
+        c.query_row("SELECT duplicate_of FROM mobile_txns WHERE uuid=?1", [uuid], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_joint_account_binds_in_the_primary_holders_company() {
+        let c = db();
+        let d = other_company_phone(&c);
+        let st = stmt(&c, LED, "2026-11-01", "2026-11-30");
+        let e = entry(&c, st, LED, "2026-11-11", 54900, false, "BUNDL TECH");
+        push(&c, &d, t(U1, 1));
+        assert_eq!(state(&c, U1).2, Some(e));
+        let (company, ledger): (String, String) =
+            c.query_row("SELECT company, ledger_guid FROM mobile_accounts", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((company.as_str(), ledger.as_str()), ("co-2", LED));
+        // Two other companies' ledgers fit: nothing is guessed.
+        c.execute("INSERT INTO tally_companies (guid, name) VALUES ('co-3', 'Navin Desai')", []).unwrap();
+        c.execute(
+            "INSERT INTO tally_ledgers (guid, company, name, bank_account_no, is_bank) VALUES ('co-3-b', 'co-3', 'SBI 8890', '8890', 1)",
+            [],
+        )
+        .unwrap();
+        let mut other = t(U2, 1);
+        other.facts.account_tail = Some("8890".into());
+        push(&c, &d, other);
+        assert_eq!(state(&c, U2).0, "unbound");
+    }
+
+    #[test]
+    fn the_managers_answered_copy_keeps_the_payment_over_a_quiet_backup() {
+        let c = db();
+        let manager = pair(&c, 1);
+        let holder = other_company_phone(&c);
+        let st = stmt(&c, LED, "2026-11-01", "2026-11-30");
+        let e = entry(&c, st, LED, "2026-11-10", 54900, false, "A");
+        // The other holder's phone doesn't wait, so its quiet copy is first.
+        push(&c, &holder, quiet(U1));
+        assert_eq!(state(&c, U1).2, Some(e));
+        let mut answered = t(U2, 1);
+        answered.facts.txn_at += 30_000;
+        push(&c, &manager, answered);
+        assert_eq!(state(&c, U2).2, Some(e));
+        assert_eq!(meta(&c, e)["mobile"]["uuid"], U2);
+        assert_eq!(meta(&c, e)["expense"]["category"], "Food");
+        assert_eq!((state(&c, U1).0.as_str(), dup_of(&c, U1).as_deref()), ("duplicate", Some(U2)));
+        // A third copy that came after points at the keeper too, and a rerun changes nothing.
+        let mut third = quiet(U3);
+        third.facts.txn_at += 60_000;
+        push(&c, &pair(&c, 3), third);
+        assert_eq!(dup_of(&c, U3).as_deref(), Some(U2));
+        let r = run_matching(&c, &Scope::Account { company: CO, institution: "HDFC Bank", kind: "creditCard", tail: "4321" }, NOW)
+            .unwrap();
+        assert!(r.changed.is_empty(), "{r:?}");
+        let r = run_matching(&c, &Scope::Uuids(&[U1.to_string(), U2.to_string(), U3.to_string()]), NOW).unwrap();
+        assert!(r.changed.is_empty(), "{r:?}");
+        assert_eq!(state(&c, U2).2, Some(e));
+    }
+
+    #[test]
+    fn a_confirmed_copy_first_keeps_the_payment() {
+        let c = db();
+        let manager = pair(&c, 1);
+        let holder = other_company_phone(&c);
+        let st = stmt(&c, LED, "2026-11-01", "2026-11-30");
+        let e = entry(&c, st, LED, "2026-11-10", 54900, false, "A");
+        push(&c, &manager, t(U1, 1));
+        let mut backup = quiet(U2);
+        backup.facts.txn_at += 30_000;
+        push(&c, &holder, backup);
+        assert_eq!(dup_of(&c, U2).as_deref(), Some(U1));
+        assert_eq!(meta(&c, e)["mobile"]["uuid"], U1);
+    }
+
+    #[test]
+    fn another_companys_ledger_needs_its_number_and_bank_name() {
+        let c = db();
+        let d = other_company_phone(&c);
+        // Same last four only in a ledger's name: maybe a relative's card.
+        c.execute(
+            "INSERT INTO tally_ledgers (guid, company, name, bank_account_no, is_bank) VALUES ('co-1-n', 'co-1', 'HDFC CC 5555', NULL, 1)",
+            [],
+        )
+        .unwrap();
+        let mut by_name = t(U1, 1);
+        by_name.facts.account_tail = Some("5555".into());
+        push(&c, &d, by_name);
+        assert_eq!(state(&c, U1).0, "unbound");
+        // The number fits but the ledger names another bank.
+        c.execute(
+            "INSERT INTO tally_ledgers (guid, company, name, bank_account_no, is_bank) VALUES ('co-1-s', 'co-1', 'SBI Savings', '00007777', 1)",
+            [],
+        )
+        .unwrap();
+        let mut other_bank = t(U2, 1);
+        other_bank.facts.account_tail = Some("7777".into());
+        push(&c, &d, other_bank);
+        assert_eq!(state(&c, U2).0, "unbound");
+        let bound: i64 = c.query_row("SELECT COUNT(*) FROM mobile_accounts", [], |r| r.get(0)).unwrap();
+        assert_eq!(bound, 0);
+    }
+
+    #[test]
+    fn a_copy_linked_to_a_pushed_entry_stays_the_keeper() {
+        let c = db();
+        let manager = pair(&c, 1);
+        let holder = other_company_phone(&c);
+        let st = stmt(&c, LED, "2026-11-01", "2026-11-30");
+        let e = entry(&c, st, LED, "2026-11-10", 54900, false, "A");
+        push(&c, &holder, quiet(U1));
+        assert_eq!(state(&c, U1).2, Some(e));
+        c.execute("UPDATE ledger_entries SET tally_voucher_id = 'V1' WHERE id = ?1", [e]).unwrap();
+        let mut answered = t(U2, 1);
+        answered.facts.txn_at += 30_000;
+        push(&c, &manager, answered);
+        assert_eq!(state(&c, U1).2, Some(e));
+        assert_eq!(dup_of(&c, U2).as_deref(), Some(U1));
     }
 
     fn mail_txn(uuid: &str, rev: i64) -> Txn {
