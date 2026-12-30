@@ -1344,6 +1344,8 @@ pub fn entry_detail(conn: &Connection, entry_id: i64) -> Result<Option<crate::mo
         mobile: mobile_detail(conn, &meta)?,
         account: entry_ref(conn, entry_id)?,
         statement,
+        card_fee_of: crate::db::card_fees::fee_of(conn, entry_id)?,
+        card_fees: crate::db::card_fees::fees_for(conn, entry_id)?,
     }))
 }
 

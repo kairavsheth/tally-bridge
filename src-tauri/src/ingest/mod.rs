@@ -8,6 +8,7 @@
 
 pub mod account;
 pub mod balance;
+pub mod card_fees;
 pub mod cash;
 pub mod contra;
 pub mod dedupe;

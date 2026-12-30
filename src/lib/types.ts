@@ -555,6 +555,25 @@ export interface EntryDetail {
   account?: EntryRef | null;
   /** The statement file it was imported from (null for a generated mirror). */
   statement?: EntryStatementInfo | null;
+  /** A card fee line: the purchase it was billed for. */
+  cardFeeOf?: CardFeeOf | null;
+  /** A card purchase: its markup and GST lines. */
+  cardFees?: CardFee[];
+}
+
+/** A card fee line's purchase (`ingest::card_fees`). */
+export interface CardFeeOf {
+  role: "markup" | "gst";
+  /** The markup rate that fitted, in basis points. */
+  rateBps: number;
+  purchase: EntryRef;
+}
+
+/** One fee line of a card purchase. */
+export interface CardFee {
+  role: "markup" | "gst";
+  rateBps: number;
+  entry: EntryRef;
 }
 
 export interface EntryStatementInfo {

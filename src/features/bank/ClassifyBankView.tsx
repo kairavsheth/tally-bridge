@@ -208,6 +208,9 @@ const saved = savedQueryStore("classifyBank");
 const RECEIPT_LABELS: Record<string, string> = { income: "Income", settlement: "Settlement" };
 
 /** "Received as: Settlement (refund)" from the phone's receipt type, or null. */
+/** A rate in basis points as a percent: 175 → "1.75%". */
+const pct = (bps: number): string => `${(bps / 100).toFixed(2).replace(/\.?0+$/, "")}%`;
+
 const receivedAs = (m: { receiptType: string | null; settlementReason: string | null }): string | null => {
   if (!m.receiptType) return null;
   const type = RECEIPT_LABELS[m.receiptType] ?? m.receiptType;
@@ -3177,6 +3180,29 @@ function BankSourcePanel({
                   </p>
                 </>
               )}
+            </div>
+          )}
+          {(d.cardFeeOf || (d.cardFees && d.cardFees.length > 0)) && (
+            <div class="detail-block">
+              <h4 class="detail-h">Card fees</h4>
+              {d.cardFeeOf && (
+                <p class="hints">
+                  {d.cardFeeOf.role === "markup" ? `Markup (${pct(d.cardFeeOf.rateBps)})` : "GST on the markup"} on the
+                  purchase of {rupee(d.cardFeeOf.purchase.amount)} on {formatDate(d.cardFeeOf.purchase.entryDate)}{" "}
+                  <button type="button" class="link-btn" onClick={() => onOpen(d.cardFeeOf!.purchase.id)} title="Open it (if it is in the list)">
+                    open
+                  </button>
+                </p>
+              )}
+              {d.cardFees?.map((f) => (
+                <p class="hints" key={f.entry.id}>
+                  {f.role === "markup" ? `Markup (${pct(f.rateBps)})` : "GST on the markup"}: {rupee(f.entry.amount)} on{" "}
+                  {formatDate(f.entry.entryDate)}{" "}
+                  <button type="button" class="link-btn" onClick={() => onOpen(f.entry.id)} title="Open it (if it is in the list)">
+                    open
+                  </button>
+                </p>
+              ))}
             </div>
           )}
           {d.reference && <p class="hints">Reference: {d.reference}</p>}

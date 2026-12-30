@@ -627,6 +627,8 @@ async fn confirm_import_run(
             eprintln!("splitwise enrichment failed: {e}");
         }
     }
+    // A card's markup and GST lines, linked to their purchases (never fails the import).
+    db::card_fees::after_statement_import(conn, result.statement_id);
     // Phone transactions waiting for this statement (never fails the import).
     db::mobile_match::after_statement_import(conn, result.statement_id);
     Ok(result)

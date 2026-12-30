@@ -979,6 +979,31 @@ pub struct EntryDetail {
     pub account: Option<EntryRef>,
     /// The statement file it was imported from (None for a generated mirror).
     pub statement: Option<EntryStatementInfo>,
+    /// A card fee line: the purchase it was billed for (`db::card_fees`).
+    pub card_fee_of: Option<CardFeeOf>,
+    /// A card purchase: its markup and GST lines.
+    pub card_fees: Vec<CardFee>,
+}
+
+/// A fee line's purchase (`ingest::card_fees`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardFeeOf {
+    /// "markup" | "gst"
+    pub role: String,
+    /// The markup rate that fitted, in basis points (also on the GST line).
+    pub rate_bps: u32,
+    pub purchase: EntryRef,
+}
+
+/// One fee line of a purchase.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardFee {
+    /// "markup" | "gst"
+    pub role: String,
+    pub rate_bps: u32,
+    pub entry: EntryRef,
 }
 
 /// Which statement file an entry came from, for the source column.
