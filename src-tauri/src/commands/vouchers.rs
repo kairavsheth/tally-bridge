@@ -156,8 +156,9 @@ pub async fn push_vouchers(
     state: State<'_, AppState>,
     cutoff: NaiveDate,
     company: Option<String>,
+    accept_uncovered: Option<Vec<String>>,
 ) -> Result<Vec<VoucherResult>> {
-    let r = push_vouchers_run(state, cutoff, company).await;
+    let r = push_vouchers_run(state, cutoff, company, accept_uncovered.unwrap_or_default()).await;
     crate::telemetry::capture(match &r {
         Ok(v) => crate::telemetry::push_done(
             "bank",
@@ -173,6 +174,7 @@ async fn push_vouchers_run(
     state: State<'_, AppState>,
     cutoff: NaiveDate,
     company: Option<String>,
+    accept_uncovered: Vec<String>,
 ) -> Result<Vec<VoucherResult>> {
     let company = company.as_deref().filter(|c| !c.is_empty());
     // 1. Validate + snapshot under a brief lock; never hold it across the network.
@@ -196,6 +198,23 @@ async fn push_vouchers_run(
         if to_review > 0 {
             return Err(Error::InvalidInput(format!(
                 "cannot push: {to_review} entr(y/ies) up to {cutoff} are still to review on Classify Bank"
+            )));
+        }
+
+        // Month-close check: an account in scope whose statements don't cover
+        // the cutoff pushes only once the user has said so for that account.
+        let summary = store::push_summary(conn, Some(cutoff))?;
+        let unasked: Vec<String> = summary
+            .uncovered
+            .iter()
+            .filter(|u| company.map_or(true, |c| c == u.company))
+            .filter(|u| !accept_uncovered.contains(&u.ledger_guid))
+            .map(|u| u.ledger_name.clone())
+            .collect();
+        if !unasked.is_empty() {
+            return Err(Error::InvalidInput(format!(
+                "cannot push: the statements of {} don't cover {cutoff}; confirm to push anyway",
+                unasked.join(", ")
             )));
         }
 

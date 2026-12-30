@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { DateInput } from "../../components/DateInput";
-import { endOfLastMonthIso, formatDate, formatDateTime, rupee, signedRupee, todayIso } from "../../lib/format";
+import { endOfLastMonthIso, formatDate, formatDateTime, formatRange, rupee, signedRupee, todayIso } from "../../lib/format";
 import { pushSummary, pushVouchers, refreshPushBalances } from "../../lib/ipc";
 import type { QueryItem as BankQueryItem } from "../bank/filterQuery";
 import { requestIntercompanyCheck } from "../../lib/intercompanyMonitor";
-import type { PushAccountStatus, PushSummary, VoucherResult } from "../../lib/types";
+import type { PushAccountStatus, PushSummary, UncoveredAccount, VoucherResult } from "../../lib/types";
 import { useDialogs } from "../../components/dialogs";
 import { companyHue } from "../bank/transactionType";
 import { companyName } from "../../lib/companies";
@@ -78,6 +78,14 @@ function defaultCutoff(s: PushSummary): string {
   const d = ends[0] ?? endOfLastMonthIso();
   const today = todayIso();
   return d > today ? today : d;
+}
+
+/** One account the month-close check names: where its statements stop. */
+function uncoveredLine(u: UncoveredAccount, withCompany: boolean): string {
+  const name = `${u.ledgerName}${u.accountTail ? ` ····${u.accountTail}` : ""}${withCompany ? ` (${companyName(u.company)})` : ""}`;
+  if (u.gap) return `${name}: no statement for ${formatRange(u.gap.after, u.gap.before)}`;
+  if (!u.coveredTo) return `${name}: no statement imported`;
+  return `${name}: statements end ${formatDate(u.coveredTo)}`;
 }
 
 /** Readiness badge for one account; a blocker opens the Daybook on it. */
@@ -191,14 +199,26 @@ export function VouchersView({
       ? summary.companies.find((c) => c.company === company)?.toPush ?? 0
       : summary.totalToPush;
     const scope = company ? ` for ${companyName(company)}` : "";
+    // Month-close check: name every account whose statements don't cover the
+    // date, and push only if the user says so.
+    const uncovered = summary.uncovered.filter((u) => !company || u.company === company);
+    const notClosed = uncovered.length
+      ? `The books up to ${formatDate(cutoff)} aren't complete. ` +
+        `${uncovered.length === 1 ? "This account's statements don't" : "These accounts' statements don't"} cover it:\n` +
+        uncovered.map((u) => `• ${uncoveredLine(u, !company)}`).join("\n") +
+        `\n\nTheir missing entries will be pushed later, when the statement is imported.\n\n`
+      : "";
     const ok = await dialogs.confirm({
-      title: "Create vouchers in Tally",
+      title: uncovered.length ? "Push before the month is closed?" : "Create vouchers in Tally",
       message:
+        notClosed +
         `This will create ${count} voucher${count === 1 ? "" : "s"} in Tally${scope} for every ready ` +
         `entry up to ${formatDate(cutoff)}, in date order.\n\n` +
         `This step CANNOT be undone — once created, vouchers live in Tally. ` +
         `Already-pushed entries are skipped automatically.`,
-      confirmLabel: `Create ${count} voucher${count === 1 ? "" : "s"}`,
+      confirmLabel: uncovered.length
+        ? `Push anyway (${count})`
+        : `Create ${count} voucher${count === 1 ? "" : "s"}`,
       cancelLabel: "Cancel",
       danger: true,
     });
@@ -208,7 +228,7 @@ export function VouchersView({
     setResults(null);
     setError(null);
     try {
-      const res = await pushVouchers(cutoff, company);
+      const res = await pushVouchers(cutoff, company, uncovered.map((u) => u.ledgerGuid));
       setResults(res);
       await load(cutoff); // pushed entries drop out of the summary
       await refreshBalances(cutoff); // Tally's balances now include the push
@@ -412,6 +432,12 @@ export function VouchersView({
             )}
             {cutoff && !summary.readyToPush && summary.totalBlocked === 0 && (
               <span class="push-hint">Nothing to push for this period.</span>
+            )}
+            {cutoff && summary.uncovered.length > 0 && (
+              <span class="push-hint">
+                Not closed: {summary.uncovered.length === 1 ? "1 account's statements don't" : `${summary.uncovered.length} accounts' statements don't`}{" "}
+                cover {formatDate(cutoff)} — you'll be asked before pushing.
+              </span>
             )}
           </div>
         </>

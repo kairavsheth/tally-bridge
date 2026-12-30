@@ -18,6 +18,7 @@ use crate::models::{
     ConfirmExpenseArgs, ConfirmImportArgs, DateGap,
     EntryFilterContext, EntryPage, EntryQuery, ExpenseApplyResult, ExpenseValues, FilterClause,
     ImportSaveResult, LedgerEntryRow, LedgerLite, PushAccountStatus, PushCompanyStatus, PushSummary,
+    UncoveredAccount,
 };
 
 pub fn find_statement_by_hash(conn: &Connection, file_hash: &str) -> Result<Option<i64>> {
@@ -3328,6 +3329,7 @@ pub fn push_summary(conn: &Connection, cutoff: Option<chrono::NaiveDate>) -> Res
         ));
     }
     let total_blocked = total_incomplete + total_potential + total_to_review;
+    let uncovered = cutoff.map(|c| uncovered_accounts(&out, c)).unwrap_or_default();
     Ok(PushSummary {
         cutoff,
         accounts: out,
@@ -3339,8 +3341,49 @@ pub fn push_summary(conn: &Connection, cutoff: Option<chrono::NaiveDate>) -> Res
         total_to_review,
         cross_posting_journals,
         ready_to_push: total_blocked == 0 && total_to_push > 0,
+        uncovered,
         warnings,
     })
+}
+
+/// Days a statement may stop before the cutoff, with nothing left to push in
+/// the account, before the account counts as no longer in use (closed) and
+/// drops out of the month-close check.
+pub const DORMANT_DAYS: i64 = 92;
+
+/// The month-close check (pure): every account whose statements don't cover
+/// `cutoff` — they stop before it, or an unconfirmed gap overlaps the
+/// cutoff's month (1st..cutoff). An account whose statements stopped more
+/// than `DORMANT_DAYS` before, with nothing to push, is taken as closed.
+pub fn uncovered_accounts(accounts: &[PushAccountStatus], cutoff: chrono::NaiveDate) -> Vec<UncoveredAccount> {
+    use chrono::Datelike;
+    let month_start = cutoff.with_day(1).unwrap_or(cutoff);
+    let mut out = Vec::new();
+    for a in accounts {
+        let short = a.statement_to.map_or(true, |to| to < cutoff);
+        let dormant = a.total - a.already_pushed <= 0
+            && a.statement_to.map_or(true, |to| (cutoff - to).num_days() > DORMANT_DAYS);
+        if dormant {
+            continue;
+        }
+        // Missing days are after+1 ..= before-1.
+        let gap = a
+            .coverage_gaps
+            .iter()
+            .find(|g| g.after < cutoff && g.before > month_start)
+            .cloned();
+        if short || gap.is_some() {
+            out.push(UncoveredAccount {
+                company: a.company.clone(),
+                ledger_guid: a.ledger_guid.clone(),
+                ledger_name: a.ledger_name.clone(),
+                account_tail: a.account_tail.clone(),
+                covered_to: a.statement_to,
+                gap,
+            });
+        }
+    }
+    out
 }
 
 /// In-scope entries (active, unpushed, valid, not a potential transfer, on/
@@ -3931,6 +3974,39 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(statement_closing(&conn, "bank-guid-1").unwrap(), Some(130_000));
         assert_eq!(statement_closing(&conn, "no-such-ledger").unwrap(), None);
+    }
+
+    #[test]
+    fn month_close_names_accounts_short_of_the_cutoff() {
+        use crate::models::DateGap;
+        let d = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        let acct = |guid: &str, to: Option<&str>, open: i64| PushAccountStatus {
+            company: "c1".into(),
+            ledger_guid: guid.into(),
+            ledger_name: guid.into(),
+            statement_to: to.map(d),
+            total: open,
+            ..Default::default()
+        };
+        let mut gapped = acct("gapped", Some("2026-11-30"), 0);
+        gapped.coverage_gaps = vec![DateGap { after: d("2026-11-05"), before: d("2026-11-12"), closing_before: None, opening_after: None }];
+        let mut old_gap = acct("old-gap", Some("2026-11-30"), 0);
+        old_gap.coverage_gaps = vec![DateGap { after: d("2026-09-05"), before: d("2026-09-12"), closing_before: None, opening_after: None }];
+        let accounts = vec![
+            acct("covered", Some("2026-12-02"), 3),
+            acct("short", Some("2026-11-17"), 0),
+            gapped,
+            old_gap,
+            // Stopped long ago, nothing to push: a closed account.
+            acct("closed", Some("2026-06-30"), 0),
+            // Stopped long ago but still has entries to push: still counted.
+            acct("stale", Some("2026-06-30"), 2),
+        ];
+        let out = uncovered_accounts(&accounts, d("2026-11-30"));
+        let names: Vec<&str> = out.iter().map(|u| u.ledger_guid.as_str()).collect();
+        assert_eq!(names, ["short", "gapped", "stale"]);
+        assert_eq!(out[0].covered_to, Some(d("2026-11-17")));
+        assert!(out[1].gap.is_some());
     }
 
     #[test]
