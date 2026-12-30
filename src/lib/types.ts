@@ -901,6 +901,8 @@ export interface TradeImportFile {
   aiNotes: string | null;
   /** The fallback was needed but failed / is disabled. */
   aiError: string | null;
+  /** The mailed contract note this file came from (`SourcesContractItem.id`). */
+  sourcesDocId?: string | null;
   duplicate: TradeDuplicate | null;
 }
 
@@ -2350,4 +2352,21 @@ export interface SourcesQueueItem {
   /** Empty when Sources has no reading (locked, or unreadable without one). */
   parts: SourcesQueuePart[];
   readingError: string | null;
+}
+
+/** A mailed contract note waiting on Import trades (`sources_contract_queue`). */
+export interface SourcesContractItem {
+  id: string;
+  /** ready · locked (no password opens it yet) · unreadable */
+  status: "ready" | "locked" | "unreadable";
+  fileName: string;
+  from: string;
+  subject: string;
+  mailedAt: string;
+  memberName: string | null;
+  problems: string[];
+  /** Downloaded: it can be previewed. */
+  hasFile: boolean;
+  /** Why the download failed (tried again later). */
+  fileError: string | null;
 }

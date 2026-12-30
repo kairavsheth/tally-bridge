@@ -430,6 +430,107 @@ pub fn dismiss(conn: &Connection, id: &str, comment: &str) -> Result<()> {
     Ok(())
 }
 
+/// A mailed contract note waiting on Import trades.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContractQueueItem {
+    pub id: String,
+    /// `ready` · `locked` (no password opens it yet) · `unreadable`.
+    pub status: String,
+    pub file_name: String,
+    pub from: String,
+    pub subject: String,
+    pub mailed_at: String,
+    /// Whose mailbox it came to.
+    pub member_name: Option<String>,
+    pub problems: Vec<String>,
+    /// The file is here and can be previewed.
+    pub has_file: bool,
+    /// Why the file couldn't be downloaded yet (tried again later).
+    pub file_error: Option<String>,
+}
+
+/// Whether contract-note bytes with this hash are imported and still stand
+/// (some group not deleted or overwritten).
+fn contract_saved(conn: &Connection, sha: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM trade_imports ti JOIN trade_groups g ON g.import_id = ti.id
+                       WHERE ti.file_hash = ?1 AND g.deleted = 0)",
+        [sha],
+        |r| r.get(0),
+    )?)
+}
+
+/// The contract notes still to import (newest mail first). One imported —
+/// here or picked by hand — leaves the queue; one whose groups were all
+/// deleted or overwritten since comes back.
+pub fn contract_queue(conn: &Connection) -> Result<Vec<ContractQueueItem>> {
+    type Row = (String, String, String, String, String, String, Option<String>, String, Option<String>, Option<String>, String);
+    let rows: Vec<Row> = {
+        let mut st = conn.prepare(
+            "SELECT id, status, file_name, mail_from, subject, mailed_at, member_name, problems, file_sha256, file_error, queue_state
+             FROM sources_docs WHERE kind = 'contractNote' AND queue_state IN ('new', 'imported')
+             ORDER BY mailed_at DESC, received_at DESC",
+        )?;
+        let it = st.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?))
+        })?;
+        it.collect::<rusqlite::Result<_>>()?
+    };
+    let mut out = Vec::new();
+    for (id, status, file_name, from, subject, mailed_at, member_name, problems, sha, file_error, state) in rows {
+        let done = match sha.as_deref() {
+            Some(sha) => contract_saved(conn, sha)?,
+            None => false,
+        };
+        if done != (state == "imported") {
+            let to = if done { "imported" } else { "new" };
+            conn.execute("UPDATE sources_docs SET queue_state = ?2 WHERE id = ?1", params![&id, to])?;
+        }
+        if done {
+            continue;
+        }
+        out.push(ContractQueueItem {
+            id,
+            has_file: sha.is_some() && status != "locked",
+            status,
+            file_name,
+            from,
+            subject,
+            mailed_at,
+            member_name,
+            problems: serde_json::from_str(&problems).unwrap_or_default(),
+            file_error,
+        });
+    }
+    Ok(out)
+}
+
+/// The file name and bytes of a contract note still in the queue.
+pub fn queued_contract(conn: &Connection, id: &str) -> Result<(String, Vec<u8>)> {
+    type Row = (String, String, String, Option<Vec<u8>>, String);
+    let row: Option<Row> = conn
+        .query_row(
+            "SELECT kind, status, file_name, file, queue_state FROM sources_docs WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let (kind, status, file_name, file, state) =
+        row.ok_or_else(|| Error::InvalidInput(format!("mailed contract note {id} is no longer here")))?;
+    if kind != "contractNote" {
+        return Err(Error::InvalidInput("this mailed file is not a contract note".into()));
+    }
+    if state == "dismissed" {
+        return Err(Error::InvalidInput(format!("mailed contract note {file_name} was dismissed")));
+    }
+    if status == "locked" {
+        return Err(Error::InvalidInput(format!("{file_name} is waiting for its password")));
+    }
+    let bytes = file.ok_or_else(|| Error::InvalidInput(format!("{file_name} hasn't been downloaded yet")))?;
+    Ok((file_name, bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,4 +698,35 @@ mod tests {
         assert!(statement_queue(&c).unwrap().is_empty());
         assert!(queued_reading(&c, "8").is_err());
     }
+    // A contract note waits until downloaded, leaves the queue once imported (here or by
+    // hand), and comes back when its groups are deleted.
+    #[test]
+    fn the_contract_note_queue() {
+        let c = conn();
+        let mut d = page().items.remove(0);
+        d.kind = "contractNote".into();
+        d.file_name = "note.pdf".into();
+        upsert_doc(&c, &d, FileState::None, 10).unwrap();
+        let q = contract_queue(&c).unwrap();
+        assert_eq!((q.len(), q[0].has_file), (1, false));
+        assert!(queued_contract(&c, "7").is_err(), "locked");
+        d.status = "ready".into();
+        upsert_doc(&c, &d, FileState::Bytes(b"%PDF-note"), 20).unwrap();
+        assert!(contract_queue(&c).unwrap()[0].has_file);
+        let (name, bytes) = queued_contract(&c, "7").unwrap();
+        assert_eq!((name.as_str(), bytes.as_slice()), ("note.pdf", &b"%PDF-note"[..]));
+
+        let sha = hex(&Sha256::digest(b"%PDF-note"));
+        c.execute("INSERT INTO trade_imports (id, file_name, file_hash) VALUES (1, 'note.pdf', ?1)", [&sha]).unwrap();
+        c.execute("INSERT INTO trade_groups (import_id, broker, investor, trade_date, source_kind) VALUES (1, 'b', 'Navin Desai', '2026-12-01', 'contractNote')", []).unwrap();
+        assert!(contract_queue(&c).unwrap().is_empty(), "imported by hand");
+        let state: String = c.query_row("SELECT queue_state FROM sources_docs", [], |r| r.get(0)).unwrap();
+        assert_eq!(state, "imported");
+        c.execute("UPDATE trade_groups SET deleted = 1, deleted_comment = 'wrong'", []).unwrap();
+        assert_eq!(contract_queue(&c).unwrap().len(), 1, "back once deleted");
+        dismiss(&c, "7", "sample").unwrap();
+        assert!(contract_queue(&c).unwrap().is_empty());
+        assert!(queued_contract(&c, "7").is_err());
+    }
+
 }

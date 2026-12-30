@@ -9,6 +9,7 @@ import type {
   SourcesStatus,
   SourcesSync,
   SourcesQueueItem,
+  SourcesContractItem,
   TradeTool,
   TradeToolCheck,
   StatementAccountGuess,
@@ -400,8 +401,13 @@ export const TRADE_IMPORT_PROGRESS_EVENT = "trade-import-progress";
  * Claude Code fallback) and flag duplicates. Nothing is persisted; the parsed
  * files stay server-side until {@link confirmTradeImport}.
  */
-export function importTradeFiles(paths: string[]): Promise<TradeImportPreview> {
-  return invoke("import_trade_files", { paths });
+export function importTradeFiles(paths: string[], sourcesIds: string[] = []): Promise<TradeImportPreview> {
+  return invoke("import_trade_files", { paths, sourcesIds });
+}
+
+/** Import trades' queue of mailed contract notes; one leaves it once imported. */
+export function sourcesContractQueue(): Promise<SourcesContractItem[]> {
+  return invoke("sources_contract_queue");
 }
 
 /** The resolved command line of a contract-note tool as typed (unsaved);

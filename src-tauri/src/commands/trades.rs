@@ -104,25 +104,44 @@ pub async fn import_trade_files(
     app: AppHandle,
     state: State<'_, AppState>,
     paths: Vec<String>,
+    sources_ids: Option<Vec<String>>,
 ) -> Result<TradeImportPreview> {
-    if paths.is_empty() {
+    let sources_ids = sources_ids.unwrap_or_default();
+    if paths.is_empty() && sources_ids.is_empty() {
         return Err(Error::InvalidInput("select at least one contract note".into()));
     }
     let tools = read_tools(&state)?;
 
+    // The mailed contract notes' bytes, read under a short lock.
+    let mut inputs: Vec<(String, std::io::Result<Vec<u8>>, Option<String>)> = paths
+        .iter()
+        .map(|p| (file_name_of(p), std::fs::read(p), None))
+        .collect();
+    if !sources_ids.is_empty() {
+        let guard = state.db.lock().unwrap();
+        let conn = guard
+            .as_ref()
+            .ok_or_else(|| Error::Auth("database is locked; unlock before importing".into()))?;
+        for id in &sources_ids {
+            let (name, bytes) = crate::sources::queued_contract(conn, id)?;
+            inputs.push((name, Ok(bytes), Some(id.clone())));
+        }
+    }
+
     // Phase 1 — read, parse, reconcile, AI-fix: no lock held (external
     // processes run here).
-    let total = paths.len();
+    let total = inputs.len();
     let mut prepared = Vec::with_capacity(total);
-    for (i, path) in paths.iter().enumerate() {
+    for (i, (file_name, bytes, sources_id)) in inputs.into_iter().enumerate() {
         let progress = |stage: &str| {
-            let file_name = file_name_of(path);
             let _ = app.emit(
                 PROGRESS_EVENT,
-                TradeImportProgress { current: i + 1, total, file_name, stage: stage.into() },
+                TradeImportProgress { current: i + 1, total, file_name: file_name.clone(), stage: stage.into() },
             );
         };
-        prepared.push(prepare_file(path, &tools, &progress).await);
+        let mut p = prepare_file(&file_name, bytes, &tools, &progress).await;
+        p.preview.sources_doc_id = sources_id;
+        prepared.push(p);
     }
 
     // Phase 2 — duplicates (DB + within this selection), under the lock.
@@ -173,14 +192,28 @@ pub async fn import_trade_files(
     Ok(TradeImportPreview { files })
 }
 
+/// Import trades' queue of mailed contract notes (Sources link).
+#[tauri::command]
+pub async fn sources_contract_queue(state: State<'_, AppState>) -> Result<Vec<crate::sources::ContractQueueItem>> {
+    let guard = state.db.lock().unwrap();
+    let conn = guard.as_ref().ok_or_else(|| Error::Auth("database is locked".into()))?;
+    crate::sources::contract_queue(conn)
+}
+
 fn file_name_of(path: &str) -> String {
     Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.into())
 }
 
-/// Read → parse → reconcile → (fallback → re-reconcile) one file.
-async fn prepare_file(path: &str, tools: &Tools, progress: &impl Fn(&str)) -> Prepared {
-    let file_name = file_name_of(path);
-    let p = Path::new(path);
+/// Read → parse → reconcile → (fallback → re-reconcile) one file (picked by
+/// hand, or mailed: only the name's extension is used).
+async fn prepare_file(
+    file_name: &str,
+    read: std::io::Result<Vec<u8>>,
+    tools: &Tools,
+    progress: &impl Fn(&str),
+) -> Prepared {
+    let file_name = file_name.to_string();
+    let p = Path::new(&file_name);
     let format = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let mut preview = TradeImportFile {
         file_name: file_name.clone(),
@@ -195,10 +228,11 @@ async fn prepare_file(path: &str, tools: &Tools, progress: &impl Fn(&str)) -> Pr
         ai_notes: None,
         ai_error: None,
         duplicate: None,
+        sources_doc_id: None,
     };
 
     progress("reading");
-    let bytes = match std::fs::read(path) {
+    let bytes = match read {
         Ok(b) => b,
         Err(e) => {
             preview.error = Some(format!("could not read the file: {e}"));

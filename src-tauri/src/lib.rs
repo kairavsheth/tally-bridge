@@ -87,6 +87,7 @@ pub fn run() {
             commands::import::suggest_sources_account,
             commands::import::preview_sources_statement,
             commands::import::sources_dismiss,
+            commands::trades::sources_contract_queue,
             commands::auth::list_fido_devices,
             commands::auth::setup_database,
             commands::auth::unlock_database,

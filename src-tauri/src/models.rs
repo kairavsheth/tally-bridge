@@ -1498,6 +1498,9 @@ pub struct TradeImportFile {
     /// The fallback was needed but failed / is disabled.
     pub ai_error: Option<String>,
     pub duplicate: Option<TradeDuplicate>,
+    /// The mailed contract note (Sources' id) this file came from.
+    #[serde(default)]
+    pub sources_doc_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
