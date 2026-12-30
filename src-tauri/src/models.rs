@@ -1761,6 +1761,10 @@ pub struct BankEntryReview {
     /// The entry's split lines (empty unless it is split).
     #[serde(default)]
     pub split_lines: Vec<SplitLine>,
+    /// This purchase's card fee lines (`db::card_fees`): they follow its
+    /// ledger, so the screen re-reads them after a decision here.
+    #[serde(default)]
+    pub fee_entry_ids: Vec<i64>,
 }
 
 /// The slots a type change would need, pre-decided by the classifier.

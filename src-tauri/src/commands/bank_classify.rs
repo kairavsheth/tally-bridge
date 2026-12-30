@@ -127,7 +127,8 @@ fn entry_review(conn: &Connection, cache: &mut Cache, id: i64) -> Result<BankEnt
             .collect()
     };
     let split_lines = if l.facts.kind == "split" { db::split::split_lines(conn, id)? } else { Vec::new() };
-    Ok(BankEntryReview { entry: l.row, item, options, partner, feasible_types: feasible, split_lines })
+    let fee_entry_ids = db::card_fees::fees_for(conn, id)?.into_iter().map(|f| f.entry.id).collect();
+    Ok(BankEntryReview { entry: l.row, item, options, partner, feasible_types: feasible, split_lines, fee_entry_ids })
 }
 
 // --- Learning -------------------------------------------------------------------
@@ -460,7 +461,19 @@ fn record_decisions(conn: &mut Connection, cache: &mut Cache, entry_id: i64, mut
     }
     confirm_implicit_type(conn, entry_id)?;
     let mut out = TradeClassifyResult::default();
-    classify_entry(conn, cache, entry_id, false, &mut out)
+    classify_entry(conn, cache, entry_id, false, &mut out)?;
+    follow_fees(conn, cache, entry_id)
+}
+
+/// A purchase's card fee lines follow how it is booked: re-decide their
+/// unreviewed slots (a value they already hold that now differs becomes a
+/// conflict, never an overwrite).
+fn follow_fees(conn: &Connection, cache: &mut Cache, purchase: i64) -> Result<()> {
+    let mut out = TradeClassifyResult::default();
+    for f in db::card_fees::fees_for(conn, purchase)? {
+        classify_entry(conn, cache, f.entry.id, true, &mut out)?;
+    }
+    Ok(())
 }
 
 // --- Bulk ---------------------------------------------------------------------
@@ -1118,7 +1131,8 @@ fn convert(
     }
     let mut out = TradeClassifyResult::default();
     classify_entry(conn, cache, id, false, &mut out)?;
-    confirm_implicit_type(conn, id)
+    confirm_implicit_type(conn, id)?;
+    follow_fees(conn, cache, id)
 }
 
 /// Link two existing entries the importer did not pair (a messy narration) as
@@ -1936,6 +1950,50 @@ mod tests {
             false,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn card_fee_lines_follow_their_purchases_ledger_cross_posting_and_name_it() {
+        let mut conn = setup();
+        // Invented: 4,000.00 abroad, 1.75 % markup 70.00, 18 % GST 12.60.
+        import(&mut conn, "h1", &[("POS FOREIGN STORE", -400_000), ("MARKUP FEE", -7_000), ("IGST ON MARKUP", -1_260)]);
+        let may = |d: u32| chrono::NaiveDate::from_ymd_opt(2026, 5, d).unwrap();
+        db::card_fees::link_range(&conn, "bank-guid-1", may(1), may(31)).unwrap();
+        classify_all(&mut conn);
+        let (p, m, g) = (id_of(&conn, "POS FOREIGN STORE"), id_of(&conn, "MARKUP FEE"), id_of(&conn, "IGST ON MARKUP"));
+        assert_eq!(review(&conn, p).fee_entry_ids, vec![m, g]);
+        // Every fee proposes a narration naming the purchase, whatever its ledger.
+        let narr = slot(&review(&conn, m), "narration").assigned_name.clone().unwrap();
+        assert!(narr.starts_with("Card fee (1.75%) on ") && narr.ends_with(", ₹4,000.00 on 1 May 2026"), "{narr}");
+        let narr = slot(&review(&conn, g), "narration").assigned_name.clone().unwrap();
+        assert!(narr.starts_with("GST on card fee on "), "{narr}");
+
+        // The purchase is booked to Food: both fee lines are proposed there.
+        let mut cache = Cache::default();
+        let d = |slot: &str, id: &str| SlotDecision { slot: slot.into(), label_id: Some(id.into()), label_name: None, via_chip: false };
+        record_decisions(&mut conn, &mut cache, p, vec![d("counterLedger", "food-a")]).unwrap();
+        for fee in [m, g] {
+            let r = review(&conn, fee);
+            let s = slot(&r, "counterLedger");
+            assert_eq!(s.assigned_id.as_deref(), Some("food-a"));
+            assert!(s.reason.as_deref().unwrap_or("").contains("its purchase"), "{:?}", s.reason);
+            assert_eq!(r.entry.debit_ledger_guid.as_deref(), Some("food-a"));
+        }
+
+        // Cross-posted instead: the fees propose the same cross-posting, and
+        // its head there.
+        cross_post(&mut conn, p);
+        let r = review(&conn, m);
+        let t = slot(&r, "type");
+        assert_eq!((t.state.as_deref(), t.assigned_id.as_deref()), (Some("conflict"), Some("crossPosting")));
+        assert_eq!(t.assigned_name.as_deref(), Some("Cross-posting → Company B"));
+        let opts = type_options(&mut conn, &mut Cache::default(), m, "crossPosting", None, None).unwrap();
+        let head = opts.slots.iter().find(|s| s.slot == "crossPostHead").unwrap();
+        assert_eq!(head.assigned_id.as_deref(), Some("exp-b"));
+        // A reviewed value is never touched by the purchase changing again.
+        decide_one(&mut conn, g, "counterLedger", "rent-a", false);
+        record_decisions(&mut conn, &mut cache, p, vec![]).unwrap();
+        assert_eq!(slot(&review(&conn, g), "counterLedger").state.as_deref(), Some("reviewed"));
     }
 
     #[test]

@@ -260,6 +260,35 @@ pub(crate) fn learned_field(field: &str) -> &'static str {
     }
 }
 
+/// A card fee line follows its purchase only when that purchase is a plain
+/// expense or a cross-posting (a cash withdrawal's or a transfer's fee is
+/// not booked like the withdrawal).
+fn fee_follows(ctx: &dc::Context) -> bool {
+    ctx.card_fee.as_ref().is_some_and(|f| matches!(f.purchase_kind.as_str(), "normal" | "crossPosting"))
+}
+
+/// "a card fee (1.75%) on a purchase" / "the GST on a card fee".
+fn fee_what(ctx: &dc::Context) -> String {
+    match ctx.card_fee.as_ref() {
+        Some(f) if f.role == "gst" => "the GST on a card fee".into(),
+        Some(f) => format!("a card fee ({}) on a purchase", dc::percent(f.rate_bps)),
+        None => String::new(),
+    }
+}
+
+/// Put the option `id` first and assign it (a proposal, still to review).
+/// Nothing when it is not an option.
+fn propose(d: &mut learn::knn::Decision, opts: &[Candidate], id: &str, reason: String) {
+    if let Some(c) = opts.iter().find(|o| o.id == id) {
+        let top = scored(c, 1.0);
+        d.suggestions.retain(|s| s.id != c.id);
+        d.suggestions.insert(0, top.clone());
+        d.assigned = Some(top);
+        d.confidence = 0.9;
+        d.reason = reason;
+    }
+}
+
 pub(crate) fn decide(conn: &Connection, cache: &mut Cache, l: &Loaded, def: &SlotDef, scope: &Scope) -> Result<(Verdict, Vec<Candidate>)> {
     let opts = options(conn, cache, l, def, scope)?;
     let field = learned_field(def.field);
@@ -318,12 +347,22 @@ pub(crate) fn decide(conn: &Connection, cache: &mut Cache, l: &Loaded, def: &Slo
                     suggestions.push(scored(c, 0.0));
                 }
             }
-            Verdict {
-                assigned: d.assigned.as_ref().and_then(|a| value_of(&a.id)),
-                suggestions,
-                confidence: d.confidence,
-                reason: d.reason,
+            let mut assigned = d.assigned.as_ref().and_then(|a| value_of(&a.id));
+            let (mut confidence, mut reason) = (d.confidence, d.reason);
+            // A card fee line names its purchase — unless past decisions
+            // already settled on a narration for it.
+            if let Some(f) = l.ctx.card_fee.as_ref().filter(|_| fee_follows(&l.ctx)) {
+                let c = narration_candidate(&f.narration(), &l.row);
+                suggestions.retain(|s| s.id != c.id);
+                suggestions.insert(0, scored(&c, 1.0));
+                suggestions.truncate(5);
+                if assigned.is_none() {
+                    assigned = Some(c);
+                    confidence = 0.9;
+                    reason = format!("{} — names its purchase", fee_what(&l.ctx));
+                }
             }
+            Verdict { assigned, suggestions, confidence, reason }
         }
         _ => {
             let cfg = if def.master == Master::Type { dc::type_config() } else { Config::default() };
@@ -346,37 +385,41 @@ pub(crate) fn decide(conn: &Connection, cache: &mut Cache, l: &Loaded, def: &Slo
                     d.reason = "the phone says this was for this company — not proposing cross-posting".into();
                 }
                 if dc::direct_cash_contra(&l.ctx, &l.facts.kind, &feasible) {
-                    if let Some(c) = opts.iter().find(|o| o.id == "cashContra").cloned() {
-                        let top = scored(&c, 1.0);
-                        d.suggestions.retain(|s| s.id != c.id);
-                        d.suggestions.insert(0, top.clone());
-                        d.assigned = Some(top);
-                        d.confidence = 0.9;
-                        d.reason = "marked as a cash withdrawal on the phone".into();
-                    }
+                    propose(&mut d, &opts, "cashContra", "marked as a cash withdrawal on the phone".into());
                 }
                 if let Some(target) = dc::direct_cross_post(&l.ctx, &l.facts.kind, &feasible, &linked) {
                     let name = cache.company_name(conn, &target)?;
-                    let pick = opts.iter().find(|o| o.id == "crossPosting").cloned();
-                    if let Some(c) = pick {
-                        let top = scored(&c, 1.0);
-                        d.suggestions.retain(|s| s.id != c.id);
-                        d.suggestions.insert(0, top.clone());
-                        d.assigned = Some(top);
-                        d.confidence = 0.9;
-                        d.reason = format!("the phone says this was paid on behalf of {name}");
-                    }
+                    let reason = if l.ctx.on_behalf_of_other().is_some() {
+                        format!("the phone says this was paid on behalf of {name}")
+                    } else {
+                        format!("{} — its purchase was cross-posted to {name}", fee_what(&l.ctx))
+                    };
+                    propose(&mut d, &opts, "crossPosting", reason);
+                } else if fee_follows(&l.ctx) && l.facts.kind == "normal" {
+                    // A fee on a plain purchase stays plain.
+                    propose(&mut d, &opts, "normal", format!("{} — booked like its purchase", fee_what(&l.ctx)));
                 }
             } else if def.field == "crossPostCompany" {
-                if let Some(target) = l.ctx.on_behalf_of_other() {
-                    if let Some(c) = opts.iter().find(|o| o.id == target) {
-                        let top = scored(c, 1.0);
-                        d.suggestions.retain(|s| s.id != c.id);
-                        d.suggestions.insert(0, top.clone());
-                        d.assigned = Some(top);
-                        d.confidence = 0.9;
-                        d.reason = "the phone says this was paid on behalf of this company".into();
+                if let Some(target) = dc::cross_post_target(&l.ctx) {
+                    let reason = if l.ctx.on_behalf_of_other().is_some() {
+                        "the phone says this was paid on behalf of this company".to_string()
+                    } else {
+                        format!("{} — its purchase was cross-posted here", fee_what(&l.ctx))
+                    };
+                    propose(&mut d, &opts, target, reason);
+                }
+            } else if let Some(f) = l.ctx.card_fee.as_ref().filter(|_| fee_follows(&l.ctx)) {
+                // A card fee line is booked to its purchase's ledger
+                // (Kairav: "the same ledger as the expense").
+                let follow = match def.field {
+                    "counterLedger" => f.ledger.as_ref(),
+                    "crossPostHead" if scope.target_company.is_some() && scope.target_company == f.cross_post_company => {
+                        f.cross_post_head.as_ref()
                     }
+                    _ => None,
+                };
+                if let Some((guid, _)) = follow {
+                    propose(&mut d, &opts, guid, format!("{} — booked to its purchase's ledger", fee_what(&l.ctx)));
                 }
             }
             // A slot with a single possible value (one linked pair, one cash

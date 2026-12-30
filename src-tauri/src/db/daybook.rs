@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::daybook::classify::{self, Context, EntryFacts, ExpenseContext, Feasibility, MobileContext, DOMAIN};
+use crate::daybook::classify::{self, CardFeeContext, Context, EntryFacts, ExpenseContext, Feasibility, MobileContext, DOMAIN};
 use crate::daybook::narration::{self, Fields};
 use crate::error::Result;
 use crate::models::{BankReviewItem, LedgerEntryRow};
@@ -180,7 +180,32 @@ pub fn context(conn: &Connection, e: &LedgerEntryRow) -> Result<Context> {
         given_name,
         on_behalf_of,
         mobile,
+        card_fee: card_fee(conn, e.id)?,
     })
+}
+
+/// A card fee line's purchase as it is booked now (`db::card_fees`).
+fn card_fee(conn: &Connection, entry_id: i64) -> Result<Option<CardFeeContext>> {
+    let Some(of) = super::card_fees::fee_of(conn, entry_id)? else { return Ok(None) };
+    let Some(p) = store::get_entry(conn, of.purchase.id)? else { return Ok(None) };
+    let f = facts(conn, &p)?;
+    let statement = p.statement_narration.clone().unwrap_or_default();
+    let label = [Some(p.narration.trim().to_string()), narration::parse(&statement).counterparty, Some(statement.trim().to_string())]
+        .into_iter()
+        .flatten()
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or_default();
+    Ok(Some(CardFeeContext {
+        role: of.role,
+        rate_bps: of.rate_bps,
+        purchase_date: p.entry_date,
+        purchase_amount: p.amount,
+        purchase_label: label,
+        ledger: (f.kind == "normal").then(|| f.open_ledger.clone()).flatten(),
+        cross_post_company: f.mirror_company.clone(),
+        cross_post_head: f.mirror_head.clone(),
+        purchase_kind: f.kind,
+    }))
 }
 
 /// What the phone said about an entry: `metadata.mobile.givenName` and
