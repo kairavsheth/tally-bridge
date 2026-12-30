@@ -618,8 +618,6 @@ fn fresh_status(facts: &Facts, input: &Input, bound: bool) -> (&'static str, Opt
         ("ignored", None)
     } else if facts.account_tail.is_none() || facts.institution.is_none() {
         ("ignored", Some("noBankSide"))
-    } else if facts.currency_or_default() != "INR" {
-        ("unmatched", Some("foreignCurrency"))
     } else if !bound {
         ("unbound", Some("accountUnbound"))
     } else {
@@ -1546,16 +1544,18 @@ mod tests {
         apply_txn_page(&c, &d, &[txn_n(&uuid_n(1), 1), cash, fx, del], &[], NOW).unwrap();
         assert_eq!(status_of(&c, &uuid_n(1)).0, "unbound");
         assert_eq!(status_of(&c, &uuid_n(2)), ("ignored".into(), Some("noBankSide".into()), 1));
-        assert_eq!(status_of(&c, &uuid_n(3)).1.as_deref(), Some("foreignCurrency"));
+        // Another currency binds and waits like any row (matched on the INR line later).
+        assert_eq!(status_of(&c, &uuid_n(3)).1.as_deref(), Some("accountUnbound"));
         assert_eq!(status_of(&c, &uuid_n(4)).0, "ignored");
 
         // Binding the account moves the unbound row to pending and stamps it.
         let before = current_seq(&c).unwrap();
         bind_account(&c, CO, "HDFC Bank", "4321", AccountKind::CreditCard, LEDGER, BindingSource::Desktop, NOW).unwrap();
         assert_eq!(status_of(&c, &uuid_n(1)).0, "pending");
+        assert_eq!(status_of(&c, &uuid_n(3)).0, "pending");
         let ch = changes_since(&c, &d, before, 200).unwrap();
-        assert_eq!(ch.changes.len(), 1);
-        assert_eq!(ch.changes[0].ledger_guid.as_deref(), Some(LEDGER));
+        assert_eq!(ch.changes.len(), 2);
+        assert!(ch.changes.iter().all(|x| x.ledger_guid.as_deref() == Some(LEDGER)));
         // A new push for a bound account is pending straight away.
         apply_txn_page(&c, &d, &[txn_n(&uuid_n(5), 1)], &[], NOW).unwrap();
         assert_eq!(status_of(&c, &uuid_n(5)).0, "pending");

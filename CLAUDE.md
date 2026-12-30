@@ -1345,8 +1345,12 @@ wire contract in `docs/mobile-protocol/PROTOCOL.md`. Pieces: `sync/` (daemon),
   mirror, no non-mobile `metadata.expense`, side not already linked; a merged
   contra offers both sides), `match_txn` → `matched` (+ enrichment of confirmed
   input onto `metadata.expense`/`metadata.mobile`, `applied_rev`), `ambiguous`
-  (tie), `pending` or `unmatched` (statement coverage ≥ 3 days past), foreign
-  currency `unmatched`. A changed row gets a new `seq`. A later rev: matcher facts
+  (tie), `pending` or `unmatched` (statement coverage ≥ 3 days past). A row in
+  another currency (`mobile::matching::fx_tiers`) is matched to the INR line on
+  the same side from 1 day before to 5 after: the narration printing the code +
+  foreign amount (`foreignAmount`), else the one line within −3 %/+6 % of the
+  phone's reference-rate estimate `facts.fx` (`fxBand`); none once the statement
+  covers the 5 days → `unmatched` `foreignCurrency`. A changed row gets a new `seq`. A later rev: matcher facts
   changed → release (strip enrichment) then re-match; input only → re-sync
   enrichment (un-confirmed removes it, link stays); notExpense / deleted → release,
   `ignored`. Re-classifying after enrichment is implemented

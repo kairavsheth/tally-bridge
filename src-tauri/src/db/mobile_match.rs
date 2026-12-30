@@ -508,6 +508,8 @@ fn matched_on_str(m: MatchedOn) -> &'static str {
     match m {
         MatchedOn::Reference => "reference",
         MatchedOn::Window => "rows",
+        MatchedOn::ForeignAmount => "foreignAmount",
+        MatchedOn::FxBand => "fxBand",
     }
 }
 
@@ -1398,6 +1400,44 @@ mod tests {
         // A newer rev with the same facts keeps the dismissal.
         push(&c, &d, { let mut y = t(U2, 2); y.facts.amount_paise = 11100; y.facts.txn_at += 10 * 60_000; y });
         assert_eq!(state(&c, U2).0, "ignored");
+    }
+
+    /// USD 14.99 (invented), the phone's estimate arriving on rev 2.
+    fn usd(uuid: &str, rev: i64, est: Option<i64>) -> Txn {
+        let mut x = t(uuid, rev);
+        x.facts.currency = Some("USD".into());
+        x.facts.amount_paise = 1_499;
+        x.facts.fx = est.map(|inr_paise| crate::sync::protocol::FxEstimate { inr_paise, rate_date: "2026-11-09".into() });
+        x
+    }
+
+    #[test]
+    fn foreign_payment_waits_for_its_estimate_then_matches_the_band() {
+        let c = db();
+        let d = pair(&c, 1);
+        let st = stmt(&c, LED, "2026-11-01", "2026-11-11");
+        let purchase = entry(&c, st, LED, "2026-11-11", 123_950, false, "EXAMPLE APP");
+        entry(&c, st, LED, "2026-11-11", 2_169, false, "MARKUP FEE");
+        // No estimate, nothing printed, statement not past the window: waiting.
+        push(&c, &d, usd(U1, 1, None));
+        assert_eq!(state(&c, U1), ("pending".into(), Some("awaitingStatement".into()), None, None));
+        // The estimate arrives: the purchase line, not the fee.
+        push(&c, &d, usd(U1, 2, Some(120_000)));
+        assert_eq!(state(&c, U1).2, Some(purchase));
+        let on: String = c.query_row("SELECT matched_on FROM mobile_txns", [], |r| r.get(0)).unwrap();
+        assert_eq!(on, "fxBand");
+        // A later estimate outside the band releases the link (a matcher-facts change).
+        push(&c, &d, usd(U1, 3, Some(200_000)));
+        assert_eq!(state(&c, U1).2, None);
+    }
+
+    #[test]
+    fn foreign_payment_unmatched_once_the_statement_is_past() {
+        let c = db();
+        let d = pair(&c, 1);
+        stmt(&c, LED, "2026-11-01", "2026-11-30");
+        push(&c, &d, usd(U1, 1, Some(120_000)));
+        assert_eq!(state(&c, U1), ("unmatched".into(), Some("foreignCurrency".into()), None, None));
     }
 
     #[test]
