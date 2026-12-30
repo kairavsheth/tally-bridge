@@ -22,6 +22,11 @@
         "markupPaise": 961,
         "gstPaise": 173,
         "rateBps": 175
+      },
+      "cardRefund": {
+        "refundPaise": 20000,
+        "markupPaise": 350,
+        "gstPaise": 63
       }
     },
     {

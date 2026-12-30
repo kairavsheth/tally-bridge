@@ -1460,6 +1460,31 @@ mod tests {
     }
 
     #[test]
+    fn a_matched_payment_reports_its_card_refund_to_the_phone() {
+        let c = db();
+        let d = pair(&c, 1);
+        let st = stmt(&c, LED, "2026-11-01", "2026-11-30");
+        let purchase = entry(&c, st, LED, "2026-11-11", 54900, false, "EXAMPLE STORE");
+        push(&c, &d, t(U1, 1));
+        assert_eq!(state(&c, U1).2, Some(purchase));
+        let before = crate::db::mobile::changes_since(&c, &d, 0, 200).unwrap();
+        assert_eq!(before.changes[0].card_refund, None);
+        // A part refund two weeks later (invented figures); a bill payment never links.
+        let refund = entry(&c, st, LED, "2026-11-25", 20_000, true, "REFUND EXAMPLE STORE");
+        entry(&c, st, LED, "2026-11-26", 54900, true, "PAYMENT RECEIVED EXAMPLE STORE");
+        crate::db::card_refunds::link_range(&c, LED, "2026-11-01".parse().unwrap(), "2026-11-30".parse().unwrap()).unwrap();
+        let ch = crate::db::mobile::changes_since(&c, &d, before.next_since, 200).unwrap();
+        assert_eq!(ch.changes.len(), 1, "linking re-stamps the phone's row");
+        let r = ch.changes[0].card_refund.clone().unwrap();
+        assert_eq!((r.refund_paise, r.markup_paise, r.gst_paise), (20_000, 0, 0));
+        // The refund line is deleted: re-stamped, the refund is gone.
+        crate::db::store::soft_delete(&c, refund, "wrong line").unwrap();
+        let after = crate::db::mobile::changes_since(&c, &d, ch.next_since, 200).unwrap();
+        assert_eq!(after.changes.len(), 1);
+        assert_eq!(after.changes[0].card_refund, None);
+    }
+
+    #[test]
     fn foreign_payment_unmatched_once_the_statement_is_past() {
         let c = db();
         let d = pair(&c, 1);
