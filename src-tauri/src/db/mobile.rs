@@ -984,6 +984,7 @@ pub fn changes_since(conn: &Connection, device: &Device, since: i64, limit: usiz
                 applied_rev: r.get(5)?,
                 ledger_guid: r.get(6)?,
                 duplicate_of: r.get(7)?,
+                card_fees: None,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -993,10 +994,19 @@ pub fn changes_since(conn: &Connection, device: &Device, since: i64, limit: usiz
     for c in rows.iter_mut() {
         if let Some(er) = &c.entry_ref {
             c.locked = super::store::entry_push_locked(conn, er.entry_id)?;
+            c.card_fees = card_fees(conn, er.entry_id)?;
         }
     }
     let next_since = rows.last().map(|c| c.seq).unwrap_or(since);
     Ok(ChangesResponse { changes: rows, next_since, has_more, server_time: server_now() })
+}
+
+/// The live fee lines linked to a matched entry, summed by role.
+fn card_fees(conn: &Connection, entry_id: i64) -> Result<Option<CardFees>> {
+    let fees = super::card_fees::fees_for(conn, entry_id)?;
+    let sum = |role: &str| fees.iter().filter(|f| f.role == role).map(|f| f.entry.amount).sum::<i64>();
+    let Some(rate_bps) = fees.iter().find(|f| f.role == "markup").map(|f| f.rate_bps) else { return Ok(None) };
+    Ok(Some(CardFees { markup_paise: sum("markup"), gst_paise: sum("gst"), rate_bps }))
 }
 
 /// Companies have no seq of their own in `tally_companies`: a digest of the
