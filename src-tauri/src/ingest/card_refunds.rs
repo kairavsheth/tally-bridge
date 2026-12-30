@@ -9,7 +9,13 @@
 //!   withdrawal of **at least** its amount whose payee shares a name word
 //!   with it ("AMAZON" in both); the purchase of the same amount wins, else
 //!   the only one that fits; a tie links nothing. A payee is always needed:
-//!   a bill payment of a purchase's amount is not a refund.
+//!   a bill payment of a purchase's amount is not a refund. A deposit that
+//!   reads like a bill payment (payment received, NEFT, netbanking, BBPS …)
+//!   or a reward (cashback, reward points, waiver …) is never a refund, and
+//!   a bank's name is never the shared word ("HDFC LIFE" vs "HDFC
+//!   NETBANKING").
+//! - each purchase is refunded **once**: a refund paid in two parts links
+//!   only the first part; the second is left for the user.
 //! - a **markup refund** is a deposit dated up to [`FEE_DAYS`] after the
 //!   refund that is the purchase's markup rate of the refund (to within a
 //!   paisa), when the purchase has a linked markup; a **GST refund** is 18 %
@@ -32,7 +38,27 @@ const NOISE: &[&str] = &[
     "refund", "refunds", "rfnd", "reversal", "reversed", "rev", "credit", "cr", "dr", "purchase", "pos", "upi", "ecom",
     "online", "txn", "transaction", "payment", "card", "merchant", "markup", "fee", "gst", "igst", "int", "intl",
     "international", "domestic", "dcc", "www", "com", "in", "pvt", "ltd", "india",
+    // Banks and card issuers: a bank's name shared by a bill payment and a
+    // purchase ("HDFC LIFE") says nothing about the merchant.
+    "bank", "hdfc", "hdfcbank", "icici", "sbi", "sbicard", "axis", "kotak", "bob", "bobcard", "baroda", "yes", "idfc",
+    "first", "indusind", "rbl", "hsbc", "citi", "amex", "american", "express", "pnb", "canara", "union", "federal",
+    "aubank",
 ];
+
+/// Words that make a deposit a bill payment or a reward, never a refund.
+const NOT_REFUND: &[&str] = &[
+    "thank", "thanks", "netbanking", "netbank", "neft", "imps", "rtgs", "bbps", "autopay", "autodebit", "billdesk",
+    "cashback", "cashbk", "reward", "rewards", "points", "bonus", "waiver", "waived",
+];
+
+/// Phrases (lowercase) that make a deposit a bill payment, never a refund.
+const NOT_REFUND_PHRASES: &[&str] = &["payment received", "payment recd", "upi collect", "bill payment"];
+
+fn not_a_refund(narration: &str) -> bool {
+    let low = narration.to_lowercase();
+    NOT_REFUND_PHRASES.iter().any(|p| low.contains(p))
+        || crate::learn::clean::keywords(narration).iter().any(|w| NOT_REFUND.contains(&w.as_str()))
+}
 
 /// One line on the card's ledger.
 #[derive(Debug, Clone)]
@@ -85,6 +111,9 @@ pub fn find(deposits: &[Line], purchases: &[Purchase]) -> Vec<RefundLink> {
     let taken = |out: &Vec<RefundLink>, id: i64| out.iter().any(|l| l.entry == id);
     // Refunds first.
     for d in &deps {
+        if not_a_refund(&d.payee) {
+            continue;
+        }
         let fit: Vec<&Purchase> = purchases
             .iter()
             .filter(|p| {
@@ -181,7 +210,7 @@ mod tests {
             line(10, "2026-05-20", 120_000, "CLOUDBOX REFUND"),
             line(11, "2026-05-22", 4_200, "MARKUP FEE REVERSAL"),
             line(12, "2026-05-22", 756, "IGST REVERSAL"),
-            line(13, "2026-05-22", 4_200, "CASHBACK"), // a second fit: the markup refund is ambiguous
+            line(13, "2026-05-22", 4_200, "CLOUDBOX"), // a second fit: the markup refund is ambiguous
         ];
         let got = find(&ds, &ps);
         assert_eq!(got, vec![RefundLink { entry: 10, purchase: 1, role: "refund" }]);
@@ -191,5 +220,24 @@ mod tests {
             got.iter().map(|l| (l.entry, l.role)).collect::<Vec<_>>(),
             vec![(10, "refund"), (11, "markup"), (12, "gst")]
         );
+    }
+
+    #[test]
+    fn a_bill_payment_or_a_reward_is_never_a_refund() {
+        let ps = [purchase(1, "2026-05-02", 2_000_000, "HDFC LIFE INSURANCE", None)];
+        assert!(find(&[line(10, "2026-05-20", 500_000, "PAYMENT RECEIVED HDFC NETBANKING")], &ps).is_empty());
+        assert!(find(&[line(10, "2026-05-20", 500_000, "HDFC BANK")], &ps).is_empty()); // bank name only
+        assert!(find(&[line(10, "2026-05-20", 500_000, "NEFT HDFC0001234 INSURANCE")], &ps).len() == 0);
+        let shop = [purchase(1, "2026-05-02", 500_000, "SHOPKART", None)];
+        assert!(find(&[line(10, "2026-05-20", 500_000, "CASHBACK ON SHOPKART")], &shop).is_empty());
+        assert!(find(&[line(10, "2026-05-20", 50_000, "SHOPKART REWARD POINTS")], &shop).is_empty());
+        assert_eq!(find(&[line(10, "2026-05-20", 500_000, "SHOPKART REFUND")], &shop).len(), 1);
+    }
+
+    #[test]
+    fn a_refund_in_two_parts_links_only_the_first() {
+        let ps = [purchase(1, "2026-05-02", 500_000, "SHOPKART", None)];
+        let ds = [line(10, "2026-05-20", 200_000, "SHOPKART RFND"), line(11, "2026-05-25", 300_000, "SHOPKART RFND")];
+        assert_eq!(find(&ds, &ps), vec![RefundLink { entry: 10, purchase: 1, role: "refund" }]);
     }
 }

@@ -359,9 +359,11 @@ SGST billed as two 9 % lines (only one 18 % line links).
 `0012_card_refund_links.sql`, run by `confirm_import` after the fee lines): a
 refund is a deposit on the card up to 90 days after a withdrawal of at least
 its amount whose payee shares a name word with it (refund / reversal / fee …
-words ignored, so a bill payment never fits); the same-amount purchase wins,
+words and bank names ignored; a deposit reading like a bill payment — payment
+received, NEFT, netbanking, BBPS … — or a reward — cashback, points, waiver —
+is never a refund); the same-amount purchase wins,
 else the only one that fits, a tie links nothing, each purchase is refunded
-once. On a purchase with a linked markup, a deposit within 10 days that is
+once (a refund in two parts links only the first). On a purchase with a linked markup, a deposit within 10 days that is
 that rate of the refund is the **card fee refund**, and 18 % of it a day apart
 the **GST refund**. Refund lines follow their purchase on Classify Bank
 exactly like fee lines (`CardFeeContext.role` = `refund` / `refundMarkup` /

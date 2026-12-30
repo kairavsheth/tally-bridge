@@ -140,7 +140,8 @@ fn wire_role(role: &str) -> String {
 fn markup_bps(conn: &Connection, purchase: i64) -> Result<u32> {
     Ok(conn
         .query_row(
-            "SELECT rate_bps FROM card_fee_links WHERE purchase_entry_id = ?1 AND role = 'markup'",
+            "SELECT f.rate_bps FROM card_fee_links f JOIN ledger_entries m ON m.id = f.entry_id AND m.deleted = 0
+              WHERE f.purchase_entry_id = ?1 AND f.role = 'markup'",
             [purchase],
             |r| r.get::<_, u32>(0),
         )
