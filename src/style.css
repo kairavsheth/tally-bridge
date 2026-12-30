@@ -5398,3 +5398,46 @@ button.push-card.link:disabled {
 .rp-tag.st-needs-ledger { background: #fde4e1; color: #8a1c10; }
 .rp-tag.st-done { background: #e2f3e6; color: #1f6a35; }
 .rp-narration { font-size: 12px; color: #56636a; }
+
+/* Import statement: the queue of mailed statements. */
+.mailed-queue {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #fafbfc;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+}
+.mailed-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 6px;
+  font-size: 14px;
+}
+.mailed-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 6px 0;
+  border-top: 1px solid var(--line);
+}
+.mailed-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+.mailed-file {
+  font-weight: 600;
+}
+.mailed-problems {
+  width: 100%;
+  margin: 0;
+  color: #9a3412;
+}
+.file-btn.mailed-name {
+  display: inline-block;
+  cursor: default;
+}

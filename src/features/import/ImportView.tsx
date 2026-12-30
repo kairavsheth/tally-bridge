@@ -11,7 +11,9 @@ import {
   fetchLedgers,
   getEntry,
   importStatement,
+  previewSourcesStatement,
   reevaluateBalance,
+  suggestSourcesAccount,
   suggestStatementAccount,
 } from "../../lib/ipc";
 import type {
@@ -83,6 +85,7 @@ export function ImportView({
   path,
   onPickMany,
   preset,
+  mailed,
 }: {
   onSaved?: (fileHash: string) => void;
   embedded?: boolean;
@@ -93,6 +96,9 @@ export function ImportView({
   /** Review an already-built preview instead of a file (Bank › Passbook
    *  entry): no file / account pickers, the same grid, checks and save. */
   preset?: { preview: ImportPreview; onBack: () => void };
+  /** One account of a mailed statement from the queue (Sources' reading):
+   *  the account is suggested from it, the same checks and save follow. */
+  mailed?: { id: string; part: number; label: string };
 } = {}) {
   const dialogs = useDialogs();
   const [companies, setCompanies] = useState<TallyCompany[]>([]);
@@ -235,6 +241,41 @@ export function ImportView({
   }, [path]);
 
   useEffect(() => {
+    if (mailed) loadMailed(mailed.id, mailed.part);
+  }, [mailed?.id, mailed?.part]);
+
+  /** A mailed statement: the file says which account when it can; else the
+   *  mailbox owner's company is preselected (the ledger left to pick). */
+  const loadMailed = async (id: string, part: number) => {
+    setFilePath(`mailed:${id}#${part}`);
+    setPreview(null);
+    setSaved(null);
+    setError(null);
+    setGuess(null);
+    setGuessing(true);
+    try {
+      const g = await suggestSourcesAccount(id, part);
+      setGuess(g);
+      const top = g.suggestions[0];
+      if (top && g.sure) {
+        setCompany(top.company);
+        setLedgerGuid(top.ledgerGuid);
+      } else if (g.memberCompany) {
+        setCompany(g.memberCompany);
+        const only = g.suggestions.filter((s) => s.company === g.memberCompany);
+        setLedgerGuid(only.length === 1 ? only[0].ledgerGuid : "");
+      } else if (top) {
+        setCompany(top.company);
+        setLedgerGuid("");
+      }
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setGuessing(false);
+    }
+  };
+
+  useEffect(() => {
     if (!preset) return;
     setPreview(preset.preview);
     setDecisions(preset.preview.rows.map((r) => ({ skip: r.skip, comment: "", clearTransfer: false })));
@@ -285,7 +326,9 @@ export function ImportView({
     setSaved(null);
     setDrawer(null);
     try {
-      const p = await importStatement(filePath, company, ledgerGuid);
+      const p = mailed
+        ? await previewSourcesStatement(mailed.id, mailed.part, company, ledgerGuid)
+        : await importStatement(filePath, company, ledgerGuid);
       setPreview(p);
       setDecisions(p.rows.map((r) => ({ skip: r.skip, comment: "", clearTransfer: false })));
       setActiveRow(0);
@@ -576,6 +619,7 @@ export function ImportView({
         periodFrom: preview.periodFrom,
         periodTo: preview.periodTo,
         suggestedLedgerGuid: guess?.suggestions[0]?.ledgerGuid ?? null,
+        sourcesDocId: mailed?.id ?? null,
         rows,
       });
       setSaved(result);
@@ -661,7 +705,7 @@ export function ImportView({
     return () => window.removeEventListener("keydown", onKey);
   }, [preview, saved]);
 
-  const fileName = filePath ? filePath.split(/[\\/]/).pop() : null;
+  const fileName = mailed ? mailed.label : filePath ? filePath.split(/[\\/]/).pop() : null;
   const companyOptions = companies.map((c) => ({ value: c.guid, label: c.name }));
   const ledgerOptions = ledgers.map((l) => ({
     value: l.guid,
@@ -677,10 +721,16 @@ export function ImportView({
       {!preset && (
       <div class="import-inputs">
         <div class="field">
-          <label>Statement file</label>
-          <button type="button" class="file-btn" onClick={pickFile} autoFocus>
-            {fileName ?? "Choose file…"}
-          </button>
+          <label>{mailed ? "Mailed statement" : "Statement file"}</label>
+          {mailed ? (
+            <span class="file-btn mailed-name" title="Read by Sources from the mail">
+              {fileName}
+            </span>
+          ) : (
+            <button type="button" class="file-btn" onClick={pickFile} autoFocus>
+              {fileName ?? "Choose file…"}
+            </button>
+          )}
           {guessing && <span class="cache-note">Reading the account from the file…</span>}
         </div>
 

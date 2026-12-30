@@ -8,6 +8,7 @@ import type {
   TelemetryStatus,
   SourcesStatus,
   SourcesSync,
+  SourcesQueueItem,
   TradeTool,
   TradeToolCheck,
   StatementAccountGuess,
@@ -265,6 +266,31 @@ export function importStatement(
 /** Suggest the company · bank ledger a statement file belongs to. */
 export function suggestStatementAccount(path: string): Promise<StatementAccountGuess> {
   return invoke("suggest_statement_account", { path });
+}
+
+/** Import statement's queue of mailed statements (from Sources). */
+export function sourcesStatementQueue(): Promise<SourcesQueueItem[]> {
+  return invoke("sources_statement_queue");
+}
+
+/** Suggest the company · bank ledger of one account of a mailed statement. */
+export function suggestSourcesAccount(id: string, part: number): Promise<StatementAccountGuess> {
+  return invoke("suggest_sources_account", { id, part });
+}
+
+/** The reconciled preview of one account of a mailed statement. */
+export function previewSourcesStatement(
+  id: string,
+  part: number,
+  company: string,
+  bankLedgerGuid: string
+): Promise<ImportPreview> {
+  return invoke("preview_sources_statement", { id, part, company, bankLedgerGuid });
+}
+
+/** Take a mailed file off its queue (a reason is required). */
+export function sourcesDismiss(id: string, comment: string): Promise<void> {
+  return invoke("sources_dismiss", { id, comment });
 }
 
 export function confirmImport(args: ConfirmImportArgs): Promise<ImportSaveResult> {

@@ -751,6 +751,10 @@ pub struct ConfirmImportArgs {
     /// chosen one is taught to the statement-account learner either way.
     #[serde(default)]
     pub suggested_ledger_guid: Option<String>,
+    /// Saved from Import statement's queue of mailed statements: the queued
+    /// file (`sources_docs.id`) leaves the queue once every account is in.
+    #[serde(default)]
+    pub sources_doc_id: Option<String>,
     pub rows: Vec<ConfirmRow>,
 }
 
@@ -765,6 +769,10 @@ pub struct StatementAccountGuess {
     pub suggestions: Vec<AccountSuggestion>,
     /// The best is sure enough to preselect.
     pub sure: bool,
+    /// A mailed statement: the company of the mailbox it came to (a hint,
+    /// preselected only when the file itself says nothing sure).
+    #[serde(default)]
+    pub member_company: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -336,6 +336,8 @@ export interface ConfirmImportArgs {
   periodTo: string | null;
   /** The ledger the screen suggested for the file (taught either way). */
   suggestedLedgerGuid?: string | null;
+  /** Saved from the queue of mailed statements (`SourcesQueueItem.id`). */
+  sourcesDocId?: string | null;
   rows: ConfirmRow[];
 }
 
@@ -346,6 +348,8 @@ export interface StatementAccountGuess {
   suggestions: AccountSuggestion[];
   /** The best is sure enough to preselect. */
   sure: boolean;
+  /** A mailed statement: the company of the mailbox it came to (a hint). */
+  memberCompany?: string | null;
 }
 
 export interface AccountSuggestion {
@@ -2317,4 +2321,33 @@ export interface SourcesStatus {
 export interface SourcesSync {
   received: number;
   status: SourcesStatus;
+}
+
+/** One account of a mailed statement on Import statement's queue. */
+export interface SourcesQueuePart {
+  part: number;
+  /** The account / card number as printed (may be masked). */
+  entity: string | null;
+  rows: number;
+  periodFrom: string | null;
+  periodTo: string | null;
+  /** Already saved (from the queue or a file picked by hand). */
+  imported: boolean;
+}
+
+/** A mailed statement waiting on Import statement (`sources_statement_queue`). */
+export interface SourcesQueueItem {
+  id: string;
+  /** ready · locked (no password opens it yet) · unreadable */
+  status: "ready" | "locked" | "unreadable";
+  fileName: string;
+  from: string;
+  subject: string;
+  mailedAt: string;
+  memberName: string | null;
+  /** What doesn't add up, in Sources' words. */
+  problems: string[];
+  /** Empty when Sources has no reading (locked, or unreadable without one). */
+  parts: SourcesQueuePart[];
+  readingError: string | null;
 }

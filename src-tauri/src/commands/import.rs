@@ -79,6 +79,7 @@ fn suggest_account(
             })
             .collect(),
         sure,
+        member_company: None,
     })
 }
 
@@ -142,6 +143,64 @@ pub async fn import_statement(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.clone());
     preview_parsed(&state, parsed, file_hash, file_name, company, bank_ledger_guid, PreviewSource::File).await
+}
+
+/// Import statement's queue of mailed statements (`sources`): what Sources
+/// collected for this PC and hasn't been saved or dismissed yet.
+#[tauri::command]
+pub async fn sources_statement_queue(state: State<'_, AppState>) -> Result<Vec<crate::sources::QueueItem>> {
+    let guard = state.db.lock().unwrap();
+    let conn = guard.as_ref().ok_or_else(|| Error::Auth("database is locked; unlock before importing".into()))?;
+    crate::sources::statement_queue(conn)
+}
+
+/// Which company · bank ledger one account of a mailed statement belongs to:
+/// the same ranking as a file picked by hand, plus the mailbox owner's company
+/// as a hint.
+#[tauri::command]
+pub async fn suggest_sources_account(state: State<'_, AppState>, id: String, part: usize) -> Result<StatementAccountGuess> {
+    let guard = state.db.lock().unwrap();
+    let conn = guard.as_ref().ok_or_else(|| Error::Auth("database is locked; unlock before importing".into()))?;
+    let q = crate::sources::queued_reading(conn, &id)?;
+    let (parsed, _, file_name) = crate::sources::queued_part(&q, &id, part)?;
+    let mut guess = suggest_account(conn, parsed.entity.as_deref(), &parsed.headers, &file_name)?;
+    if let Some(member) = q.member_name.as_deref() {
+        let companies: Vec<(String, String)> =
+            db::cache::read_companies(conn)?.0.into_iter().map(|c| (c.guid, c.name)).collect();
+        guess.member_company = crate::sources::reading::member_company(member, &companies);
+    }
+    Ok(guess)
+}
+
+/// The reconciled preview of one account of a mailed statement — the same
+/// checks as a statement file (OD negation, account number, duplicates,
+/// transfers, balances).
+#[tauri::command]
+pub async fn preview_sources_statement(
+    state: State<'_, AppState>,
+    id: String,
+    part: usize,
+    company: String,
+    bank_ledger_guid: String,
+) -> Result<ImportPreview> {
+    if company.trim().is_empty() || bank_ledger_guid.trim().is_empty() {
+        return Err(Error::InvalidInput("select a company and a bank ledger before importing".into()));
+    }
+    let (parsed, file_hash, file_name) = {
+        let guard = state.db.lock().unwrap();
+        let conn = guard.as_ref().ok_or_else(|| Error::Auth("database is locked; unlock before importing".into()))?;
+        let q = crate::sources::queued_reading(conn, &id)?;
+        crate::sources::queued_part(&q, &id, part)?
+    };
+    preview_parsed(&state, parsed, file_hash, file_name, company, bank_ledger_guid, PreviewSource::File).await
+}
+
+/// Takes a mailed file off the queue (a reason is required); it is kept.
+#[tauri::command]
+pub async fn sources_dismiss(state: State<'_, AppState>, id: String, comment: String) -> Result<()> {
+    let guard = state.db.lock().unwrap();
+    let conn = guard.as_ref().ok_or_else(|| Error::Auth("database is locked".into()))?;
+    crate::sources::dismiss(conn, &id, &comment)
 }
 
 /// Where a preview's rows came from. A statement **file** prints an OD
@@ -625,6 +684,12 @@ async fn confirm_import_run(
     if splitwise {
         if let Err(e) = db::splitwise::enrich_statement(conn, result.statement_id, &args.file_hash, &args.file_name) {
             eprintln!("splitwise enrichment failed: {e}");
+        }
+    }
+    // A mailed statement leaves Import statement's queue once all its accounts are in.
+    if let Some(id) = args.sources_doc_id.as_deref() {
+        if let Err(e) = crate::sources::mark_imported_if_done(conn, id) {
+            eprintln!("mailed statement queue update failed: {e}");
         }
     }
     // A card's markup and GST lines, linked to their purchases (never fails the import).
