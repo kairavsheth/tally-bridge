@@ -281,14 +281,22 @@ export function WorkList(props: {
     }
   };
 
+  // Every company's: a joint account held by somebody else is a ledger only in
+  // its primary holder's company.
+  const [companies, setCompanies] = useState<string[]>([]);
   useEffect(() => {
-    for (const a of props.work) {
-      if (!requested.current.has(a.company)) {
-        requested.current.add(a.company);
-        load(a.company, false);
+    fetchCompanies(false)
+      .then((l) => setCompanies(l.companies.map((c) => c.guid)))
+      .catch((e) => props.onError(String(e)));
+  }, []);
+  useEffect(() => {
+    for (const c of [...props.work.map((a) => a.company), ...companies]) {
+      if (!requested.current.has(c)) {
+        requested.current.add(c);
+        load(c, false);
       }
     }
-  }, [props.work]);
+  }, [props.work, companies]);
 
   const key = (a: MobileUnboundAccount) => `${a.company}|${a.institution}|${a.kind}|${a.tail}`;
 
@@ -322,11 +330,21 @@ export function WorkList(props: {
       <tbody>
         {props.work.map((a) => {
           const k = key(a);
-          const options: ComboOption[] = (ledgers[a.company] ?? []).map((l) => ({
+          const own: ComboOption[] = (ledgers[a.company] ?? []).map((l) => ({
             value: l.guid,
             label: l.name,
             hint: l.bankAccountNo,
           }));
+          const others: ComboOption[] = companies
+            .filter((c) => c !== a.company)
+            .flatMap((c) =>
+              (ledgers[c] ?? []).map((l) => ({
+                value: l.guid,
+                label: l.name,
+                hint: [companyName(c), l.bankAccountNo].filter(Boolean).join(" · "),
+              })),
+            );
+          const options = [...own, ...others];
           const value = choice[k] ?? a.proposedLedgerGuid ?? "";
           return (
             <tr key={k}>

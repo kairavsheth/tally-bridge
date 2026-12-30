@@ -276,7 +276,17 @@ ledger's cached bank account number agrees with `accountTail` on at least 4
 trailing digits (the same mask-aware rule as `ingest::entity`). Anything else
 goes to the Devices work list as a pending binding for the user to resolve; the
 phone's rows for that account stay `unbound` until then. A proposal never
-changes an existing binding. Processing order within a request: `accounts` first,
+changes an existing binding.
+
+Without a proposal the desktop **auto-binds** an account when exactly one bank /
+bank-OD / add-on-card ledger fits its tail (account number on 4+ trailing digits,
+or the tail in the ledger's name): in the device's own company, else, when no
+ledger of that company fits at all, in exactly one other company. A joint
+account is a ledger only in its primary holder's company, so another holder's
+phone binds there (since 2026-12-30; the binding stays keyed by the device's
+company). The desktop's work list offers every company's ledgers too.
+
+Processing order within a request: `accounts` first,
 then `txns`, so a row can match in the same request that binds its account.
 
 Input (owned by the phone; the desktop treats it as read-only):
@@ -456,9 +466,13 @@ on the same IST day is taken only when it is the only candidate (mail alerts
 can arrive late); among several candidates a reference match wins, then the
 nearest `txnAt`, then the earlier arrival; each original absorbs at most one
 row of the other source from its own device; two rows of the same source from
-one device are never duplicates. Known gap: a duplicate's confirmed input is
-not carried to its original, so confirm details on one row, or fold on the
-phone); `ignored` not for matching (`notExpense`, deleted, or cash/manual with
+one device are never duplicates. A row whose input is `confirmed` (and not
+deleted) comes before every unconfirmed one: a confirmed row that arrives later
+becomes the original, and the earlier unconfirmed copy (and every copy that
+pointed at it) turns `duplicate` of it, letting go of its entry. So a joint
+account's quiet backup from a non-manager phone folds into the manager's
+answered copy whichever arrives first. Since 2026-12-30; two confirmed copies
+still keep the earlier, so confirm details on one row); `ignored` not for matching (`notExpense`, deleted, or cash/manual with
 no bank side).
 
 ### 3.5 GET /v1/reference?since=n
