@@ -14,7 +14,23 @@
 //!    guessed**: the best is accepted only when no other free candidate ties
 //!    with it on both date gap and particulars agreement.
 //!
-//! A tie in either tier is `Ambiguous` (the work list). With
+//! A payment in **another currency** (a card used abroad) never equals the
+//! statement's INR line, so it takes neither tier. Instead, among entries on the
+//! same account and side dated [`FX_DAYS_BEFORE`] before to [`FX_DAYS_AFTER`]
+//! after it (a card posts days later):
+//!
+//! 3. **Foreign amount**: a line whose narration prints the currency code and
+//!    the foreign amount (`USD 14.99`) is the one, whatever its INR.
+//! 4. **Band**: with the phone's reference-rate estimate (`facts.fx`), a line
+//!    within [`FX_BAND_LOW_BPS`]..[`FX_BAND_HIGH_BPS`] of it: the card network's
+//!    rate and the bank's markup sit a little above the reference rate. The
+//!    bank's separate markup and GST lines are far below the band.
+//!
+//! Both are never guessed either: two fitting lines are `Ambiguous`. Nothing
+//! found is `AwaitingStatement` until the statement covers the whole window, then
+//! `ForeignCurrency` (the work list, to link by hand).
+//!
+//! A tie in any tier is `Ambiguous` (the work list). With
 //! `direction_fallback` the stated direction is tried first, then the opposite
 //! one; the opposite is only reached when the stated one found nothing at all.
 //! Candidates must already be *free* (not linked to another mobile txn, not
@@ -32,6 +48,15 @@ pub const MIN_REF_DIGITS: usize = 6;
 /// How far a statement's coverage must extend past a txn's date before
 /// "no candidate" means *unmatched* rather than *awaiting statement*.
 pub const COVERAGE_GRACE_DAYS: i64 = 3;
+
+/// A foreign payment's statement line is dated from this many days before it …
+pub const FX_DAYS_BEFORE: i64 = 1;
+/// … to this many days after it.
+pub const FX_DAYS_AFTER: i64 = 5;
+/// The band around the reference-rate estimate, in basis points of it: −3 % …
+pub const FX_BAND_LOW_BPS: i64 = 9_700;
+/// … to +6 %.
+pub const FX_BAND_HIGH_BPS: i64 = 10_600;
 
 /// A free statement entry, with the fields only the reference tier reads.
 #[derive(Debug, Clone)]
@@ -53,8 +78,12 @@ pub struct TxnFacts {
     pub counterparty: Option<String>,
     /// `directionSource == fallback`: the direction is a guess.
     pub direction_fallback: bool,
-    /// Any currency but INR: amounts cannot be compared with a statement.
+    /// Any currency but INR: [`amount`](Self::amount) is in hundredths of [`currency`](Self::currency).
     pub foreign_currency: bool,
+    /// ISO 4217, upper case (`INR` when absent).
+    pub currency: String,
+    /// A foreign payment: the phone's estimate in paise at a reference rate (`facts.fx`).
+    pub fx_estimate: Option<i64>,
 }
 
 impl TxnFacts {
@@ -68,6 +97,8 @@ impl TxnFacts {
             counterparty: f.counterparty_raw.clone(),
             direction_fallback: f.direction_source == Some(crate::sync::protocol::DirectionSource::Fallback),
             foreign_currency: !f.currency_or_default().eq_ignore_ascii_case("INR"),
+            currency: f.currency_or_default().to_ascii_uppercase(),
+            fx_estimate: f.fx.as_ref().map(|x| x.inr_paise).filter(|p| *p > 0),
         })
     }
 }
@@ -87,6 +118,10 @@ pub struct MatchContext {
 pub enum MatchedOn {
     Reference,
     Window,
+    /// A foreign payment: the narration printed its foreign amount.
+    ForeignAmount,
+    /// A foreign payment: the INR line sat in the band around the estimate.
+    FxBand,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,7 +140,7 @@ pub enum MatchOutcome {
     AwaitingStatement,
     /// Nothing, and the statement covers well past the date.
     NoCandidate,
-    /// Not INR: never matched automatically.
+    /// Not INR, and no line found for it though the statement covers the date.
     ForeignCurrency,
 }
 
@@ -202,26 +237,93 @@ fn run_tiers(t: &TxnFacts, deposit: bool, ctx: &MatchContext, cands: &[MatchCand
     Tier::Matched(matched(in_window[0].0, MatchedOn::Window, Some(best.0), ctx))
 }
 
+/// `14.99` for 1499 hundredths: how a statement prints a foreign amount.
+fn foreign_amount_text(minor: i64) -> String {
+    format!("{}.{:02}", minor / 100, minor % 100)
+}
+
+/// The narration prints `code` beside `amount` (`USD 14.99`, `14.99 USD`, `USD14.99`).
+fn prints_foreign_amount(text: &str, code: &str, amount: &str) -> bool {
+    let up = text.to_ascii_uppercase().replace(',', "");
+    let squashed: String = up.split_whitespace().collect();
+    let hit = |hay: &str, needle: &str| {
+        hay.match_indices(needle).any(|(i, _)| {
+            // Whole number: not part of a longer one (114.99, 14.995).
+            let before = hay[..i].chars().last();
+            let after = hay[i + needle.len()..].chars().next();
+            !before.is_some_and(|c| c.is_ascii_digit() || c == '.') && !after.is_some_and(|c| c.is_ascii_digit())
+        })
+    };
+    hit(&squashed, &format!("{code}{amount}")) || hit(&squashed, &format!("{amount}{code}"))
+}
+
+fn one_or_tie(hits: Vec<(&MatchCandidate, i64)>, on: MatchedOn, ctx: &MatchContext) -> Tier {
+    match hits.len() {
+        0 => Tier::None,
+        1 => Tier::Matched(matched(hits[0].0, on, Some(hits[0].1.abs()), ctx)),
+        _ => {
+            let mut ids: Vec<i64> = hits.iter().map(|(c, _)| c.entry.id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            Tier::Ambiguous(ids)
+        }
+    }
+}
+
+fn fx_tiers(t: &TxnFacts, deposit: bool, ctx: &MatchContext, cands: &[MatchCandidate]) -> Tier {
+    let pool: Vec<(&MatchCandidate, i64)> = cands
+        .iter()
+        .filter(|c| c.entry.ledger_guid == ctx.match_ledger_guid && c.entry.deposit == deposit)
+        .filter(|c| holder_verdict(ctx, &c.entry) != Some(false))
+        .map(|c| (c, (c.entry.date - t.date).num_days()))
+        .filter(|(_, gap)| (-FX_DAYS_BEFORE..=FX_DAYS_AFTER).contains(gap))
+        .collect();
+
+    // 3. Foreign amount printed in the narration.
+    let amount = foreign_amount_text(t.amount);
+    let printed: Vec<(&MatchCandidate, i64)> = pool
+        .iter()
+        .filter(|(c, _)| {
+            [Some(c.entry.narration.as_str()), c.statement_narration.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|n| prints_foreign_amount(n, &t.currency, &amount))
+        })
+        .copied()
+        .collect();
+    match one_or_tie(printed, MatchedOn::ForeignAmount, ctx) {
+        Tier::None => {}
+        found => return found,
+    }
+
+    // 4. Band around the estimate.
+    let Some(est) = t.fx_estimate else { return Tier::None };
+    let (low, high) = (est * FX_BAND_LOW_BPS / 10_000, est * FX_BAND_HIGH_BPS / 10_000);
+    let in_band: Vec<(&MatchCandidate, i64)> =
+        pool.into_iter().filter(|(c, _)| (low..=high).contains(&c.entry.amount)).collect();
+    one_or_tie(in_band, MatchedOn::FxBand, ctx)
+}
+
 /// Match one transaction. See the module docs for the rules.
 pub fn match_txn(t: &TxnFacts, ctx: &MatchContext, candidates: &[MatchCandidate]) -> MatchOutcome {
-    if t.foreign_currency {
-        return MatchOutcome::ForeignCurrency;
-    }
     let mut directions = vec![t.deposit];
     if t.direction_fallback {
         directions.push(!t.deposit);
     }
     for deposit in directions {
-        match run_tiers(t, deposit, ctx, candidates) {
+        let tier = if t.foreign_currency { fx_tiers(t, deposit, ctx, candidates) } else { run_tiers(t, deposit, ctx, candidates) };
+        match tier {
             Tier::Matched(o) => return o,
             Tier::Ambiguous(candidates) => return MatchOutcome::Ambiguous { candidates },
             Tier::None => {}
         }
     }
-    let covered = ctx
-        .coverage_end
-        .is_some_and(|end| (end - t.date).num_days() >= COVERAGE_GRACE_DAYS);
-    if covered {
+    // A foreign payment's line may post up to FX_DAYS_AFTER later.
+    let grace = if t.foreign_currency { COVERAGE_GRACE_DAYS.max(FX_DAYS_AFTER) } else { COVERAGE_GRACE_DAYS };
+    let covered = ctx.coverage_end.is_some_and(|end| (end - t.date).num_days() >= grace);
+    if covered && t.foreign_currency {
+        MatchOutcome::ForeignCurrency
+    } else if covered {
         MatchOutcome::NoCandidate
     } else {
         MatchOutcome::AwaitingStatement
@@ -262,6 +364,8 @@ mod tests {
             counterparty: None,
             direction_fallback: false,
             foreign_currency: false,
+            currency: "INR".into(),
+            fx_estimate: None,
         }
     }
 
@@ -481,11 +585,87 @@ mod tests {
     }
 
     #[test]
-    fn foreign_currency_goes_to_work_list() {
+    fn foreign_currency_waits_then_goes_to_work_list() {
         let mut t = txn("2026-11-10", 100);
         t.foreign_currency = true;
+        t.currency = "USD".into();
         let c = [cand(1, "2026-11-10", 100, false, "x")];
-        assert_eq!(match_txn(&t, &ctx(), &c), MatchOutcome::ForeignCurrency);
+        // An INR line of the same number is not it.
+        assert_eq!(match_txn(&t, &ctx(), &c), MatchOutcome::AwaitingStatement);
+        // Not before the statement covers the five days a card may take.
+        let short = MatchContext { coverage_end: Some(d("2026-11-14")), ..ctx() };
+        assert_eq!(match_txn(&t, &short, &c), MatchOutcome::AwaitingStatement);
+        let covered = MatchContext { coverage_end: Some(d("2026-11-15")), ..ctx() };
+        assert_eq!(match_txn(&t, &covered, &c), MatchOutcome::ForeignCurrency);
+    }
+
+    /// USD 14.99 estimated at ₹1,200.00 (invented).
+    fn usd() -> TxnFacts {
+        TxnFacts { foreign_currency: true, currency: "USD".into(), fx_estimate: Some(120_000), ..txn("2026-11-10", 1_499) }
+    }
+
+    fn on(o: &MatchOutcome) -> MatchedOn {
+        match o {
+            MatchOutcome::Matched { matched_on, .. } => *matched_on,
+            other => panic!("not matched: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn foreign_payment_matches_the_line_in_the_band() {
+        let c = [
+            cand(1, "2026-11-12", 123_950, false, "EXAMPLE APP"), // +3.3 %, two days later: the purchase
+            cand(2, "2026-11-12", 2_169, false, "MARKUP FEE"),    // the bank's markup, far below
+            cand(3, "2026-11-12", 390, false, "IGST"),
+        ];
+        let o = match_txn(&usd(), &ctx(), &c);
+        assert_eq!(id_of(&o), 1);
+        assert_eq!(on(&o), MatchedOn::FxBand);
+    }
+
+    #[test]
+    fn band_edges_days_and_side() {
+        let t = usd();
+        let low = 120_000 * FX_BAND_LOW_BPS / 10_000;
+        let high = 120_000 * FX_BAND_HIGH_BPS / 10_000;
+        assert_eq!(id_of(&match_txn(&t, &ctx(), &[cand(1, "2026-11-10", low, false, "x")])), 1);
+        assert_eq!(id_of(&match_txn(&t, &ctx(), &[cand(1, "2026-11-10", high, false, "x")])), 1);
+        assert_eq!(match_txn(&t, &ctx(), &[cand(1, "2026-11-10", low - 1, false, "x")]), MatchOutcome::AwaitingStatement);
+        assert_eq!(match_txn(&t, &ctx(), &[cand(1, "2026-11-10", high + 1, false, "x")]), MatchOutcome::AwaitingStatement);
+        assert_eq!(id_of(&match_txn(&t, &ctx(), &[cand(1, "2026-11-09", 121_000, false, "x")])), 1);
+        assert_eq!(id_of(&match_txn(&t, &ctx(), &[cand(1, "2026-11-15", 121_000, false, "x")])), 1);
+        assert_eq!(match_txn(&t, &ctx(), &[cand(1, "2026-11-08", 121_000, false, "x")]), MatchOutcome::AwaitingStatement);
+        assert_eq!(match_txn(&t, &ctx(), &[cand(1, "2026-11-16", 121_000, false, "x")]), MatchOutcome::AwaitingStatement);
+        assert_eq!(match_txn(&t, &ctx(), &[cand(1, "2026-11-11", 121_000, true, "x")]), MatchOutcome::AwaitingStatement);
+    }
+
+    #[test]
+    fn two_lines_in_the_band_are_never_guessed() {
+        let c = [cand(1, "2026-11-11", 121_000, false, "x"), cand(2, "2026-11-12", 124_000, false, "y")];
+        assert_eq!(match_txn(&usd(), &ctx(), &c), MatchOutcome::Ambiguous { candidates: vec![1, 2] });
+    }
+
+    #[test]
+    fn printed_foreign_amount_wins_over_the_band() {
+        let c = [
+            cand(1, "2026-11-11", 121_000, false, "OTHER SHOP"),
+            cand(2, "2026-11-12", 129_000, false, "EXAMPLE APP USD 14.99"),
+        ];
+        let o = match_txn(&usd(), &ctx(), &c);
+        assert_eq!(id_of(&o), 2);
+        assert_eq!(on(&o), MatchedOn::ForeignAmount);
+        // Without an estimate too; and never a longer number or another currency.
+        let bare = TxnFacts { fx_estimate: None, ..usd() };
+        assert_eq!(id_of(&match_txn(&bare, &ctx(), &[cand(3, "2026-11-11", 1, false, "14.99USD EXAMPLE")])), 3);
+        assert_eq!(match_txn(&bare, &ctx(), &[cand(4, "2026-11-11", 1, false, "USD 114.99")]), MatchOutcome::AwaitingStatement);
+        assert_eq!(match_txn(&bare, &ctx(), &[cand(5, "2026-11-11", 1, false, "USD 14.995")]), MatchOutcome::AwaitingStatement);
+        assert_eq!(match_txn(&bare, &ctx(), &[cand(6, "2026-11-11", 1, false, "EUR 14.99")]), MatchOutcome::AwaitingStatement);
+    }
+
+    #[test]
+    fn no_estimate_and_nothing_printed_waits() {
+        let bare = TxnFacts { fx_estimate: None, ..usd() };
+        assert_eq!(match_txn(&bare, &ctx(), &[cand(1, "2026-11-11", 121_000, false, "x")]), MatchOutcome::AwaitingStatement);
     }
 
     #[test]
@@ -509,6 +689,7 @@ mod tests {
             direction_source: Some(crate::sync::protocol::DirectionSource::Fallback),
             sms: None,
             mail: None,
+            fx: None,
         };
         let t = TxnFacts::from_protocol(&f).unwrap();
         assert!(t.deposit && t.direction_fallback && t.foreign_currency);

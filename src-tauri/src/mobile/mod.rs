@@ -59,6 +59,9 @@ pub fn matcher_facts_differ(a: &Facts, b: &Facts) -> bool {
         // The phone folding a mail and an SMS into one row (mail -> sms, with
         // `facts.sms` added) re-runs matching rather than keeping a stale link.
         || a.source != b.source
+        // A foreign payment: its currency, and the estimate it is looked for by.
+        || a.currency_or_default() != b.currency_or_default()
+        || a.fx != b.fx
 }
 
 /// Decide what to do with one pushed txn. Order: uuid ownership, staleness,
@@ -190,6 +193,7 @@ pub(crate) mod tests {
             direction_source: None,
             sms: None,
             mail: None,
+            fx: None,
         }
     }
 

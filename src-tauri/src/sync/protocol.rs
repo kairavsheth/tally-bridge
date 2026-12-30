@@ -225,6 +225,17 @@ pub struct MailBody {
     pub body: Option<String>,
 }
 
+/// A payment in another currency: the phone's estimate at a reference rate (`facts.fx`). Never the rupees the card
+/// was charged; the desktop only looks for the statement line near it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FxEstimate {
+    /// Paise: the foreign amount × the reference rate.
+    pub inr_paise: i64,
+    /// The day the reference rate was published (`YYYY-MM-DD`).
+    pub rate_date: String,
+}
+
 /// Parsed facts, written only by the phone's parser.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -253,6 +264,9 @@ pub struct Facts {
     /// The alert mail; may sit beside `sms` when the phone folded both into one row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mail: Option<MailBody>,
+    /// Only on a non-INR row, once the phone has a reference rate for its day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx: Option<FxEstimate>,
 }
 
 impl Facts {

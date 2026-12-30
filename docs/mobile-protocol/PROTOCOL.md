@@ -195,10 +195,10 @@ Facts (written by the phone's parser, never edited by the user):
 | institution | string | nullable | Bank/issuer display name from the SMS rule (or the mail's bank); null for manual. |
 | accountTail | string | nullable | Last 4 (or more) digits of the account/card; null for manual cash. |
 | accountKind | string | yes | `bank`, `creditCard`, `debitCard`, `prepaid`, `wallet`, `upi`, `unknown`. |
-| amountPaise | integer > 0 | yes | Absolute amount, paise. |
+| amountPaise | integer > 0 | yes | Absolute amount, paise (hundredths of `currency` when it isn't INR). |
 | direction | string | yes | `cr` (money in) or `dr` (money out). |
 | directionSource | string | no | How `direction` was decided: `table` (listed `transactionType` or income flag, or the user for manual rows), `keyword` (inferred from exactly one side's keywords in the SMS body), `fallback` (no or conflicting keywords, `dr` assumed). Default `table` when absent. Section 9. |
-| currency | string | no | ISO 4217; default `INR`. A non-INR value routes the transaction to the desktop work list (never auto-matched). |
+| currency | string | no | ISO 4217; default `INR`. A non-INR row is matched to the statement's INR line as below ("Another currency"). |
 | txnDate | string | yes | Local calendar date `YYYY-MM-DD`. |
 | txnAt | integer | yes | Epoch ms of the transaction (SMS-stated time if parsed, else SMS received time, else entry time). |
 | counterpartyRaw | string | nullable | Counterparty text as extracted (engine field `pos`). |
@@ -209,6 +209,7 @@ Facts (written by the phone's parser, never edited by the user):
 | patternUid | string | nullable | Engine pattern id that parsed the SMS. |
 | sms | object | no | Raw SMS. Present only if the per-device switch allows it (default on). Absent/null for manual rows. |
 | mail | object | no | The bank alert mail, for `mail` rows and folded rows. Absent otherwise. |
+| fx | object | no | Only on a non-INR row: the phone's INR estimate at a reference rate. Added 2026-12-30; an older desktop ignores it. |
 
 `facts.sms`: `{ "sender": string, "body": string, "receivedAt": integer }`.
 
@@ -226,6 +227,22 @@ other phone row; nothing is created in the Daybook before the statement is
 imported. A later rev that changes `source` (the phone folding an SMS into a
 mail row: `mail` -> `sms`, `facts.sms` added) is a matcher-facts change: the
 link is released and matching re-runs.
+
+`facts.fx`: `{ "inrPaise": integer > 0, "rateDate": "YYYY-MM-DD" }`: the
+foreign amount at the reference rate published for `rateDate` (from Sources,
+on or before `txnDate`). It is an estimate, never what the card was charged.
+The phone sends the row again (bumping `rev`) when the estimate first arrives
+or changes; a change of `currency` or `fx` is a matcher-facts change.
+
+**Another currency.** A non-INR row never equals the statement's INR line, so
+the desktop looks among the account's entries on the same side dated from one
+day before to five days after `txnDate`: an entry whose narration prints the
+currency code beside the foreign amount (`USD 14.99`) is the match; else, with
+`facts.fx`, the one entry within −3 % … +6 % of `inrPaise` (the card network's
+rate plus the bank's markup sit a little above the reference rate). Two that
+fit are a tie (`tie`); none waits for the statement (`awaitingStatement`)
+until it covers those five days, then `foreignCurrency` (the user links it by hand).
+The bank's separate markup and GST lines are not matched to the row.
 
 Facts are written only by the phone's parser, never by the user, but they may
 change when the phone re-parses a stored SMS (e.g. after an app update ships
