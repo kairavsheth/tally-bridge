@@ -339,22 +339,23 @@ fn hash_saved(conn: &Connection, hash: &str) -> Result<bool> {
 
 /// The statements still to import (newest mail first). A statement whose every
 /// account is saved — here or as a file picked by hand — is marked imported
-/// and leaves the queue.
+/// and leaves the queue; one whose saved statement was voided since (its hash
+/// renamed) comes back.
 pub fn statement_queue(conn: &Connection) -> Result<Vec<QueueItem>> {
-    type Row = (String, String, String, String, String, String, String, Option<String>, String, Option<String>);
+    type Row = (String, String, String, String, String, String, String, Option<String>, String, Option<String>, String);
     let rows: Vec<Row> = {
         let mut st = conn.prepare(
-            "SELECT id, status, file_name, mailed_sha256, mail_from, subject, mailed_at, member_name, problems, reading
-             FROM sources_docs WHERE kind = 'statement' AND queue_state = 'new'
+            "SELECT id, status, file_name, mailed_sha256, mail_from, subject, mailed_at, member_name, problems, reading, queue_state
+             FROM sources_docs WHERE kind = 'statement' AND queue_state IN ('new', 'imported')
              ORDER BY mailed_at DESC, received_at DESC",
         )?;
         let it = st.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?))
         })?;
         it.collect::<rusqlite::Result<_>>()?
     };
     let mut out = Vec::new();
-    for (id, status, file_name, sha, from, subject, mailed_at, member_name, problems, json) in rows {
+    for (id, status, file_name, sha, from, subject, mailed_at, member_name, problems, json, state) in rows {
         let (mut parts, mut reading_error) = (Vec::new(), None);
         if let Some(json) = json.filter(|_| status != "locked") {
             match reading::parse(&json) {
@@ -373,8 +374,12 @@ pub fn statement_queue(conn: &Connection) -> Result<Vec<QueueItem>> {
                 Err(e) => reading_error = Some(e.to_string()),
             }
         }
-        if !parts.is_empty() && parts.iter().all(|p| p.imported) {
-            conn.execute("UPDATE sources_docs SET queue_state = 'imported' WHERE id = ?1 AND queue_state = 'new'", [&id])?;
+        let done = !parts.is_empty() && parts.iter().all(|p| p.imported);
+        if done != (state == "imported") {
+            let to = if done { "imported" } else { "new" };
+            conn.execute("UPDATE sources_docs SET queue_state = ?2 WHERE id = ?1", params![&id, to])?;
+        }
+        if done {
             continue;
         }
         out.push(QueueItem {
@@ -575,6 +580,14 @@ mod tests {
         let state: String = c.query_row("SELECT queue_state FROM sources_docs", [], |r| r.get(0)).unwrap();
         assert_eq!(state, "imported");
         assert!(dismiss(&c, "7", "wrong").is_err(), "no longer in the queue");
+        // Voiding a saved account (its hash renamed) brings the statement back.
+        c.execute("UPDATE statements SET file_hash = file_hash || '~voided~1' WHERE file_hash = 'ab'", []).unwrap();
+        let q = statement_queue(&c).unwrap();
+        assert_eq!(q[0].parts.iter().map(|p| p.imported).collect::<Vec<_>>(), vec![false, true]);
+        let state: String = c.query_row("SELECT queue_state FROM sources_docs", [], |r| r.get(0)).unwrap();
+        assert_eq!(state, "new");
+        save("ab");
+        assert!(statement_queue(&c).unwrap().is_empty());
 
         d.id = "8".into();
         d.file_sha256 = "cd".into();

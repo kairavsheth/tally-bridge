@@ -87,7 +87,9 @@ fn suggest_account(
 /// (against what was suggested): kept = accepted, changed = a correction.
 fn learn_account(conn: &rusqlite::Connection, args: &ConfirmImportArgs) -> Result<()> {
     use crate::learn::{rewards_for, Candidate};
-    let query = ingest::account::features(args.entity.as_deref(), &args.headers, &args.file_name);
+    // Mailed statements all carry the same canonical headers: they say nothing.
+    let headers: &[String] = if args.sources_doc_id.is_some() { &[] } else { &args.headers };
+    let query = ingest::account::features(args.entity.as_deref(), headers, &args.file_name);
     let chosen = Candidate { id: args.bank_ledger_guid.clone(), name: args.bank_ledger_name.clone() };
     let suggested = match args.suggested_ledger_guid.as_deref().filter(|g| !g.is_empty()) {
         Some(g) => {
@@ -163,7 +165,8 @@ pub async fn suggest_sources_account(state: State<'_, AppState>, id: String, par
     let conn = guard.as_ref().ok_or_else(|| Error::Auth("database is locked; unlock before importing".into()))?;
     let q = crate::sources::queued_reading(conn, &id)?;
     let (parsed, _, file_name) = crate::sources::queued_part(&q, &id, part)?;
-    let mut guess = suggest_account(conn, parsed.entity.as_deref(), &parsed.headers, &file_name)?;
+    // The canonical headers of a mailed statement say nothing about the account.
+    let mut guess = suggest_account(conn, parsed.entity.as_deref(), &[], &file_name)?;
     if let Some(member) = q.member_name.as_deref() {
         let companies: Vec<(String, String)> =
             db::cache::read_companies(conn)?.0.into_iter().map(|c| (c.guid, c.name)).collect();

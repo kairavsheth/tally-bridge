@@ -52,6 +52,10 @@ export function MailedQueue({
           ↻
         </button>
       </h3>
+      <p class="hints">
+        The company is picked from the account number. When that doesn't settle it, the company of the person whose
+        mailbox it came to is suggested — check it for a statement mailed to someone else.
+      </p>
       {items.map((it) => (
         <div key={it.id} class="mailed-item">
           <div class="mailed-head">
