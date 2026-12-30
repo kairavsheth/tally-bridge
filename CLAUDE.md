@@ -388,8 +388,13 @@ that rate of the refund is the **card fee refund**, and 18 % of it a day apart
 the **GST refund**. Refund lines follow their purchase on Classify Bank
 exactly like fee lines (`CardFeeContext.role` = `refund` / `refundMarkup` /
 `refundGst`; narration "Refund on Store, ₹2,500.00 on 2 May 2026"), and show
-in the source column ("Card fees and refunds"). Not yet: the phone hears of
-refunds.
+in the source column ("Card fees and refunds"). **Phones hear of refunds**:
+`/v1/changes` carries `cardRefund {refundPaise, markupPaise, gstPaise}` on a
+matched purchase with linked refund lines (`db::mobile::changes_since`);
+linking and deleting / restoring a refund line re-stamp the purchase's phone
+rows (`card_fees::touch_purchase_of` covers both link tables). A deposit
+whose whole narration reads like a bill payment / reward is dropped before
+the payee is read.
 
 ### Reconciliation rules (kept-rows-only)
 

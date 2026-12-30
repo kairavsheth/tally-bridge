@@ -54,7 +54,7 @@ const NOT_REFUND: &[&str] = &[
 /// Phrases (lowercase) that make a deposit a bill payment, never a refund.
 const NOT_REFUND_PHRASES: &[&str] = &["payment received", "payment recd", "upi collect", "bill payment"];
 
-fn not_a_refund(narration: &str) -> bool {
+pub fn not_a_refund(narration: &str) -> bool {
     let low = narration.to_lowercase();
     NOT_REFUND_PHRASES.iter().any(|p| low.contains(p))
         || crate::learn::clean::keywords(narration).iter().any(|w| NOT_REFUND.contains(&w.as_str()))

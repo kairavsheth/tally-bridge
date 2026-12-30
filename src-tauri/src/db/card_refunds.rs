@@ -52,6 +52,8 @@ pub fn link_range(conn: &Connection, ledger: &str, from: NaiveDate, to: NaiveDat
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
         })?
         .filter_map(|r| r.ok())
+        // The whole narration too: the payee alone may have lost "PAYMENT RECEIVED".
+        .filter(|(_, _, _, s)| !card_refunds::not_a_refund(s))
         .filter_map(|(id, d, amount, s)| Some(Line { id, date: date(&d)?, amount, payee: payee(&s) }))
         .collect();
     if deposits.is_empty() {
@@ -91,6 +93,8 @@ pub fn link_range(conn: &Connection, ledger: &str, from: NaiveDate, to: NaiveDat
             "INSERT OR REPLACE INTO card_refund_links (entry_id, purchase_entry_id, role, created_at) VALUES (?1, ?2, ?3, ?4)",
             params![l.entry, l.purchase, l.role, now],
         )?;
+        // Phones matched to the purchase hear of it (`Change.cardRefund`).
+        super::mobile::touch_linked(conn, l.purchase)?;
     }
     Ok(links.len())
 }

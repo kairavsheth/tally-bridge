@@ -540,6 +540,22 @@ pub struct Change {
     /// none are linked. Added 2026-12-30; an older desktop never sends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card_fees: Option<CardFees>,
+    /// The card refunds the desktop linked to the matched purchase
+    /// (`db::card_refunds`): the refund and the markup / GST credited back
+    /// with it. What the payment cost after them = `entryRef.amountPaise +
+    /// cardFees − refundPaise − markupPaise − gstPaise`. Absent when none are
+    /// linked. Added 2026-12-30; an older desktop never sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_refund: Option<CardRefund>,
+}
+
+/// The refund lines linked to a matched purchase (all positive paise).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardRefund {
+    pub refund_paise: i64,
+    pub markup_paise: i64,
+    pub gst_paise: i64,
 }
 
 /// The fee lines linked to a matched entry (all positive paise).

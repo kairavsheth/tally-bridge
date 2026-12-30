@@ -985,6 +985,7 @@ pub fn changes_since(conn: &Connection, device: &Device, since: i64, limit: usiz
                 ledger_guid: r.get(6)?,
                 duplicate_of: r.get(7)?,
                 card_fees: None,
+                card_refund: None,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -995,6 +996,7 @@ pub fn changes_since(conn: &Connection, device: &Device, since: i64, limit: usiz
         if let Some(er) = &c.entry_ref {
             c.locked = super::store::entry_push_locked(conn, er.entry_id)?;
             c.card_fees = card_fees(conn, er.entry_id)?;
+            c.card_refund = card_refund(conn, er.entry_id)?;
         }
     }
     let next_since = rows.last().map(|c| c.seq).unwrap_or(since);
@@ -1007,6 +1009,16 @@ fn card_fees(conn: &Connection, entry_id: i64) -> Result<Option<CardFees>> {
     let sum = |role: &str| fees.iter().filter(|f| f.role == role).map(|f| f.entry.amount).sum::<i64>();
     let Some(rate_bps) = fees.iter().find(|f| f.role == "markup").map(|f| f.rate_bps) else { return Ok(None) };
     Ok(Some(CardFees { markup_paise: sum("markup"), gst_paise: sum("gst"), rate_bps }))
+}
+
+/// The live refund lines linked to a matched purchase, summed by role.
+fn card_refund(conn: &Connection, entry_id: i64) -> Result<Option<CardRefund>> {
+    let lines = super::card_refunds::refunds_for(conn, entry_id)?;
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    let sum = |role: &str| lines.iter().filter(|f| f.role == role).map(|f| f.entry.amount).sum::<i64>();
+    Ok(Some(CardRefund { refund_paise: sum("refund"), markup_paise: sum("refundMarkup"), gst_paise: sum("refundGst") }))
 }
 
 /// Companies have no seq of their own in `tally_companies`: a digest of the

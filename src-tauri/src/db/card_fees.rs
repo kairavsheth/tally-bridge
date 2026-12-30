@@ -113,11 +113,17 @@ pub fn fees_for(conn: &Connection, entry_id: i64) -> Result<Vec<CardFee>> {
     Ok(out)
 }
 
-/// A fee line was deleted or restored: phones matched to its purchase re-read
-/// the purchase's fees (`Change.cardFees`).
+/// A fee or refund line was deleted or restored: phones matched to its
+/// purchase re-read the purchase's fees and refunds (`Change.cardFees` /
+/// `Change.cardRefund`).
 pub fn touch_purchase_of(conn: &Connection, fee_entry: i64) -> Result<()> {
     let purchase: Option<i64> = conn
-        .query_row("SELECT purchase_entry_id FROM card_fee_links WHERE entry_id = ?1", [fee_entry], |r| r.get(0))
+        .query_row(
+            "SELECT purchase_entry_id FROM card_fee_links WHERE entry_id = ?1
+             UNION ALL SELECT purchase_entry_id FROM card_refund_links WHERE entry_id = ?1 LIMIT 1",
+            [fee_entry],
+            |r| r.get(0),
+        )
         .optional()?;
     match purchase {
         Some(p) => super::mobile::touch_linked(conn, p),
