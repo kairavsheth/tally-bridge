@@ -2133,6 +2133,14 @@ Done — voucher generation & push (the **Push to Tally** screen, **Alt+P**):
   `to_review` per account / company / total; a mirror follows its source;
   `entries_to_push` also filters them) — so one company's unresolved entries
   never hold back another's; "all companies" needs the global `ready_to_push`.
+  **Month-close check** (`store::uncovered_accounts`, pure → `PushSummary.
+  uncovered`): every account whose statements don't cover the cutoff — they
+  stop before it, or an unconfirmed gap overlaps the cutoff's month — is
+  named under the push button and in the push confirmation ("Push before the
+  month is closed?"), and `push_vouchers(.., acceptUncovered)` refuses unless
+  each such account in scope was accepted. An account whose statements
+  stopped over `DORMANT_DAYS` (92) before, with nothing left to push, counts
+  as closed and is left out.
 - **`push_vouchers(cutoff, company?)`** posts **one voucher per envelope**, in
   **chronological order** (`entries_to_push` = active, unpushed, valid,
   on/before cutoff, ordered by date), and writes the per-entry acknowledgment

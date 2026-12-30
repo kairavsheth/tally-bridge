@@ -2320,7 +2320,7 @@ pub struct ConfirmedGap {
 
 /// Per bank-account readiness for the push-to-Tally summary, evaluated up to
 /// the selected cutoff date (or over everything when no cutoff is chosen).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PushAccountStatus {
     pub company: String,
@@ -2402,6 +2402,26 @@ pub struct PushSummary {
     /// All in-scope entries are valid and there is at least one to push.
     pub ready_to_push: bool,
     pub warnings: Vec<String>,
+    /// The month-close check for the cutoff: accounts whose statements don't
+    /// yet cover it (empty without a cutoff). A push over one of them asks
+    /// first (`push_vouchers`' `accept_uncovered`).
+    #[serde(default)]
+    pub uncovered: Vec<UncoveredAccount>,
+}
+
+/// An account whose statements don't cover the push date: they stop before
+/// it, or an unconfirmed gap falls in its month.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UncoveredAccount {
+    pub company: String,
+    pub ledger_guid: String,
+    pub ledger_name: String,
+    pub account_tail: Option<String>,
+    /// The last date its statements cover (None = nothing imported).
+    pub covered_to: Option<NaiveDate>,
+    /// The first unconfirmed gap within the cutoff's month, if any.
+    pub gap: Option<DateGap>,
 }
 
 /// One company's push readiness up to the cutoff — mirrors included (a

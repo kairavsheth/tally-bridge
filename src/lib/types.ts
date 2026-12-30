@@ -1120,6 +1120,20 @@ export interface PushSummary {
   companies: PushCompanyStatus[];
   readyToPush: boolean;
   warnings: string[];
+  /** Month-close check for the cutoff: accounts whose statements don't cover it. */
+  uncovered: UncoveredAccount[];
+}
+
+/** An account whose statements don't cover the push date. */
+export interface UncoveredAccount {
+  company: string;
+  ledgerGuid: string;
+  ledgerName: string;
+  accountTail: string | null;
+  /** The last date its statements cover (null = nothing imported). */
+  coveredTo: string | null;
+  /** The first unconfirmed gap within the cutoff's month. */
+  gap: DateGap | null;
 }
 
 /** One company's push readiness up to the cutoff (mirrors included). */

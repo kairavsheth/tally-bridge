@@ -592,8 +592,10 @@ export function refreshPushBalances(): Promise<string[]> {
  * immediately, so a re-run skips what was already pushed.
  */
 /** Push every ready entry up to `cutoff` — for one company (GUID), or all. */
-export function pushVouchers(cutoff: string, company?: string): Promise<VoucherResult[]> {
-  return invoke("push_vouchers", { cutoff, company: company ?? null });
+/** `acceptUncovered`: ledger GUIDs whose statements don't cover the cutoff
+ *  that the user agreed to push anyway (the month-close check). */
+export function pushVouchers(cutoff: string, company?: string, acceptUncovered: string[] = []): Promise<VoucherResult[]> {
+  return invoke("push_vouchers", { cutoff, company: company ?? null, acceptUncovered });
 }
 
 // --- Push Trades to Tally --------------------------------------------------
