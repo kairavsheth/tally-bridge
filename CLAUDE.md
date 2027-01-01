@@ -1384,7 +1384,7 @@ wire contract in `docs/mobile-protocol/PROTOCOL.md`. Pieces: `sync/` (daemon),
   device an SMS row and a mail row for the same payment are duplicates
   (`mobile::dedupe`, the fallback when the phone didn't fold them; a source
   change is a matcher-facts change).
-- **Input fields** (hello `inputFields`, today `["people", "place"]`): the optional
+- **Input fields** (hello `inputFields`, today `["people", "place", "parts"]`): the optional
   Input fields this desktop reads; a phone sends one only when listed (an older
   desktop would drop it silently). `input.people` = who it was with
   (`with[]` name + optional family company GUID, `for` ride / split / other;
@@ -1401,7 +1401,13 @@ wire contract in `docs/mobile-protocol/PROTOCOL.md`. Pieces: `sync/` (daemon),
   (migration `0009`; a newer name relabels unpushed entries); stored under
   `metadata.mobile.place` when confirmed, shown on the Daybook row
   (`ExpenseEnrichment.place`) and source column (`MobileDetail.place`), and a
-  local learner input by id only (`plc=` / `pns=`). See
+  local learner input by id only (`plc=` / `pns=`). `input.parts` = a payment
+  borne by two sides (two `{amountPaise, category name, onBehalfOf}` adding up
+  to it): checked by `mobile::parts::clean_parts` (dropped the same way),
+  stored under `metadata.mobile.parts` when confirmed, and the only thing that
+  ever *proposes* a split: the Daybook's type row suggests "Change to Split"
+  (`classify::direct_split`) and accepting opens the split editor filled in
+  from `BankEntryReview.split_proposal`. See
   `docs/daybook-classifier.md` for what a future AI may see.
 - **Pairing** (`mobile_pair_start(company GUID, label)`): ensures the
   identity, creates a one-time 5-minute token (only its SHA-256 stored) and

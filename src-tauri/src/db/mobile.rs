@@ -716,6 +716,11 @@ pub(crate) fn place_dropped_log(uuid: &str, rev: i64, why: crate::mobile::place:
     format!("mobile sync: txn {uuid} rev {rev}: dropped its place field ({})", why.as_str())
 }
 
+/// The same for a dropped `parts` field.
+pub(crate) fn parts_dropped_log(uuid: &str, rev: i64, why: crate::mobile::parts::PartsDropped) -> String {
+    format!("mobile sync: txn {uuid} rev {rev}: dropped its parts field ({})", why.as_str())
+}
+
 /// Remember a place's name: the highest revision seen for its id wins. When
 /// the name changes, unpushed entries that carry the place show the new one
 /// (the learner keys on the id, so nothing learned changes).
@@ -776,6 +781,10 @@ fn process_txn(
     // The same for `place` (PROTOCOL.md 3.3, Place): the log never names the place.
     if let Some(why) = crate::mobile::place::clean_place(&mut cleaned.input) {
         eprintln!("{}", place_dropped_log(&t.uuid, t.rev, why));
+    }
+    // And for `parts` (PROTOCOL.md 3.3, Parts): no category or amount in the log.
+    if let Some(why) = crate::mobile::parts::clean_parts(&mut cleaned.input, &t.facts) {
+        eprintln!("{}", parts_dropped_log(&t.uuid, t.rev, why));
     }
     // Only a confirmed row's place is taken in (PROTOCOL.md 3.3: the PC applies no
     // input before the person confirms it), so an unconfirmed draft never renames.

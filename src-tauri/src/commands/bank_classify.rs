@@ -23,7 +23,7 @@ use crate::error::{Error, Result};
 use crate::learn::{self, Candidate, Config, Example};
 use crate::models::{
     BankBulkAction, BankBulkResult, BankBulkSkip, BankEntryReview, BankNarrationPreview, NarrationFieldGap, NarrationSample, BankReviewItem, BankReviewPage,
-    BankTypeOptions, EntryQuery, LedgerEntryRow, NarrationSegment, ReviewSlot, SeedImportReport, SeedInfo,
+    BankTypeOptions, SplitProposalLine, EntryQuery, LedgerEntryRow, NarrationSegment, ReviewSlot, SeedImportReport, SeedInfo,
     SimilarDecision, SimilarSource, SlotAssignment, SlotDecision, SlotNeighbours, SlotOptions, SplitLineInput, StatusCount,
     TradeClassifyResult,
 };
@@ -129,7 +129,48 @@ fn entry_review(conn: &Connection, cache: &mut Cache, id: i64) -> Result<BankEnt
     let split_lines = if l.facts.kind == "split" { db::split::split_lines(conn, id)? } else { Vec::new() };
     let mut fee_entry_ids: Vec<i64> = db::card_fees::fees_for(conn, id)?.into_iter().map(|f| f.entry.id).collect();
     fee_entry_ids.extend(db::card_refunds::refunds_for(conn, id)?.into_iter().map(|f| f.entry.id));
-    Ok(BankEntryReview { entry: l.row, item, options, partner, feasible_types: feasible, split_lines, fee_entry_ids })
+    let split_proposal = split_proposal(conn, cache, &l)?;
+    Ok(BankEntryReview { entry: l.row, item, options, partner, feasible_types: feasible, split_lines, fee_entry_ids, split_proposal })
+}
+
+/// The split the phone's parts ask for ([`dc::direct_split`]), each line's
+/// ledger decided as if the part were a payment of its own (its category, its
+/// amount). Nothing is written; the split editor starts from it.
+fn split_proposal(conn: &Connection, cache: &mut Cache, l: &Loaded) -> Result<Vec<SplitProposalLine>> {
+    if read_only(l) {
+        return Ok(Vec::new());
+    }
+    let linked: Vec<String> = dbd::links_for(conn, &l.facts.company, None)?.into_iter().map(|k| k.other_company).collect();
+    let mut out = Vec::new();
+    for part in dc::direct_split(&l.ctx, &l.facts.kind, &linked) {
+        let company = dc::part_company(&l.ctx, part).map(String::from);
+        let mut one = load(conn, l.row.id)?;
+        one.ctx.amount = part.amount_paise;
+        one.ctx.on_behalf_of = company.clone();
+        one.ctx.expense.get_or_insert_with(Default::default).category = part.category.clone();
+        let scope = Scope {
+            kind: if company.is_some() { "crossPosting" } else { "normal" }.into(),
+            target_company: company.clone(),
+            opposite_company: None,
+        };
+        let mut line = SplitProposalLine {
+            amount: part.amount_paise,
+            category: part.category.clone(),
+            company,
+            ..Default::default()
+        };
+        for def in dc::slots_for(&one.facts, &scope.kind) {
+            let target = match def.field {
+                "counterLedger" => &mut line.ledger_guid,
+                "crossPostPair" => &mut line.pair_guid,
+                "crossPostHead" => &mut line.head_guid,
+                _ => continue,
+            };
+            *target = decide(conn, cache, &one, &def, &scope)?.0.assigned.map(|a| a.id);
+        }
+        out.push(line);
+    }
+    Ok(out)
 }
 
 // --- Learning -------------------------------------------------------------------
@@ -1227,7 +1268,7 @@ pub async fn set_bank_entry_split(state: State<'_, AppState>, entry_id: i64, lin
         entry_review(conn, &mut cache, entry_id)
     })
     .inspect(|_| {
-        // A split is never proposed: always the user's own.
+        // Even a split the phone proposed is completed in the editor.
         crate::telemetry::capture(crate::telemetry::entry_reviewed("split", "changed"));
     })
 }
@@ -1512,6 +1553,69 @@ mod tests {
         for id in ids {
             classify_entry(conn, &mut cache, id, false, &mut out).unwrap();
         }
+    }
+
+    /// Put the phone's shared parts on an entry (₹600 for Company B, ₹400 own).
+    fn share(conn: &Connection, id: i64, other: &str, total: i64) {
+        let meta = serde_json::json!({
+            "expense": {"category": "Food", "source": "mobile"},
+            "mobile": {"uuid": "u1", "parts": [
+                {"amountPaise": total - 40_000, "category": "Groceries", "onBehalfOf": other},
+                {"amountPaise": 40_000, "category": "Food", "onBehalfOf": null}
+            ]}
+        });
+        conn.execute("UPDATE ledger_entries SET metadata = ?2 WHERE id = ?1", params![id, meta.to_string()]).unwrap();
+    }
+
+    #[test]
+    fn a_shared_payment_proposes_a_split_filled_in_from_the_phone() {
+        let mut conn = setup();
+        import(&mut conn, "ha", &[("UPI/MART/1", -100_000), ("UPI/MART/2", -100_000), ("UPI/MART/3", -100_000)]);
+        let a = id_of(&conn, "UPI/MART/1");
+        share(&conn, a, "Company B", 100_000);
+        // Parts that don't add up to the entry, or a company with no link: nothing.
+        let b = id_of(&conn, "UPI/MART/2");
+        share(&conn, b, "Company B", 90_000);
+        let c = id_of(&conn, "UPI/MART/3");
+        share(&conn, c, "Company C", 100_000);
+        classify_all(&mut conn);
+        let mut cache = Cache::default();
+        for id in [b, c] {
+            let r = entry_review(&conn, &mut cache, id).unwrap();
+            assert!(r.split_proposal.is_empty());
+            assert!(r.item.slots.iter().all(|s| s.assigned_id.as_deref() != Some("split")));
+        }
+
+        let r = entry_review(&conn, &mut cache, a).unwrap();
+        let ty = r.item.slots.iter().find(|s| s.field == "type").unwrap();
+        assert_eq!((ty.state.as_deref(), ty.assigned_id.as_deref()), (Some("conflict"), Some("split")));
+        assert_eq!(ty.assigned_name.as_deref(), Some("Split"));
+        assert!(!ty.hidden);
+        assert!(acceptable(&r.item).iter().all(|d| d.slot != "type"), "Accept all never passes it by");
+        let p = &r.split_proposal;
+        assert_eq!(p.len(), 2);
+        assert_eq!((p[0].amount, p[0].company.as_deref(), p[0].category.as_deref()), (60_000, Some("Company B"), Some("Groceries")));
+        // One link and one head there: both are the only option.
+        assert_eq!((p[0].pair_guid.as_deref(), p[0].head_guid.as_deref()), (Some("fam-a"), Some("exp-b")));
+        // Own part: two heads and no history, so it is left to the user.
+        assert_eq!((p[1].amount, p[1].company.as_deref(), p[1].ledger_guid.as_deref()), (40_000, None, None));
+        // Nothing was written by proposing.
+        assert_eq!(r.entry.entry_type, "normal");
+
+        let lines = vec![
+            SplitLineInput {
+                ledger_guid: None,
+                amount: p[0].amount,
+                note: String::new(),
+                cross_post: Some(crate::models::SplitCrossPost { pair_guid: "fam-a".into(), head_guid: "exp-b".into() }),
+            },
+            SplitLineInput { ledger_guid: Some("food-a".into()), amount: p[1].amount, note: String::new(), cross_post: None },
+        ];
+        save_split(&mut conn, &mut cache, a, &lines).unwrap();
+        let r = entry_review(&conn, &mut cache, a).unwrap();
+        assert_eq!(r.entry.entry_type, "split");
+        assert!(r.split_proposal.is_empty());
+        assert_eq!(r.item.slots.iter().find(|s| s.field == "type").unwrap().state.as_deref(), Some("reviewed"));
     }
 
     #[test]

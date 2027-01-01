@@ -34,8 +34,9 @@ pub const TYPES: &[(&str, &str)] = &[
     ("cashContra", "Cash contra"),
     ("fundTransfer", "Fund transfer"),
     ("crossPosting", "Cross-posting"),
-    // Booked across several ledgers (`db::split`). Never learned or proposed:
-    // entered with the split editor and reviewed by saving it.
+    // Booked across several ledgers (`db::split`). Never learned: entered with
+    // the split editor and reviewed by saving it. Proposed only when the phone
+    // said two sides share the payment ([`direct_split`]).
     ("split", "Split"),
 ];
 
@@ -437,6 +438,30 @@ pub fn direct_cash_contra(ctx: &Context, current: &str, feasible: &[&str]) -> bo
         && ctx.mobile.as_ref().and_then(MobileContext::kind) == Some("cashWithdrawal")
 }
 
+/// The company that bears a part, when it isn't the entry's own: the one the
+/// phone named, else the payer's (an add-on holder's own share of a line on
+/// the primary card belongs in the holder's books).
+pub fn part_company<'a>(ctx: &'a Context, part: &'a crate::sync::protocol::Part) -> Option<&'a str> {
+    part.on_behalf_of
+        .as_deref()
+        .or_else(|| ctx.mobile.as_ref().and_then(|m| m.payer.as_deref()))
+        .filter(|c| *c != ctx.company)
+}
+
+/// The direct split proposal: the phone said two sides share the payment, the
+/// parts add up to the entry, and the entry's company is linked to each other
+/// company bearing one. Only ever a proposal: saving the split editor applies
+/// it. Returns the parts to start the editor with.
+pub fn direct_split<'a>(ctx: &'a Context, current: &str, linked_companies: &[String]) -> &'a [crate::sync::protocol::Part] {
+    let Some(parts) = ctx.mobile.as_ref().map(|m| m.parts.as_slice()) else { return &[] };
+    let fits = current == "normal"
+        && parts.len() >= 2
+        && ctx.direction == "dr"
+        && parts.iter().map(|p| p.amount_paise).sum::<i64>() == ctx.amount
+        && parts.iter().filter_map(|p| part_company(ctx, p)).all(|c| linked_companies.iter().any(|l| l == c));
+    if fits { parts } else { &[] }
+}
+
 /// The type slot decides from history alone, and only proposes a change when
 /// clearly sure (a wrong type creates mirrors and links): at least two
 /// consistent past decisions in a near-identical context (score ≥ 1.5) and a
@@ -595,6 +620,9 @@ pub struct MobileContext {
     pub place: Option<String>,
     /// That place's "no splits here" switch.
     pub place_no_splits: bool,
+    /// The two sides' shares (`input.parts`, confirmed). Not a learner input:
+    /// they raise the split proposal ([`direct_split`]) and nothing else.
+    pub parts: Vec<crate::sync::protocol::Part>,
     /// The company of the phone that sent it (`mobile_txns.company`): who
     /// paid, by Kharcha's pairing (a person's phone is their company). On an
     /// add-on card it is the add-on holder, while the line is booked on the
@@ -1464,6 +1492,32 @@ mod tests {
         let mut alone = mobile_ctx();
         alone.mobile.as_mut().unwrap().alone = true;
         assert!(weight_of(&query("type", &alone, &u), "ppl=alone") > 0.0);
+    }
+
+    #[test]
+    fn the_payers_own_part_goes_to_the_payers_company() {
+        use crate::sync::protocol::Part;
+        let part = |amount_paise, co: Option<&str>| Part { amount_paise, category: None, on_behalf_of: co.map(String::from) };
+        // An add-on holder (co-kid) paid on the primary card, in co-dad's books.
+        let mut ctx = Context {
+            company: "co-dad".into(),
+            direction: "dr".into(),
+            amount: 1_000,
+            mobile: Some(MobileContext {
+                payer: Some("co-kid".into()),
+                parts: vec![part(600, Some("co-dad")), part(400, None)],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let linked = vec!["co-kid".to_string()];
+        let got: Vec<Option<String>> =
+            direct_split(&ctx, "normal", &linked).iter().map(|p| part_company(&ctx, p).map(String::from)).collect();
+        assert_eq!(got, vec![None, Some("co-kid".to_string())]);
+        assert!(direct_split(&ctx, "normal", &[]).is_empty());
+        assert!(direct_split(&ctx, "split", &linked).is_empty());
+        ctx.direction = "cr".into();
+        assert!(direct_split(&ctx, "normal", &linked).is_empty());
     }
 
     #[test]

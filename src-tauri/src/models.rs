@@ -1077,6 +1077,9 @@ pub struct MobileDetail {
     /// The family place it was for (`metadata.mobile.place`).
     #[serde(default)]
     pub place: Option<crate::sync::protocol::Place>,
+    /// The two sides' shares (`metadata.mobile.parts`), empty when not shared.
+    #[serde(default)]
+    pub parts: Vec<crate::sync::protocol::Part>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1776,6 +1779,27 @@ pub struct BankEntryReview {
     /// ledger, so the screen re-reads them after a decision here.
     #[serde(default)]
     pub fee_entry_ids: Vec<i64>,
+    /// The phone said two sides share this payment: the split to start the
+    /// editor with (empty when there is nothing to propose).
+    #[serde(default)]
+    pub split_proposal: Vec<SplitProposalLine>,
+}
+
+/// One line of a proposed split. A blank ledger is one the classifier isn't
+/// sure of: the user picks it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitProposalLine {
+    pub amount: i64,
+    /// The phone's category for this part, shown beside the line.
+    pub category: Option<String>,
+    /// The company that bears it, when it isn't the entry's (a cross-posting).
+    pub company: Option<String>,
+    /// Own-company ledger (not cross-posted).
+    pub ledger_guid: Option<String>,
+    /// Cross-posted: our half of the link, and the head there.
+    pub pair_guid: Option<String>,
+    pub head_guid: Option<String>,
 }
 
 /// The slots a type change would need, pre-decided by the classifier.

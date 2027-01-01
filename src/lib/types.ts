@@ -457,6 +457,17 @@ export interface SplitLineInput {
   crossPost: { pairGuid: string; headGuid: string } | null;
 }
 
+/** One line of a proposed split; a null ledger is for the user to pick. */
+export interface SplitProposalLine {
+  amount: number;
+  category: string | null;
+  /** The company that bears it, when it isn't the entry's (cross-posted). */
+  company: string | null;
+  ledgerGuid: string | null;
+  pairGuid: string | null;
+  headGuid: string | null;
+}
+
 /** One imported statement (Bank › Statements). */
 export interface StatementSummary {
   id: number;
@@ -506,6 +517,15 @@ export interface MobileDetail {
   people?: MobilePeople | null;
   /** The family place it was for (`input.place`, confirmed on the phone). */
   place?: MobilePlace | null;
+  /** The two sides' shares (`input.parts`), empty when not shared. */
+  parts?: MobilePart[];
+}
+
+/** One side's share of a payment. `onBehalfOf` null = the payer. */
+export interface MobilePart {
+  amountPaise: number;
+  category: string | null;
+  onBehalfOf: string | null;
 }
 
 /** A family place from the shared list. Only a name: never an address. */
@@ -1909,6 +1929,8 @@ export interface BankEntryReview {
   splitLines: SplitLine[];
   /** This purchase's card fee lines (they follow its ledger). */
   feeEntryIds?: number[];
+  /** The phone said two sides share it: what the split editor starts with. */
+  splitProposal?: SplitProposalLine[];
 }
 
 /** What a type change would need, pre-decided by the classifier. */

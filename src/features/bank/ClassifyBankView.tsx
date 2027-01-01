@@ -76,6 +76,7 @@ import type {
   EntryFilterContext,
   IntercompanyLink,
   LedgerEntryRow,
+  MobilePart,
   MobilePeople,
   NarrationSegment,
   BankNarrationPreview,
@@ -239,6 +240,14 @@ const peopleLine = (p: MobilePeople | null | undefined, companyName: (guid: stri
   const why = p.for === "ride" ? " · a ride" : p.for === "split" ? " · to split" : "";
   return `With ${who}${why}`;
 };
+
+/** "Shared: ₹600.00 Groceries (Company B) + ₹400.00 Snacks". */
+const partsLine = (parts: MobilePart[] | undefined, companyName: (guid: string) => string): string | null =>
+  parts?.length
+    ? `Shared: ${parts
+        .map((p) => [rupee(p.amountPaise), p.category, p.onBehalfOf && `(${companyName(p.onBehalfOf)})`].filter(Boolean).join(" "))
+        .join(" + ")}`
+    : null;
 
 const isFromPhone = (e: { expense: { source?: string | null; givenName?: string | null } | null }) =>
   e.expense?.source === "mobile" || !!e.expense?.givenName;
@@ -862,6 +871,11 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
 
   const startChange = async (target: BankEntryType, proposed: boolean) => {
     if (!e || locked) return;
+    if (target === "split") {
+      // Proposed from the phone's parts: completed in the split editor.
+      setSplitOpen(true);
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -1669,6 +1683,7 @@ export function ClassifyBankView({ initialItems }: { initialItems?: QueryItem[] 
         <SplitEditor
           entry={e}
           lines={detail?.splitLines ?? []}
+          proposal={detail?.splitProposal}
           onSave={saveSplit}
           onRemove={item.entryType === "split" ? removeSplit : undefined}
           onCancel={() => setSplitOpen(false)}
@@ -3173,6 +3188,7 @@ function BankSourcePanel({
                   receivedAs(d.mobile),
                   peopleLine(d.mobile.people, companyName),
                   d.mobile.place && `For ${d.mobile.place.name}${d.mobile.place.noSplits ? " (no splits here)" : ""}`,
+                  partsLine(d.mobile.parts, companyName),
                 ]
                   .filter(Boolean)
                   .join(" · ")}

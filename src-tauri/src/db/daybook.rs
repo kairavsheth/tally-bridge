@@ -265,6 +265,10 @@ fn mobile_inputs(
         m.place = Some(place.id);
         m.place_no_splits = place.no_splits;
     }
+    m.parts = meta
+        .pointer("/mobile/parts")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
     if let Some((cp, mk, ref_type, txn_at, input, payer)) = row {
         m.payer = Some(payer);
         m.counterparty = m.counterparty.or(cp);

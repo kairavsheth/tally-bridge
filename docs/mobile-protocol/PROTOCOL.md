@@ -143,7 +143,7 @@ Response 200:
 | seq | integer | when unlocked | Current desktop change sequence. **Absent when locked** (the sequence lives in the database); the phone keeps its stored cursors and must not treat absence as a reset. |
 | serverTime | integer | yes | Epoch ms, for display only; no logic may depend on clock agreement. |
 | txnSources | array of string | no | The `facts.source` values this desktop accepts, e.g. `["sms","manual","mail"]`. Sent whether locked or not. **Absent from older desktops**, which accept only `sms` and `manual`: the phone MUST treat a missing list as `["sms","manual"]` and keep rows of any other source queued (not refused, not errors) until a hello lists it. A row with a source the desktop doesn't accept makes the whole `POST /v1/txns` page fail with `400`. |
-| inputFields | array of string | no | The optional Input fields this desktop reads beyond the original set, e.g. `["people", "place"]`. Sent whether locked or not. **Absent from older desktops**, which would quietly drop such a field: the phone MUST leave out every Input field the list doesn't name. When a hello first lists a field, the phone sends a new `rev` of each unpushed, confirmed payment that has it, so nothing entered earlier is lost. |
+| inputFields | array of string | no | The optional Input fields this desktop reads beyond the original set, e.g. `["people", "place", "parts"]`. Sent whether locked or not. **Absent from older desktops**, which would quietly drop such a field: the phone MUST leave out every Input field the list doesn't name. When a hello first lists a field, the phone sends a new `rev` of each unpushed, confirmed payment that has it, so nothing entered earlier is lost. |
 
 If `request.protocol != desktop protocol`, or `appVersion < minAppVersion`:
 `426 protocolMismatch`.
@@ -309,6 +309,7 @@ Input (owned by the phone; the desktop treats it as read-only):
 | deletedReason | string | nullable | Reason, when `deleted` is true. |
 | people | People | no | Who the payment was with or for (see *People* below). Sent only to a desktop whose hello lists `people` in `inputFields`. Absent or null: nobody was asked or said. |
 | place | Place | no | The family place the payment was for (see *Place* below). Sent only to a desktop whose hello lists `place` in `inputFields`. Absent or null: no place. |
+| parts | Part[] | no | The payment is borne by two sides (see *Parts* below). Sent only to a desktop whose hello lists `parts` in `inputFields`. Absent or null: not shared. |
 
 People (`input.people`):
 
@@ -370,6 +371,38 @@ Place (`input.place`):
 - **Privacy.** Like `people`: a hint for the desktop's own classifier only
   (no proposal of its own), never in logs, error texts or usage statistics,
   and not a narration field.
+
+Parts (`input.parts`):
+
+```json
+"parts": [
+  { "amountPaise": 60000, "category": "Groceries", "onBehalfOf": "<Tally company GUID>" },
+  { "amountPaise": 40000, "category": "Snacks", "onBehalfOf": null }
+]
+```
+
+| Field | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| amountPaise | integer | yes | This side's share, above 0. The two add up to `facts.amountPaise`. |
+| category | string | nullable | The category's **name** as the phone shows it, one line, at most 60 characters. |
+| onBehalfOf | string | nullable | Who bears this part: a company in `/v1/reference` `companies`. Null: the person who paid. |
+
+- **Exactly two parts**, on a payment (`direction` `dr`) in rupees.
+- **The top-level fields describe the payer's own part.** `onBehalfOf` is null
+  and `categoryId` / `proposedCategory` is the category of the part with no
+  `onBehalfOf`, so the whole payment never reads as someone else's.
+- **Without `parts` in `inputFields`** the phone leaves the field out and says
+  the share in `notes`.
+- **Only a proposal.** From a confirmed row the desktop proposes a split of the
+  matched entry, the other side's part cross-posted to their company; the
+  person completes and saves it there. Nothing is proposed when the entry's
+  amount differs from the parts' sum, or its company isn't linked to the other
+  one.
+- **A bad value never refuses the page.** Another number of parts, an amount of
+  0 or less, a sum that differs, a blank, multi-line or over-long category, or
+  a value of the wrong shape: the desktop drops the `parts` field, keeps the
+  row and logs that it did so, without the values. A company that isn't one of
+  the desktop's drops all the parts.
 
 **Only phone-confirmed input counts.** `reviewState` is the sole signal of
 confirmation; there is no separate flag. The desktop writes phone input into a
@@ -711,6 +744,9 @@ the opposite one. A change of `directionSource` alone does not release a link
 - **Change (`place`).** `inputFields` gains `place` and `input.place` is
   added (a family place's id, revision, name and no-splits switch). Not a
   version bump.
+- **Change (`parts`).** `inputFields` gains `parts` and `input.parts` is added
+  (a payment borne by two sides, each with its amount, category and company).
+  Not a version bump.
 
 ## 12. Fixtures
 

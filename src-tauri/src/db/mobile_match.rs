@@ -290,17 +290,33 @@ fn known_people(conn: &Connection, input: &Input) -> Result<Option<crate::sync::
     let Some(mut p) = input.people() else { return Ok(None) };
     for person in &mut p.with {
         if let Some(c) = &person.company {
-            let known: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM tally_companies WHERE guid = ?1 AND in_bridge = 1)",
-                [c],
-                |r| r.get(0),
-            )?;
-            if !known {
+            if !in_bridge(conn, c)? {
                 person.company = None;
             }
         }
     }
     Ok(Some(p))
+}
+
+/// Is this one of the companies in Bridge?
+fn in_bridge(conn: &Connection, company: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tally_companies WHERE guid = ?1 AND in_bridge = 1)",
+        [company],
+        |r| r.get(0),
+    )?)
+}
+
+/// The txn's checked `parts`; none at all when one is borne by a company that
+/// isn't in Bridge (half a split would read as the whole story).
+fn known_parts(conn: &Connection, input: &Input) -> Result<Vec<crate::sync::protocol::Part>> {
+    let parts = input.parts();
+    for c in parts.iter().filter_map(|p| p.on_behalf_of.as_deref()) {
+        if !in_bridge(conn, c)? {
+            return Ok(Vec::new());
+        }
+    }
+    Ok(parts)
 }
 
 /// The txn's checked `place`, with the name (and no-splits flag) of the
@@ -368,6 +384,7 @@ pub fn sync_enrichment(conn: &Connection, uuid: &str, now: i64) -> Result<()> {
         settlement_reason: input.settlement_reason.clone(),
         people: known_people(conn, &input)?,
         place: current_place(conn, &input)?,
+        parts: known_parts(conn, &input)?,
     };
     let meta = store::entry_metadata(conn, entry_id)?;
     let pushed = store::entry_push_locked(conn, entry_id)?;
@@ -1253,6 +1270,44 @@ mod tests {
         w.input.review_state = crate::sync::protocol::ReviewState::AutoFilled;
         push(&c, &d, w);
         assert!(meta(&c, e).pointer("/mobile/place").is_none());
+    }
+
+    #[test]
+    fn shared_parts_reach_the_entry_only_confirmed_and_with_known_companies() {
+        let c = db();
+        let d = pair(&c, 1);
+        let st = stmt(&c, LED, "2026-11-01", "2026-11-30");
+        let e = entry(&c, st, LED, "2026-11-11", 54900, false, "BUNDL TECH");
+        c.execute("INSERT INTO tally_companies (guid, name, in_bridge, fetched_at) VALUES ('co-dad', 'Navin Desai', 1, 0)", []).unwrap();
+        let parts = |co: &str| json!([
+            {"amountPaise": 30000, "category": "Groceries", "onBehalfOf": co},
+            {"amountPaise": 24900, "category": "Food", "onBehalfOf": null}
+        ]);
+        let mut x = t(U1, 1);
+        x.input.parts = Some(parts("co-dad"));
+        push(&c, &d, x.clone());
+        assert_eq!(meta(&c, e)["mobile"]["parts"], parts("co-dad"));
+        let row = store::get_entry(&c, e).unwrap().unwrap();
+        assert_eq!(crate::db::daybook::context(&c, &row).unwrap().mobile.unwrap().parts.len(), 2);
+        // A company that isn't in Bridge takes all the parts off.
+        x.rev = 2;
+        x.input.parts = Some(parts("co-unknown"));
+        push(&c, &d, x.clone());
+        assert!(meta(&c, e).pointer("/mobile/parts").is_none());
+        // A sum that differs drops the field and keeps the row.
+        x.rev = 3;
+        x.input.parts = Some(json!([{"amountPaise": 1}, {"amountPaise": 2}]));
+        assert_eq!(push(&c, &d, x.clone()), AckStatus::Accepted);
+        assert!(meta(&c, e).pointer("/mobile/parts").is_none());
+        // Un-confirming takes them off with the rest.
+        x.rev = 4;
+        x.input.parts = Some(parts("co-dad"));
+        push(&c, &d, x.clone());
+        assert!(meta(&c, e).pointer("/mobile/parts").is_some());
+        x.rev = 5;
+        x.input.review_state = crate::sync::protocol::ReviewState::AutoFilled;
+        push(&c, &d, x);
+        assert!(meta(&c, e).pointer("/mobile/parts").is_none());
     }
 
     #[test]

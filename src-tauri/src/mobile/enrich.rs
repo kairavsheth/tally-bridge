@@ -47,6 +47,9 @@ pub struct EnrichTxn {
     pub people: Option<crate::sync::protocol::People>,
     /// The family place it was for (checked; the newest name for its id).
     pub place: Option<crate::sync::protocol::Place>,
+    /// The two sides' shares (checked; empty when the payment isn't shared or
+    /// names a company this PC doesn't know).
+    pub parts: Vec<crate::sync::protocol::Part>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +203,9 @@ pub fn plan_enrichment(existing_metadata: &Value, txn: &EnrichTxn, entry_pushed:
     if let Some(p) = &txn.place {
         mobile["place"] = serde_json::to_value(p).expect("place serialises");
     }
+    if !txn.parts.is_empty() {
+        mobile["parts"] = serde_json::to_value(&txn.parts).expect("parts serialise");
+    }
     finish(
         existing_metadata,
         MetadataEdit {
@@ -244,6 +250,7 @@ mod tests {
             settlement_reason: None,
             people: None,
             place: None,
+            parts: Vec::new(),
         }
     }
 
