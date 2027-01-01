@@ -402,6 +402,12 @@ pub(crate) fn decide(conn: &Connection, cache: &mut Cache, l: &Loaded, def: &Slo
                     // A fee on a plain purchase stays plain.
                     propose(&mut d, &opts, "normal", format!("{} — booked like its purchase", fee_what(&l.ctx)));
                 }
+                // Two sides share it, in the user's own words: that outranks
+                // any single-type guess. Split is never a plain type option.
+                if !dc::direct_split(&l.ctx, &l.facts.kind, &linked).is_empty() {
+                    let split = Candidate { id: "split".into(), name: dc::type_label("split").into() };
+                    propose(&mut d, &[split], "split", "the phone says this payment is shared".into());
+                }
             } else if def.field == "crossPostCompany" {
                 if let Some(target) = dc::cross_post_target(&l.ctx) {
                     let reason = if l.ctx.on_behalf_of_other().is_some() {

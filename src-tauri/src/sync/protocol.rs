@@ -306,6 +306,11 @@ pub struct Input {
     /// same reason as `people`: `mobile::place::clean_place` checks it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<serde_json::Value>,
+    /// The payment borne by two sides (PROTOCOL.md section 3.3, Parts), only from a phone
+    /// whose hello listed `parts` in `inputFields`. Raw JSON for the same
+    /// reason as `people`: `mobile::parts::clean_parts` checks it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<serde_json::Value>,
 }
 
 impl Input {
@@ -318,6 +323,29 @@ impl Input {
     pub fn place(&self) -> Option<Place> {
         self.place.clone().and_then(|v| serde_json::from_value(v).ok())
     }
+
+    /// The checked `parts` field (empty when absent or not a list of [`Part`]).
+    pub fn parts(&self) -> Vec<Part> {
+        self.parts.clone().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+    }
+}
+
+/// `input.parts` has exactly this many parts.
+pub const PARTS_COUNT: usize = 2;
+/// A part's category name is at most this many characters.
+pub const PART_CATEGORY_MAX_CHARS: usize = 60;
+
+/// One side's share of a payment (`input.parts`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Part {
+    pub amount_paise: i64,
+    /// The category's name, as the phone shows it.
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Who bears this part (a Tally company GUID); `None` = the payer.
+    #[serde(default)]
+    pub on_behalf_of: Option<String>,
 }
 
 /// A place name is at most this many characters.
@@ -367,7 +395,7 @@ pub struct Person {
 /// The `input` fields beyond the original set that this desktop reads
 /// (`HelloResponse.input_fields`).
 pub fn accepted_input_fields() -> Vec<String> {
-    vec!["people".to_string(), "place".to_string()]
+    vec!["people".to_string(), "place".to_string(), "parts".to_string()]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -723,6 +751,10 @@ mod tests {
         assert!(mail.message_id.is_some() && mail.body.is_some());
         assert_eq!(r.txns[6].facts.source, TxnSource::Sms);
         assert!(r.txns[6].facts.sms.is_some() && r.txns[6].facts.mail.is_some());
+        // The first payment is shared: its parts pass the desktop's own check.
+        let mut shared = r.txns[0].clone();
+        assert_eq!(crate::mobile::parts::clean_parts(&mut shared.input, &shared.facts), None);
+        assert_eq!(shared.input.parts().len(), PARTS_COUNT);
     }
 
     #[test]
@@ -730,6 +762,7 @@ mod tests {
         let h: HelloResponse = serde_json::from_str(fixture!("hello.response.json")).unwrap();
         assert_eq!(h.txn_sources, vec!["sms", "manual", "mail"]);
         assert_eq!(h.txn_sources, accepted_txn_sources());
+        assert_eq!(h.input_fields, accepted_input_fields());
         let locked: HelloResponse = serde_json::from_str(fixture!("hello.response.locked.json")).unwrap();
         assert_eq!(locked.txn_sources, accepted_txn_sources(), "locked hellos list them too");
         let old: serde_json::Value = serde_json::from_str(fixture!("hello.response.json")).unwrap();

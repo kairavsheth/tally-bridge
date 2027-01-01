@@ -60,7 +60,11 @@
           ],
           "for": "split"
         },
-        "place": { "id": "8d0f4b52-6a1e-4c3b-9f27-1e5c7a2d9b40", "revision": 2, "name": "Nani's house", "noSplits": false }
+        "place": { "id": "8d0f4b52-6a1e-4c3b-9f27-1e5c7a2d9b40", "revision": 2, "name": "Nani's house", "noSplits": false },
+        "parts": [
+          { "amountPaise": 30000, "category": "Groceries", "onBehalfOf": "7c1e5a90-3b24-4d68-91f7-a0e2c4b86d13-00000022" },
+          { "amountPaise": 24900, "category": "Food", "onBehalfOf": null }
+        ]
       }
     },
     {

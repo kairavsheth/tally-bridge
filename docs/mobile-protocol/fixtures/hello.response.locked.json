@@ -7,5 +7,5 @@
   "desktopName": "ACCOUNTS-PC",
   "serverTime": 1794470405123,
   "txnSources": ["sms", "manual", "mail"],
-  "inputFields": ["people", "place"]
+  "inputFields": ["people", "place", "parts"]
 }

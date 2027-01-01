@@ -12,6 +12,7 @@ pub mod dedupe;
 pub mod enrich;
 pub mod matching;
 pub mod pairing;
+pub mod parts;
 pub mod people;
 pub mod place;
 
@@ -213,6 +214,7 @@ pub(crate) mod tests {
             deleted_reason: None,
             people: None,
             place: None,
+            parts: None,
         }
     }
 

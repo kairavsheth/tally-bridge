@@ -557,6 +557,17 @@ source column, and fed to the local learner by **id** only (`plc=<id>`,
 Like people it is not a keyword, not a narration field, raises no proposal
 and never reaches logs, error texts or usage statistics.
 
+A payment can be **shared by two sides** (`input.parts`: two amounts, each
+with a category and who bears it). It is stored under `metadata.mobile.parts`
+only when confirmed (dropped whole when a company isn't in Bridge) and is not
+a learner input. On a normal entry whose amount the parts add up to, and whose
+company is linked to the other side's, the `type` row proposes "Change to
+Split" (`classify::direct_split`; a conflict, so Accept all can't pass it by).
+Accepting opens the split editor filled in from `BankEntryReview.
+split_proposal`: each part's ledger decided as if it were a payment of its own
+with that category, the other side's part as a cross-posted line; an unsure
+ledger stays blank. Saving the editor is the review, as for any split.
+
 **For the AI Daybook (not built yet).** The one function that assembles what
 an AI may see about an entry must, by default, **leave out** people, places,
 and the ride text Kharcha writes into stored notes, behind a Settings switch

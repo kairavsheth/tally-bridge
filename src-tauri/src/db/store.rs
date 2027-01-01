@@ -1379,6 +1379,7 @@ fn mobile_detail(conn: &Connection, meta: &serde_json::Value) -> Result<Option<c
         mail: mail.and_then(|j| serde_json::from_str(&j).ok()),
         people: m.get("people").and_then(|p| serde_json::from_value(p.clone()).ok()),
         place: m.get("place").and_then(|p| serde_json::from_value(p.clone()).ok()),
+        parts: m.get("parts").and_then(|p| serde_json::from_value(p.clone()).ok()).unwrap_or_default(),
     }))
 }
 

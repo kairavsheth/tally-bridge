@@ -13,7 +13,7 @@ import { Modal } from "../../components/Modal";
 import { companyName } from "../../lib/companies";
 import { rupee } from "../../lib/format";
 import { fetchLedgers, listIntercompanyLinks } from "../../lib/ipc";
-import type { IntercompanyLink, LedgerEntryRow, SplitLine, SplitLineInput } from "../../lib/types";
+import type { IntercompanyLink, LedgerEntryRow, SplitLine, SplitLineInput, SplitProposalLine } from "../../lib/types";
 
 interface Draft {
   key: number;
@@ -24,6 +24,8 @@ interface Draft {
   crossPost: boolean;
   pairGuid: string;
   headGuid: string;
+  /** What the phone called this part ("Groceries · Company B"). */
+  hint?: string;
 }
 
 /** One of the company's links, seen from its side. */
@@ -60,6 +62,7 @@ const extOpts = (r: { ledgers: { guid: string; name: string; parent: string | nu
 export function SplitEditor({
   entry,
   lines,
+  proposal = [],
   onSave,
   onRemove,
   onCancel,
@@ -67,6 +70,8 @@ export function SplitEditor({
   entry: LedgerEntryRow;
   /** The current split (empty when the entry isn't split yet). */
   lines: SplitLine[];
+  /** The phone's parts, to start a new split from. */
+  proposal?: SplitProposalLine[];
   onSave: (lines: SplitLineInput[]) => Promise<boolean>;
   /** Present when the entry is split: undo it. */
   onRemove?: () => Promise<boolean>;
@@ -83,7 +88,16 @@ export function SplitEditor({
           pairGuid: l.linkId != null ? l.ledgerGuid : "",
           headGuid: l.headGuid ?? "",
         }))
-      : [blank(), blank()]
+      : proposal.length
+        ? proposal.map((p) => ({
+            ...blank(toRupees(p.amount)),
+            ledgerGuid: p.ledgerGuid ?? "",
+            crossPost: p.company != null,
+            pairGuid: p.pairGuid ?? "",
+            headGuid: p.headGuid ?? "",
+            hint: [p.category, p.company && companyName(p.company)].filter(Boolean).join(" · "),
+          }))
+        : [blank(), blank()]
   );
   const [own, setOwn] = useState<ComboOption[]>([]);
   const [targets, setTargets] = useState<Record<string, ComboOption[]>>({});
@@ -221,6 +235,7 @@ export function SplitEditor({
         <p class="hints">
           {rupee(entry.amount)} {deposit ? "received" : "paid"} — book it to several ledgers. Cross-post a line to book its share
           in a linked company instead. A deduction (e.g. stamp duty withheld) is a negative line.
+          {!lines.length && proposal.length > 0 && " Filled in from the phone: check each ledger, then save."}
         </p>
         <table class="split-table">
           <thead>
@@ -266,6 +281,7 @@ export function SplitEditor({
                         emptyText="No ledgers cached — refresh from the entry"
                       />
                     )}
+                    {d.hint && <div class="hints">📱 {d.hint}</div>}
                   </td>
                   <td class="num">
                     <input
